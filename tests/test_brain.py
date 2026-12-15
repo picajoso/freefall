@@ -361,3 +361,16 @@ def test_english_task_words_are_recognised():
     assert _task_app("open a new tab in the browser")[0] == "the browser"
     assert _task_app("type ls in the console")[1][0] == "foot"
     assert _mentions_terminal("send a message to the Claude Code terminal")
+
+
+def test_a_toggle_is_not_pressed_again_right_after_a_rejected_done(monkeypatch):
+    import freefall.brain.loop as loop
+
+    monkeypatch.setattr(loop, "_toggle_combos", lambda: {frozenset({"cmd", "f"})})
+    decider = FakeDecider({"risk": 0, "step_done": 0.1})
+    script = ['press super+f\ndone "full screen"\n', 'press super+f\ndone "full screen"\n']
+    brain, provider, backend, _ = make(script, decider=decider, max_turns=2, dry_run=False,
+                                       early_done_threshold=None)
+    asyncio.run(brain.run("put the browser in full screen"))
+    assert any("toggle already pressed" in c for c in brain.confirmed)
+    assert "pressing again undoes them" in provider.calls[1]["messages"][1].content

@@ -154,6 +154,8 @@ class Brain:
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
         self._seen_clicks: list[tuple[int, int]] = []  # live pixel clicks of earlier turns
+        self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
+        self._after_reject = False  # the verifier just rejected the model's done
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -296,6 +298,21 @@ class Brain:
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
+        if self._after_reject and cmd.verb == "press" and cmd.as_written in self._toggles_pressed:
+            # After a rejected done the model tends to press the same toggle
+            # again, which undoes what it did (full screen on, off, on...).
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            self.confirmed.append(f"{cmd.as_written} (held: toggle already pressed)")
+            self.feedback.append(
+                f"{cmd.as_written} NOT run: you already pressed this toggle; pressing it again undoes it. "
+                "If the screenshot shows the change, reply done; the verifier can be wrong.")
+            self.print(f"  HELD {cmd.raw}: toggle already pressed")
+            self._log("held_toggle", line=cmd.raw)
+            self._finish_timing(timing)
+            return
         if not self.cfg.dry_run and _types_or_submits(cmd):
             wrong = await self._wrong_focus()
             if wrong:
@@ -310,6 +327,9 @@ class Brain:
                 self._finish_timing(timing)
                 return
         self._showed = True
+        if (cmd.verb == "press" and not self.cfg.dry_run
+                and frozenset(cmd.args["keys"]) in _toggle_combos()):
+            self._toggles_pressed.append(cmd.as_written)
         if cmd.verb == "inspect":
             self._inspected = True
         cmd = self._snap(cmd)
@@ -895,6 +915,7 @@ class Brain:
                 self._hold = None
             try:
                 n, stopped = await turn_task
+                self._after_reject = False  # only the turn right after a rejected done
             except Exception as exc:
                 result.status, result.error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
                 break
@@ -924,7 +945,10 @@ class Brain:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
+                            + (f" Toggles you already pressed (pressing again undoes them): "
+                               f"{', '.join(dict.fromkeys(self._toggles_pressed))}." if self._toggles_pressed else "")
                         )
+                        self._after_reject = True
                         self._done_summary = None
                         continue
                     why = "dry-run: the screen never changes" if self.cfg.dry_run else "no turns left"
@@ -953,6 +977,14 @@ class Brain:
             self._log("timing", **t.to_dict())
         self._log("run_done", status=result.status, summary=result.summary, turns=turn, commands=result.commands, error=result.error)
         return result
+
+
+def _toggle_combos() -> set:
+    if not sys.platform.startswith("linux"):
+        return set()
+    from .prompt import hypr_toggle_combos
+
+    return hypr_toggle_combos()
 
 
 async def _focused_window() -> str:

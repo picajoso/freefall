@@ -208,3 +208,47 @@ def test_trailing_newline_is_not_multiline_but_inner_one_is():
     assert gate.rule_check(parse_line('type "ls -la\\n"')) is None
     v = gate.rule_check(parse_line('type "hola\\nadios"'))
     assert v is not None and v.action == "confirm"
+
+
+def test_desktop_confirm_uses_zenity_and_defaults_to_no(monkeypatch):
+    import asyncio
+
+    from freefall.commands import parse_line
+    from freefall.safety import gate as g
+
+    seen = {}
+
+    async def fake_exec(*cmd, **kw):
+        seen["cmd"] = cmd
+
+        class P:
+            async def wait(self):
+                return seen.get("rc", 1)
+        return P()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("FREEFALL_UI_LANG", "es")
+    v = g.Verdict("confirm", "risk 0.90 >= 0.6")
+    assert asyncio.run(g.desktop_confirm(parse_line('type "rm test.py"'), v)) is False
+    assert "--default-cancel" in seen["cmd"] and "Sí, hazlo" in seen["cmd"]
+    seen["rc"] = 0
+    assert asyncio.run(g.desktop_confirm(parse_line('press return'), v)) is True
+
+
+def test_pick_confirm_prefers_the_terminal(monkeypatch):
+    import io
+    import sys
+
+    from freefall.safety import gate as g
+
+    class TTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(sys, "stdin", TTY())
+    assert g.pick_confirm() is g.terminal_confirm
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/zenity")
+    assert g.pick_confirm() is g.desktop_confirm

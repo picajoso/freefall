@@ -341,6 +341,46 @@ class SafetyGate:
         return v
 
 
+_DIALOG_TEXT = {
+    "es": ("Freefall quiere hacer esto:\n\n{what}\n\nMotivo: {why}\n\n¿Lo permito?", "Sí, hazlo", "No"),
+    "en": ("Freefall wants to do this:\n\n{what}\n\nWhy it asks: {why}\n\nAllow it?", "Yes, do it", "No"),
+}
+
+
+async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
+    """Ask in a desktop dialog (zenity) when there is no terminal to ask in,
+    e.g. a run started from a keyboard shortcut. No is the default button,
+    and closing the dialog or 60 s without an answer count as no."""
+    import os
+
+    lang = os.environ.get("FREEFALL_UI_LANG", "en")[:2]
+    text, yes, no = _DIALOG_TEXT.get(lang, _DIALOG_TEXT["en"])
+    what = describe_command(cmd)
+    what = what if len(what) <= 300 else what[:299] + "…"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "zenity", "--question", "--no-markup", "--title", "Freefall", "--width", "520",
+            "--text", text.format(what=what, why=verdict.reason), "--ok-label", yes, "--cancel-label", no,
+            "--default-cancel", "--timeout", "60",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        return await proc.wait() == 0
+    except Exception:
+        return False
+
+
+def pick_confirm():
+    """terminal_confirm with a terminal on stdin; else a desktop dialog when
+    one can be shown; else None (a confirm verdict is then a denial)."""
+    import os
+    import shutil
+
+    if sys.stdin is not None and sys.stdin.isatty():
+        return terminal_confirm
+    if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY") and shutil.which("zenity"):
+        return desktop_confirm
+    return terminal_confirm
+
+
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
     prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
     try:

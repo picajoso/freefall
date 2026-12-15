@@ -13,6 +13,7 @@ import ast
 import asyncio
 import json
 import re
+import sys
 from io import BytesIO
 from pathlib import Path
 
@@ -232,9 +233,11 @@ def test_every_frame_of_a_fake_dry_run_session_validates():
         await client_says(s, "input.text.append", sent, text="show me a dry run")
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
         # A gated action in background mode for a target-bound client: confirm.request, then denial.
-        # (Deleting asks; holding keys no longer does.)
+        # (Deleting asks; holding keys no longer does.) macOS asks for cmd+delete;
+        # Windows and Linux for Shift+Delete, their Delete key being forward delete.
+        delete = "press cmd+delete" if sys.platform == "darwin" else "press shift+delete"
         s.mode, s.modes, s.target_app = "background", {"dry-run", "background"}, "FixtureApp"
-        work = asyncio.create_task(s.call("act", lines=["press cmd+delete"]))
+        work = asyncio.create_task(s.call("act", lines=[delete]))
         await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
         await asyncio.wait_for(work, 15)
         await client_says(s, "ax.elements", sent, table="t1", frame_seq=17, frame=[128, 96],

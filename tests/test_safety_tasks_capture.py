@@ -35,7 +35,13 @@ def test_deny_sees_through_shell_obfuscation_and_multiline_asks():
 
 def test_rule_confirm_beats_low_risk():
     # Deleting files by shortcut asks even when the decider says low risk.
-    for line in ("press cmd+delete", "press cmd+shift+delete"):
+    # macOS: cmd+delete family. Windows and Linux: the Delete key is forward
+    # delete there, so Shift+Delete is the permanent-delete combo.
+    if sys.platform in ("win32", "linux"):
+        lines = ("press shift+delete", "press ctrl+shift+delete")
+    else:
+        lines = ("press cmd+delete", "press cmd+shift+delete")
+    for line in lines:
         assert run(SafetyGate(FakeDecider({"risk": 0})).check(parse_line(line))).action == "confirm", line
 
 
@@ -49,7 +55,13 @@ def test_decider_risk_threshold_and_normalization():
 
 def test_confirmation_cannot_be_split_or_padded():
     gate = SafetyGate(FakeDecider({"risk": 0}))
-    for line in ("press rightcmd+delete", "press cmd+a+delete", "press cmd+option+delete"):
+    # Padding keys around the confirming combo must not split the rule; the
+    # confirming combo is the platform's permanent-delete one.
+    if sys.platform in ("win32", "linux"):
+        lines = ("press rightshift+delete", "press shift+cmd+delete", "press shift+option+delete")
+    else:
+        lines = ("press rightcmd+delete", "press cmd+a+delete", "press cmd+option+delete")
+    for line in lines:
         assert run(gate.check(parse_line(line))).action == "confirm", line
 
 
@@ -81,7 +93,7 @@ def test_confirmations_off_never_asks_but_deny_rules_hold():
 def test_safe_commands_skip_decider():
     d = FakeDecider()
     gate = SafetyGate(d)
-    address = "press ctrl+l" if sys.platform == "win32" else "press cmd+l"
+    address = "press ctrl+l" if sys.platform in ("win32", "linux") else "press cmd+l"
     for line in ("move 1 1", "scroll 1 1 0 10", "wait 10", "press down", 'say "x"', address):
         assert run(gate.check(parse_line(line))).action == "allow"
     assert d.calls == []

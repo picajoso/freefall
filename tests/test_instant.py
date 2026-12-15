@@ -119,7 +119,13 @@ def test_plan_lines_parse_and_pass_through_the_gate():
     assert instant.plan(instant.match("scroll up"), 640, 400, (5, 6)) == ["scroll 5 6 0 -360"]
 
 
-def test_open_is_a_gated_command():
+def test_open_is_a_gated_command(monkeypatch):
+    import sys
+
+    # instant.plan emits mac-convention combos (cmd+= to zoom) whatever the
+    # host is, and only the macOS safe list carries them; pin darwin so the
+    # navigation assertions below read the same everywhere.
+    monkeypatch.setattr(sys, "platform", "darwin")
     cmd = parse_line('open "Safari"')
     assert isinstance(cmd, Command) and cmd.verb == "open" and cmd.args["text"] == "Safari"
     assert isinstance(parse_line('open ""'), Rejected)

@@ -39,7 +39,7 @@ class OpenAIResponses:
         self.base_url = base_url.rstrip("/")
 
     async def stream(
-        self, messages: list[Message], *, images=(), tools=(), max_tokens=800
+        self, messages: list[Message], *, images=(), tools=(), max_tokens=800, extra_body=None
     ):
         self.timing = StreamTiming()
         body = {

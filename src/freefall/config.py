@@ -62,15 +62,20 @@ CONFIG_PATHS = [
 # live_provider, grounder, exclude_bundle_ids), pick which env vars are read
 # as keys (keys, key_envs), weaken the safety check (decider, risk_check,
 # risk_threshold, risk_timeout_s, confirmations), choose a program to run
-# (codex_bin), or move where data and logs are written (data_dir, runs_dir,
-# log_sessions). The user config and an explicit --config path keep full
-# trust; environment variables still apply.
+# (codex_bin), change what the models are asked for (planner_extra_body,
+# decider_extra_body), or move where data and logs are written (data_dir,
+# runs_dir, log_sessions). The user config and an explicit --config path keep
+# full trust; environment variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
     "confirmations", "exclude_bundle_ids", "provider", "stt", "live_provider", "grounder",
-    "data_dir", "runs_dir", "log_sessions",
+    "data_dir", "runs_dir", "log_sessions", "planner_extra_body", "decider_extra_body",
 })
+
+# Request-body keys the OpenAI-compatible adapter sets itself; extra_body
+# tables may not override them (config error, like the other validations).
+RESERVED_BODY_KEYS = frozenset({"model", "messages", "stream", "max_tokens", "stream_options"})
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -131,6 +136,13 @@ class Config:
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    # Extra keys merged into the chat-completions request body of the
+    # OpenAI-compatible providers (ollama, lmstudio, vllm, openrouter, ...),
+    # one table per role: the planner may keep the model's reasoning while
+    # the decider turns it off, e.g. [decider_extra_body.chat_template_kwargs]
+    # enable_thinking = false. The keys the adapter sets itself are refused.
+    planner_extra_body: dict = field(default_factory=dict)
+    decider_extra_body: dict = field(default_factory=dict)
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
@@ -242,6 +254,13 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         )
     elif isinstance(current, dict):
         expected, ok = "a table", isinstance(value, dict)
+        if ok and key in ("planner_extra_body", "decider_extra_body"):
+            clash = RESERVED_BODY_KEYS & value.keys()
+            if clash:
+                raise ValueError(
+                    f"config {key!r} cannot set {', '.join(sorted(clash))}: the adapter sets "
+                    "those request-body keys itself"
+                )
     else:
         return value
     if not ok:

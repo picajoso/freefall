@@ -81,7 +81,8 @@ def test_two_bytes_fire_the_kill_switch(brake):
         register = [c for c in brake.calls if c[:3] == ["hyprctl", "keyword", "bindn"]]
         assert len(register) == 1
         assert len(register[0]) == 4  # the whole bind value is ONE argv element
-        assert register[0][3] == f",Escape,exec,sh -c 'printf e > {fifo}'"
+        assert register[0][3] == f",Escape,exec,sh -c '[ -p {fifo} ] && printf e 1<>{fifo}'"
+        assert "[ -p " in register[0][3] and "1<>" in register[0][3]  # never blocks on a readerless FIFO
         with open(fifo, "wb") as f:
             f.write(b"ee")  # two Escape presses, quickly
         deadline = time.monotonic() + 2.0
@@ -115,12 +116,48 @@ def test_own_escape_presses_are_ignored(brake):
 
 
 def test_existing_bare_escape_bind_is_not_clobbered(brake):
-    brake.binds.append({"modmask": 0, "key": "ESCAPE"})  # uppercase, like real hyprctl
+    brake.binds.append({"modmask": 0, "key": "ESCAPE", "arg": "notify-send user bind"})  # uppercase like real hyprctl; no FIFO marker: the user's
     monitor = UserInputMonitor(KillSwitch())
     brake.start(monitor)
     assert monitor.error is not None and "Escape" in monitor.error
     assert not any("keyword" in c for c in brake.calls)  # never bind, never unbind
     assert not _fifo(brake.tmp_path).exists()
+
+
+def test_orphan_brake_bind_is_removed_and_replaced(brake):
+    # A crashed Freefall left its bind behind (atexit never ran): the arg
+    # mentions our FIFO name, so it is ours to remove.
+    brake.binds.append({
+        "modmask": 0,
+        "key": "ESCAPE",
+        "arg": "sh -c '[ -p /run/user/1000/freefall-brake-4242.fifo ] && printf e 1<>/run/user/1000/freefall-brake-4242.fifo'",
+    })
+    monitor = UserInputMonitor(KillSwitch())
+    brake.start(monitor)
+    assert monitor.error is None
+    firsts = [c[:3] for c in brake.calls]
+    assert firsts.index(["hyprctl", "keyword", "unbind"]) < firsts.index(["hyprctl", "keyword", "bindn"])
+    assert any(c[:3] == ["hyprctl", "keyword", "bindn"] for c in brake.calls)
+
+
+def test_stale_fifos_of_dead_processes_are_swept(brake, monkeypatch):
+    real_kill = os.kill
+
+    def fake_kill(pid, sig):
+        if pid == 424242:
+            raise ProcessLookupError  # that Freefall is gone: its FIFO is stale
+        return real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    stale = brake.tmp_path / "freefall-brake-424242.fifo"
+    stale.write_bytes(b"")
+    kept = brake.tmp_path / "freefall-brake-1.fifo"  # pid 1 exists: never touched
+    kept.write_bytes(b"")
+    monitor = UserInputMonitor(KillSwitch())
+    brake.start(monitor)
+    assert monitor.error is None
+    assert not stale.exists()
+    assert kept.exists()
 
 
 def test_modded_escape_bind_does_not_block_registration(brake):

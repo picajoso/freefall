@@ -42,6 +42,39 @@ SOCK = os.environ.get("FREEFALL_STT_SOCKET") or os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "freefall-stt.sock")
 ACCEPT_S = float(os.environ.get("FREEFALL_DICTATE_ACCEPT_S", "2"))
 SR = 16000
+# Language of this dictation: --lang en|es (or FREEFALL_DICTATE_LANG); the
+# server is asked for it per request, so one server serves both.
+LANG = os.environ.get("FREEFALL_DICTATE_LANG", "es")
+for _i, _a in enumerate(sys.argv[1:]):
+    if _a.startswith("--lang="):
+        LANG = _a.split("=", 1)[1]
+    elif _a == "--lang" and _i + 2 < len(sys.argv):
+        LANG = sys.argv[_i + 2]
+LANG = (LANG or "es").split("-")[0].lower()
+
+_MSG = {
+    "es": {
+        "mic": "Micrófono", "default": "por defecto", "keys": "Enter = listo · Tab = escribir · Esc = cancelar",
+        "noserver": "no arranca el servidor de voz (systemctl --user status freefall-stt)",
+        "notheard": "No te he oído.", "warming": "Preparando el micrófono… espera al punto rojo",
+        "loading": "Habla · (el texto saldrá al cargar el reconocimiento)", "listening": "Te escucho, habla",
+        "transcribing": "Transcribiendo…", "loading_final": "aún está cargando", "failed": "falló",
+        "fallback": "El modelo preciso {why}; uso el texto en directo (edítalo con e si hace falta).",
+        "nothing": "No he entendido nada.", "hint": "({n} s · Enter = ya · e = editar · Esc = cancelar)",
+        "cancelled": "Cancelado.",
+    },
+    "en": {
+        "mic": "Microphone", "default": "default", "keys": "Enter = done · Tab = type · Esc = cancel",
+        "noserver": "the speech server does not start (systemctl --user status freefall-stt)",
+        "notheard": "I did not hear you.", "warming": "Warming up the microphone… wait for the red dot",
+        "loading": "Speak · (text shows up once recognition has loaded)", "listening": "Listening, go ahead",
+        "transcribing": "Transcribing…", "loading_final": "is still loading", "failed": "failed",
+        "fallback": "The precise model {why}; using the live text (press e to edit it).",
+        "nothing": "I did not catch anything.", "hint": "({n} s · Enter = now · e = edit · Esc = cancel)",
+        "cancelled": "Cancelled.",
+    },
+}
+M = _MSG.get(LANG, _MSG["en"])
 NO_SPEECH_S = 12.0
 FINAL_WAIT_S = float(os.environ.get("FREEFALL_DICTATE_FINAL_WAIT_S", "6"))
 # The server marks an endpoint after 0.8 s of silence; we wait this much more
@@ -188,6 +221,7 @@ def transcribe(pcm: bytes, timeout: float = 60) -> str:
     boundary = uuid.uuid4().hex
     body = (f"--{boundary}\r\ncontent-disposition: form-data; name=\"model\"\r\n\r\n"
             f"cohere-transcribe-2.0-nano\r\n--{boundary}\r\n"
+            f"content-disposition: form-data; name=\"language\"\r\n\r\n{LANG}\r\n--{boundary}\r\n"
             f"content-disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
             f"content-type: audio/wav\r\n\r\n").encode() + wav_bytes(pcm) + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(f"{URL}/audio/transcriptions", data=body, method="POST",
@@ -235,8 +269,8 @@ def listen() -> tuple[str, bytes]:
     source = os.environ.get("FREEFALL_DICTATE_SOURCE") or bluez_source()
     mic = Mic(source)  # first: a Bluetooth mic takes the longest to wake up
     start_server()
-    say(f"{D}Micrófono: {source or 'por defecto'}{R}")
-    say(f"{D}Enter = listo · Tab = escribir · Esc = cancelar{R}")
+    say(f"{D}{M['mic']}: {source or M['default']}{R}")
+    say(f"{D}{M['keys']}{R}")
     state = {"segments": [], "partial": "", "heard": False, "error": None, "stream": None,
              "ready": False, "last": time.monotonic()}
 
@@ -246,8 +280,12 @@ def listen() -> tuple[str, bytes]:
     def stream() -> None:
         s = connect_stream(time.monotonic() + 25)
         if s is None:
-            state["error"] = "no arranca el servidor de voz (systemctl --user status freefall-stt)"
+            state["error"] = M["noserver"]
             return
+        try:
+            s.sendall(f"FFSTT lang={LANG}\n".encode())  # per-stream language header
+        except OSError:
+            pass
         state["stream"] = s
         sent = 0
 
@@ -314,19 +352,19 @@ def listen() -> tuple[str, bytes]:
             if not mic.live or not state["ready"]:
                 t0 = time.monotonic()  # the no-speech timeout starts once both are up
             if not state["heard"] and elapsed > NO_SPEECH_S:
-                line(f"{D}No te he oído.{R}")
+                line(f"{D}{M['notheard']}{R}")
                 say()
                 return "cancel", b""
             if elapsed > MAX_S:
                 return "audio", mic.stop()
             if not mic.live:
-                now = f"{D}Preparando el micrófono… espera al punto rojo{R}"
+                now = f"{D}{M['warming']}{R}"
             elif not state["ready"]:
-                now = f"{RED}●{R} Habla · {D}(el texto saldrá al cargar el reconocimiento){R}"
+                now = f"{RED}●{R} {D}{M['loading']}{R}"
             elif spoken():
                 now = f"{RED}●{R} {fit(spoken(), 2)}"
             else:
-                now = f"{RED}●{R} Te escucho, habla"
+                now = f"{RED}●{R} {M['listening']}"
             if now != shown:
                 line(now)
                 shown = now
@@ -357,7 +395,7 @@ def main() -> int:
             return 1
         if kind == "audio":
             pcm = value
-            line(f"{D}Transcribiendo…{R}")
+            line(f"{D}{M['transcribing']}{R}")
             quick = getattr(listen, "last_partial", "")
             try:
                 # With live text in hand, do not wait long for the precise
@@ -366,16 +404,16 @@ def main() -> int:
             except Exception as exc:
                 text = quick
                 line("")
-                why = "aún está cargando" if "timed out" in str(exc) else f"falló: {exc}"
-                say(f"{D}El modelo preciso {why}; uso el texto en directo (edítalo con e si hace falta).{R}")
+                why = M["loading_final"] if "timed out" in str(exc) else f"{M['failed']}: {exc}"
+                say(f"{D}{M['fallback'].format(why=why)}{R}")
             if not text:
-                line(f"{D}No he entendido nada.{R}")
+                line(f"{D}{M['nothing']}{R}")
                 say()
                 return 1
             deadline = time.monotonic() + ACCEPT_S
             while True:
                 left = deadline - time.monotonic()
-                hint = f"({max(0, left):.0f} s · Enter = ya · e = editar · Esc = cancelar)"
+                hint = M["hint"].format(n=f"{max(0, left):.0f}")
                 line(f"{GREEN}→{R} {B}{fit(text, len(hint) + 4)}{R}  {D}{hint}{R}")
                 if left <= 0:
                     break
@@ -384,7 +422,7 @@ def main() -> int:
                     break
                 if k == "esc":
                     line("")
-                    say(f"{D}Cancelado.{R}")
+                    say(f"{D}{M['cancelled']}{R}")
                     return 1
                 if k in ("e", "E", "tab"):
                     kind = "edit"

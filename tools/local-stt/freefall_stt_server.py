@@ -284,14 +284,25 @@ def stream_client(conn: socket.socket) -> None:
         rec = MODELS.recognizer
         if rec is None:
             raise RuntimeError("streaming is off (FREEFALL_STT_NO_STREAM=1)")
+        # Optional first line "FFSTT lang=en\n" picks this stream's language.
+        lang, last, pending = NEMOTRON_LANG, "", b""
+        head = conn.recv(6400)
+        if head.startswith(b"FFSTT "):
+            line, _, head = head.partition(b"\n")
+            for kv in line.decode(errors="ignore").split()[1:]:
+                if kv.startswith("lang="):
+                    code = kv[5:].split("-")[0].lower()
+                    lang = {"es": "es-ES", "en": "en-US"}.get(code, kv[5:])
+        pending = head
         s = rec.create_stream()
-        s.set_option("language", NEMOTRON_LANG)
+        s.set_option("language", lang)
         out.write(json.dumps({"ready": True}) + "\n")
-        last, pending = "", b""
+        first = True
         while True:
-            data = conn.recv(6400)
-            if not data:
+            data = b"" if first else conn.recv(6400)
+            if not first and not data:
                 break
+            first = False
             pending += data
             usable = len(pending) - len(pending) % 2
             samples = np.frombuffer(pending[:usable], dtype="<i2").astype(np.float32) / 32768.0

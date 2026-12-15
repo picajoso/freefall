@@ -353,3 +353,11 @@ def test_typing_into_a_terminal_is_held_unless_the_task_is_about_one(monkeypatch
     brain, _, backend, _ = make('type "ls"\n', max_turns=1, dry_run=False)
     asyncio.run(brain.run("escribe ls en la consola"))
     assert any(e.kind == "unicode" for e in backend.posted)
+
+
+def test_english_task_words_are_recognised():
+    from freefall.brain.loop import _mentions_terminal, _task_app
+
+    assert _task_app("open a new tab in the browser")[0] == "the browser"
+    assert _task_app("type ls in the console")[1][0] == "foot"
+    assert _mentions_terminal("send a message to the Claude Code terminal")

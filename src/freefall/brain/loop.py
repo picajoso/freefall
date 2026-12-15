@@ -971,7 +971,7 @@ _TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")
 
 
 def _mentions_terminal(task: str) -> bool:
-    return bool(re.search(r"(?<!\w)(terminal|consola|shell|claude code|cloud code)(?!\w)", (task or "").lower()))
+    return bool(re.search(r"(?<!\w)(terminal|consola|console|shell|claude code|cloud code)(?!\w)", (task or "").lower()))
 
 
 # App names a spoken task may use -> window classes (lowercase substrings).
@@ -981,6 +981,7 @@ _APPS = {
     "chromium": ("Chromium", ("chrom",)),
     "navegador": ("the browser", ("firefox", "chrom", "brave", "zen")),
     "browser": ("the browser", ("firefox", "chrom", "brave", "zen")),
+    "console": ("a terminal", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),
     "terminal": ("a terminal", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),
     "claude code": ("the terminal running Claude Code", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),
     "cloud code": ("the terminal running Claude Code", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),

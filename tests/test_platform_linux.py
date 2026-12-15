@@ -15,7 +15,7 @@ def _as_linux(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
 
 
-def _fake_linux_env(monkeypatch, *, wayland=True, hyprland=True, grim=True, hyprctl=True,
+def _fake_linux_env(monkeypatch, pw_record=True, *, wayland=True, hyprland=True, grim=True, hyprctl=True,
                     uinput_writable=True):
     """Control the env, tool lookups and /dev/uinput the doctor checks read."""
     for var in ("XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
@@ -26,7 +26,7 @@ def _fake_linux_env(monkeypatch, *, wayland=True, hyprland=True, grim=True, hypr
     if hyprland:
         monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig123")
     real_which = shutil.which
-    found = {"hyprctl": hyprctl, "grim": grim}
+    found = {"hyprctl": hyprctl, "grim": grim, "pw-record": pw_record}
 
     def fake_which(name, *args, **kwargs):
         if name in found:
@@ -180,14 +180,15 @@ def test_perm_checks_linux_reports_missing(monkeypatch):
     _as_linux(monkeypatch)
     from freefall import cli
 
-    _fake_linux_env(monkeypatch, wayland=False, hyprland=False, grim=False, hyprctl=False, uinput_writable=False)
+    _fake_linux_env(monkeypatch, wayland=False, hyprland=False, grim=False, hyprctl=False, uinput_writable=False,
+                    pw_record=False)
     monkeypatch.setitem(sys.modules, "sounddevice", None)  # the import must fail
     rows = {name: (status, why) for name, status, why in cli._perm_checks_linux()}
     assert rows["Wayland session"][0] == "MISSING"
     assert rows["Hyprland"][0] == "MISSING"
     assert rows["Screen capture"][0] == "MISSING"
     assert rows["Input injection"][0] == "MISSING"
-    assert rows["Microphone"] == ("not checked", "--voice needs pip install 'freefall[voice]'")
+    assert rows["Microphone"] == ("not checked", "--voice needs pw-record or pip install 'freefall[voice]'")
 
 
 def test_perm_checks_dispatches_to_linux(monkeypatch):
@@ -242,3 +243,13 @@ def test_doctor_output_on_linux_has_no_mac_advice(monkeypatch, capsys):
     assert "sudo pacman -S grim" in out
     assert "Wayland session" in out and "Hyprland" in out
     assert "start with freefall serve" in out
+
+
+def test_perm_checks_linux_mic_via_pipewire(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall import cli
+
+    _fake_linux_env(monkeypatch, wayland=True, hyprland=True, grim=True, hyprctl=True, uinput_writable=True)
+    monkeypatch.setitem(sys.modules, "sounddevice", None)
+    rows = {name: (status, why) for name, status, why in cli._perm_checks_linux()}
+    assert rows["Microphone"] == ("ok", "--voice via PipeWire pw-record")

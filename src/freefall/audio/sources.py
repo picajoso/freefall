@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import array
 import asyncio
+import os
+import shutil
+import sys
 import wave
 from pathlib import Path
 from typing import AsyncIterator
@@ -65,11 +68,51 @@ async def wav_chunks(path: str | Path, realtime: bool = True, chunk_ms: int = CH
         yield pcm[i : i + step], rate
 
 
+def pw_record_cmd(rate: int, source: str | None = None) -> list[str]:
+    """PipeWire capture of raw mono PCM16LE on stdout. `--raw` matters: without
+    it pw-record wraps stdout in a big-endian Sun AU stream."""
+    cmd = ["pw-record", "--raw", "--rate", str(rate), "--channels", "1", "--format", "s16"]
+    if source:
+        cmd += ["--target", source]
+    return cmd + ["-"]
+
+
+async def pw_mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS,
+                        source: str | None = None) -> AsyncIterator[tuple[bytes, int]]:
+    """Live microphone through PipeWire's pw-record (Linux, no extra packages).
+    Source: `source`, else FREEFALL_MIC_SOURCE, else PipeWire's default."""
+    proc = await asyncio.create_subprocess_exec(
+        *pw_record_cmd(rate, source or os.environ.get("FREEFALL_MIC_SOURCE") or None),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    step = rate * chunk_ms // 1000 * 2
+    try:
+        while True:
+            try:
+                data = await proc.stdout.readexactly(step)
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    yield exc.partial, rate
+                raise RuntimeError("pw-record stopped (is the microphone connected?)") from None
+            yield data, rate
+    finally:
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 2)
+            except asyncio.TimeoutError:
+                proc.kill()
+
+
 async def mic_chunks(rate: int = 16000, chunk_ms: int = CHUNK_MS) -> AsyncIterator[tuple[bytes, int]]:
-    """Live microphone via sounddevice (pip install 'freefall[voice]')."""
+    """Live microphone via sounddevice (pip install 'freefall[voice]'); on
+    Linux without it, via PipeWire's pw-record."""
     try:
         import sounddevice as sd
     except ImportError as exc:  # pragma: no cover - optional
+        if sys.platform.startswith("linux") and shutil.which("pw-record"):
+            async for chunk in pw_mic_chunks(rate, chunk_ms):
+                yield chunk
+            return
         raise RuntimeError("live mic needs the voice extra: pip install 'freefall[voice]'") from exc
     loop = asyncio.get_running_loop()
     q: asyncio.Queue[bytes] = asyncio.Queue()

@@ -1,0 +1,13 @@
+[Unit]
+Description=Freefall local speech-to-text (Cohere Transcribe Nano + Nemotron streaming)
+
+[Service]
+Type=simple
+Environment=HF_HOME=%h/.local/share/freefall-stt/hf
+Environment=HF_HUB_OFFLINE=1
+Environment=HF_HUB_DISABLE_PROGRESS_BARS=1
+Environment=TRANSFORMERS_VERBOSITY=error
+Environment=FREEFALL_STT_IDLE_S=600
+ExecStart=%h/.local/share/freefall-stt/venv/bin/python -I %h/freefall/tools/local-stt/freefall_stt_server.py
+Restart=no
+Nice=5

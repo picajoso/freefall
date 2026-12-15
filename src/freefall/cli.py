@@ -150,7 +150,10 @@ def _perm_checks_linux() -> list[tuple[str, str, str]]:
 
         rows.append(("Microphone", "ok", "--voice (optional extra installed)"))
     except Exception:
-        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
+        if shutil.which("pw-record"):
+            rows.append(("Microphone", "ok", "--voice via PipeWire pw-record"))
+        else:
+            rows.append(("Microphone", "not checked", "--voice needs pw-record or pip install 'freefall[voice]'"))
     return rows
 
 

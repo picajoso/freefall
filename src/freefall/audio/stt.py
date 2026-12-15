@@ -2,6 +2,9 @@
 
   openai:<model>      OpenAI /v1/audio/transcriptions (e.g. gpt-4o-mini-transcribe)
   groq:<model>        any OpenAI-compatible transcription endpoint via base_urls
+  local:<model>       an OpenAI-compatible server on this machine, e.g.
+                      tools/local-stt (base_urls.local, default
+                      http://127.0.0.1:8085/v1); no API key needed on loopback
   gemini:<model>      Google Gemini generateContent with inline WAV audio
   fake:<text>         returns fixed text (tests)
 """
@@ -17,6 +20,9 @@ import httpx
 
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
+
+
+LOCAL_STT_URL = "http://127.0.0.1:8085/v1"
 
 
 class STT(Protocol):
@@ -44,12 +50,12 @@ class OpenAITranscription:
         self.last_ms = 0.0
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
-        if not self._key:
+        if not self._key and not _is_loopback_url(self.base_url):
             raise RuntimeError(f"no API key for STT {self.name}")
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
-            headers={"authorization": f"Bearer {self._key}"},
+            headers={"authorization": f"Bearer {self._key}"} if self._key else {},
             data={"model": self.model, "response_format": "json"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
             timeout=httpx.Timeout(30.0),
@@ -58,6 +64,18 @@ class OpenAITranscription:
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {resp.text[:200]}")
         return (resp.json().get("text") or "").strip()
+
+
+def _is_loopback_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    from ..config import _is_loopback
+
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    return bool(host) and _is_loopback(host)
 
 
 class GeminiTranscription:
@@ -127,6 +145,9 @@ def make_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
     if vendor == "fake":
         return FakeSTT(model)
+    if vendor == "local":
+        return OpenAITranscription(model, config.api_key(vendor),
+                                   config.base_url(vendor) or LOCAL_STT_URL, vendor)
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor)
     if vendor == "gemini":

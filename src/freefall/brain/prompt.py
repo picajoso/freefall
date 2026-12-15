@@ -9,7 +9,7 @@ _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+
 _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
-_LINUX_SHORTCUTS = """- Prefer keyboard shortcuts: ctrl+l for the browser address bar, ctrl+t for a new tab, super+space opens the app launcher, super+return opens a terminal and super+w closes a window.
+_LINUX_SHORTCUTS = """- Prefer keyboard shortcuts: ctrl+l for the browser address bar, ctrl+t for a new tab, super+space opens the app launcher (it toggles: press it ONCE, then wait for the next screenshot to see it open before typing; a second press closes it), super+return opens a terminal and super+w closes a window.
 - Keys and text go to the focused window only. Before any shortcut or typing, check in the screenshot which window is focused (Hyprland draws a colored border around it). If the app you need is not focused, focus it first (click its window, or open it from the launcher) and wait for the next screenshot. Typing into the wrong window can send a chat message.
 - To search the web or open a site, with the browser focused press ctrl+t (new tab, the address bar already has the focus), then type and press return: no click needed. After clicking a field, wait for the next screenshot before typing.
 - Use ctrl+c and ctrl+v for the clipboard (in a terminal that is ctrl+shift+c and ctrl+shift+v). Delete removes the next character, backspace the previous one.

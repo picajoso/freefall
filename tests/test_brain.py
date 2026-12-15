@@ -338,3 +338,18 @@ def test_task_app_needs_exactly_one_app_family():
     assert _task_app("manda un mensaje a la terminal donde está Claude Code")[1][0] == "foot"
     assert _task_app("copia de Firefox a la terminal") is None
     assert _task_app("sube el volumen") is None
+
+
+def test_typing_into_a_terminal_is_held_unless_the_task_is_about_one(monkeypatch):
+    import freefall.brain.loop as loop
+
+    async def fake_focus():
+        return 'foot "omarchy: freefall"'
+
+    monkeypatch.setattr(loop, "_focused_window", fake_focus)
+    brain, _, backend, _ = make('type "comfyui"\npress return\n', max_turns=1, dry_run=False)
+    asyncio.run(brain.run("Abre la aplicación de ComfyUI"))
+    assert not any(e.kind == "unicode" for e in backend.posted)
+    brain, _, backend, _ = make('type "ls"\n', max_turns=1, dry_run=False)
+    asyncio.run(brain.run("escribe ls en la consola"))
+    assert any(e.kind == "unicode" for e in backend.posted)

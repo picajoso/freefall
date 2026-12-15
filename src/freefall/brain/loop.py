@@ -763,12 +763,17 @@ class Brain:
         """Linux: if the task names one app and another window has the focus,
         why typing now would go astray; "" when it looks fine or is unknown."""
         want = _task_app(self.task)
-        if want is None:
-            return ""
         focus = await _focused_window()
         if not focus:
             return ""
         cls = focus.split(" ", 1)[0].lower()
+        if want is None:
+            # A terminal runs what it is sent: never type into one by accident
+            # (the launcher did not open, or it closed again).
+            if any(c in cls for c in _TERMINALS) and not _mentions_terminal(self.task):
+                return (f"the focused window is a terminal ({focus}) and the task is not about a terminal. "
+                        "Open the app you need first (super+space once, then wait for the next screenshot).")
+            return ""
         if any(c in cls for c in want[1]):
             return ""
         return (f"the task is about {want[0]} but the focused window is {focus}. Focus {want[0]} first "
@@ -960,6 +965,13 @@ async def _focused_window() -> str:
         return await asyncio.wait_for(asyncio.to_thread(focused_window), 1.0)
     except Exception:
         return ""
+
+
+_TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")
+
+
+def _mentions_terminal(task: str) -> bool:
+    return bool(re.search(r"(?<!\w)(terminal|consola|shell|claude code|cloud code)(?!\w)", (task or "").lower()))
 
 
 # App names a spoken task may use -> window classes (lowercase substrings).

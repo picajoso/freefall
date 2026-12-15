@@ -1,0 +1,302 @@
+"""Linux uinput input backend: pure translations tested with a fake device.
+
+Nothing here touches /dev/uinput, hyprctl or wtype: the os/fcntl/subprocess/
+time/atexit references inside the module are swapped for recorders, in the
+same style as the Windows backend tests.
+"""
+from __future__ import annotations
+
+import os
+import struct
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+linux = pytest.importorskip("freefall.act.linux", reason="Linux backend needs fcntl")
+
+from freefall.act.events import HeldState, OSEvent, plan_events
+from freefall.act.keys import KEY_CODES
+from freefall.commands import parse_line
+
+
+@pytest.fixture
+def dev(monkeypatch):
+    """LinuxBackend side effects recorded instead of executed."""
+    rec = SimpleNamespace(
+        fd=42,
+        opened=[],
+        closes=[],
+        ioctls=[],  # (fd, request, arg)
+        events=[],  # parsed (type, code, value) from every os.write buffer
+        cmds=[],  # (argv, kwargs) passed to subprocess.run
+        sleeps=[],
+        atexit=[],
+        run_result=SimpleNamespace(returncode=0, stdout="", stderr=""),
+        run_exc=None,
+    )
+
+    def fake_open(path, flags):
+        rec.opened.append((path, flags))
+        return rec.fd
+
+    def fake_write(_fd, buf):
+        rec.events.extend((t, c, v) for _s, _us, t, c, v in struct.iter_unpack("llHHi", buf))
+
+    def fake_ioctl(fd, request, arg=0):
+        rec.ioctls.append((fd, request, arg))
+        return 0
+
+    def fake_run(cmd, **kwargs):
+        rec.cmds.append((list(cmd), kwargs))
+        if rec.run_exc is not None:
+            raise rec.run_exc
+        return rec.run_result
+
+    monkeypatch.setattr(linux, "os", SimpleNamespace(
+        open=fake_open,
+        write=fake_write,
+        close=lambda fd: rec.closes.append(fd),
+        O_WRONLY=os.O_WRONLY,
+        O_NONBLOCK=os.O_NONBLOCK,
+    ))
+    monkeypatch.setattr(linux, "fcntl", SimpleNamespace(ioctl=fake_ioctl))
+    monkeypatch.setattr(linux, "subprocess", SimpleNamespace(run=fake_run))
+    monkeypatch.setattr(linux, "time", SimpleNamespace(sleep=lambda s: rec.sleeps.append(s)))
+    monkeypatch.setattr(linux, "atexit", SimpleNamespace(register=rec.atexit.append))
+    return rec
+
+
+def test_ioctl_numbers_match_the_kernel():
+    assert linux.UI_SET_EVBIT == 0x40045564  # _IOW('U', 100, int)
+    assert linux.UI_SET_KEYBIT == 0x40045565  # _IOW('U', 101, int)
+    assert linux.UI_SET_RELBIT == 0x40045566  # _IOW('U', 102, int)
+    assert linux.UI_DEV_SETUP == 0x405c5503  # _IOW('U', 3, struct uinput_setup)
+    assert linux.UI_DEV_CREATE == 0x5501  # _IO('U', 1)
+    assert linux.UI_DEV_DESTROY == 0x5502  # _IO('U', 2)
+
+
+def test_device_is_created_lazily_and_fully_configured(dev):
+    b = linux.LinuxBackend()
+    assert dev.opened == []  # nothing before the first event that needs it
+
+    b.post(OSEvent("key_down", key="a", keycode=KEY_CODES["a"]))
+
+    assert dev.opened == [("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)]
+    evbits = [arg for _fd, req, arg in dev.ioctls if req == linux.UI_SET_EVBIT]
+    assert evbits == [linux.EV_KEY, linux.EV_REL, linux.EV_SYN]
+    keybits = {arg for _fd, req, arg in dev.ioctls if req == linux.UI_SET_KEYBIT}
+    assert keybits == {linux.BTN_LEFT, linux.BTN_RIGHT, linux.BTN_MIDDLE, *linux.LINUX_KEYCODES.values()}
+    relbits = [arg for _fd, req, arg in dev.ioctls if req == linux.UI_SET_RELBIT]
+    assert relbits == [linux.REL_X, linux.REL_Y, linux.REL_WHEEL, linux.REL_HWHEEL]
+    assert [(fd, req) for fd, req, _arg in dev.ioctls[-2:]] == [(dev.fd, linux.UI_DEV_SETUP), (dev.fd, linux.UI_DEV_CREATE)]
+    assert dev.sleeps == [0.3]
+    assert dev.events == [(linux.EV_KEY, 30, 1), (linux.EV_SYN, 0, 0)]  # KEY_A down + SYN
+
+
+def test_device_setup_struct(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("key_down", key="a", keycode=0))
+    setup = next(arg for _fd, req, arg in dev.ioctls if req == linux.UI_DEV_SETUP)
+    assert len(setup) == 92
+    bustype, vendor, product, version, name, ff = struct.unpack("HHHH80sI", setup)
+    assert (bustype, vendor, product, version) == (linux.BUS_USB, 0x1234, 0x5678, 0)
+    assert name.rstrip(b"\x00") == b"freefall-virtual-input"
+    assert ff == 0
+
+
+def test_left_click_moves_then_presses_and_releases(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_move", 100, 200))
+    b.post(OSEvent("mouse_down", button="left"))
+    b.post(OSEvent("mouse_up", button="left"))
+
+    assert [cmd for cmd, _kw in dev.cmds] == [["hyprctl", "dispatch", "movecursor", "100", "200"]]
+    assert dev.cmds[0][1]["timeout"] == 2
+    assert dev.events == [
+        (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, linux.SYN_REPORT, 0),
+        (linux.EV_KEY, linux.BTN_LEFT, 0), (linux.EV_SYN, linux.SYN_REPORT, 0),
+    ]
+
+
+def test_coordinates_move_before_each_button_event(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_down", 100, 200, button="right"))
+    b.post(OSEvent("mouse_up", 100, 200, button="right"))
+    b.post(OSEvent("mouse_down", 5, 6, button="middle"))
+
+    assert [cmd for cmd, _kw in dev.cmds] == [
+        ["hyprctl", "dispatch", "movecursor", "100", "200"],
+        ["hyprctl", "dispatch", "movecursor", "100", "200"],
+        ["hyprctl", "dispatch", "movecursor", "5", "6"],
+    ]
+    codes = [c for t, c, _v in dev.events if t == linux.EV_KEY]
+    assert codes == [linux.BTN_RIGHT, linux.BTN_RIGHT, linux.BTN_MIDDLE]
+
+
+def test_unknown_mouse_button_raises(dev):
+    b = linux.LinuxBackend()
+    with pytest.raises(ValueError, match="unknown mouse button"):
+        b.post(OSEvent("mouse_down", button="side"))
+
+
+def test_double_click_posts_both_pairs(dev):
+    b = linux.LinuxBackend()
+    for state in (1, 2):  # the event list already holds the down/up pairs
+        b.post(OSEvent("mouse_down", button="left", click_state=state))
+        b.post(OSEvent("mouse_up", button="left", click_state=state))
+    assert dev.events == [
+        (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, 0, 0),
+        (linux.EV_KEY, linux.BTN_LEFT, 0), (linux.EV_SYN, 0, 0),
+    ] * 2
+    assert dev.cmds == []  # no coordinates: the cursor stays put
+
+
+def test_drag_moves_with_the_button_held(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_move", 10, 10))
+    b.post(OSEvent("mouse_down", 10, 10, button="left"))
+    b.post(OSEvent("mouse_drag", 20, 30))
+    b.post(OSEvent("mouse_drag", 30, 50))
+    b.post(OSEvent("mouse_up", 30, 50, button="left"))
+
+    assert [cmd for cmd, _kw in dev.cmds] == [
+        ["hyprctl", "dispatch", "movecursor", "10", "10"],
+        ["hyprctl", "dispatch", "movecursor", "10", "10"],
+        ["hyprctl", "dispatch", "movecursor", "20", "30"],
+        ["hyprctl", "dispatch", "movecursor", "30", "50"],
+        ["hyprctl", "dispatch", "movecursor", "30", "50"],
+    ]
+    assert dev.events == [
+        (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, 0, 0),
+        (linux.EV_KEY, linux.BTN_LEFT, 0), (linux.EV_SYN, 0, 0),
+    ]
+
+
+def test_press_ctrl_t_uses_linux_keycodes(dev):
+    b = linux.LinuxBackend()
+    for e in plan_events(parse_line("press ctrl+t"), None, HeldState()):
+        b.post(e)
+    assert dev.events == [
+        (linux.EV_KEY, 29, 1), (linux.EV_SYN, 0, 0),  # KEY_LEFTCTRL down
+        (linux.EV_KEY, 20, 1), (linux.EV_SYN, 0, 0),  # KEY_T down
+        (linux.EV_KEY, 20, 0), (linux.EV_SYN, 0, 0),  # KEY_T up
+        (linux.EV_KEY, 29, 0), (linux.EV_SYN, 0, 0),  # KEY_LEFTCTRL up
+    ]
+
+
+def test_scroll_maps_cg_line_units_to_linux_wheel(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("scroll", 10, 20, dx=0, dy=-3))  # CG: dy -3 = 3 lines down
+    assert [cmd for cmd, _kw in dev.cmds] == [["hyprctl", "dispatch", "movecursor", "10", "20"]]
+    assert dev.events == [(linux.EV_REL, linux.REL_WHEEL, -1), (linux.EV_SYN, 0, 0)] * 3
+
+    b.post(OSEvent("scroll", None, None, dx=-2, dy=1))  # CG: dx -2 = right, dy +1 = up
+    assert len(dev.cmds) == 1  # no coordinates: no move
+    assert dev.events[6:] == [
+        (linux.EV_REL, linux.REL_WHEEL, 1), (linux.EV_SYN, 0, 0),
+        (linux.EV_REL, linux.REL_HWHEEL, 1), (linux.EV_SYN, 0, 0),
+        (linux.EV_REL, linux.REL_HWHEEL, 1), (linux.EV_SYN, 0, 0),
+    ]
+
+
+def test_unicode_runs_wtype_with_the_exact_text(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("unicode", text="ñ@€"))
+    assert dev.cmds[0][0] == ["wtype", "--", "ñ@€"]
+    assert dev.cmds[0][1]["timeout"] == 10
+    assert dev.opened == []  # text needs no virtual device
+
+
+def test_wtype_failure_raises_oserror_with_stderr(dev):
+    dev.run_result = SimpleNamespace(returncode=1, stdout="", stderr="wtype: cannot connect")
+    b = linux.LinuxBackend()
+    with pytest.raises(OSError, match="cannot connect"):
+        b.post(OSEvent("unicode", text="hola"))
+
+
+def test_missing_wtype_raises_oserror(dev):
+    dev.run_exc = FileNotFoundError(2, "No such file or directory")
+    b = linux.LinuxBackend()
+    with pytest.raises(OSError, match="wtype not found"):
+        b.post(OSEvent("unicode", text="hola"))
+
+
+def test_escape_key_down_marks_own_escape(dev, monkeypatch):
+    calls = []
+    monkeypatch.setattr(linux.selfinput, "mark_own_escape", lambda: calls.append(1))
+    b = linux.LinuxBackend()
+    b.post(OSEvent("key_down", key="escape", keycode=KEY_CODES["escape"]))
+    b.post(OSEvent("key_up", key="escape", keycode=KEY_CODES["escape"]))
+    assert calls == [1]  # only the down press is marked
+    assert dev.events[0] == (linux.EV_KEY, 1, 1)  # KEY_ESC down
+
+
+def test_key_map_covers_every_shared_name():
+    assert set(KEY_CODES) - set(linux.LINUX_KEYCODES) == {"fn", "help"}
+    assert linux.LINUX_KEYCODES["a"] == 30
+    assert linux.LINUX_KEYCODES["t"] == 20
+    assert linux.LINUX_KEYCODES["cmd"] == 125  # KEY_LEFTMETA
+    assert linux.LINUX_KEYCODES["option"] == 56  # KEY_LEFTALT
+    assert linux.LINUX_KEYCODES["control"] == 29  # KEY_LEFTCTRL
+    assert linux.LINUX_KEYCODES["delete"] == 14  # Backspace on a Mac keyboard
+    assert linux.LINUX_KEYCODES["forwarddelete"] == 111  # Delete
+    assert linux.LINUX_KEYCODES["return"] == 28  # KEY_ENTER
+    assert linux.LINUX_KEYCODES["escape"] == 1  # KEY_ESC
+
+
+def test_unmapped_key_raises_value_error(dev):
+    b = linux.LinuxBackend()
+    with pytest.raises(ValueError, match="unavailable key"):
+        b.post(OSEvent("key_down", key="fn", keycode=KEY_CODES["fn"]))
+
+
+def test_movecursor_failure_raises_oserror(dev):
+    dev.run_result = SimpleNamespace(returncode=1, stdout="", stderr="bad dispatch")
+    b = linux.LinuxBackend()
+    with pytest.raises(OSError, match="bad dispatch"):
+        b.post(OSEvent("mouse_move", 1, 2))
+
+    dev.run_exc = FileNotFoundError(2, "No such file or directory")
+    with pytest.raises(OSError, match="hyprctl not found"):
+        b.post(OSEvent("mouse_move", 1, 2))
+
+
+def test_sleep_event_only_sleeps(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("sleep", ms=250))
+    assert dev.sleeps == [0.25]
+    assert dev.opened == [] and dev.cmds == []
+
+
+def test_unknown_event_kind_raises(dev):
+    b = linux.LinuxBackend()
+    with pytest.raises(ValueError, match="unknown event kind"):
+        b.post(OSEvent("bogus"))
+
+
+def test_close_destroys_device_and_reopens_lazily(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("key_down", key="a", keycode=0))
+    assert dev.atexit == [b.close]  # cleanup registered for interpreter exit
+
+    b.close()
+    b.close()  # idempotent
+    assert [(fd, req) for fd, req, _arg in dev.ioctls if req == linux.UI_DEV_DESTROY] == [(dev.fd, linux.UI_DEV_DESTROY)]
+    assert dev.closes == [dev.fd]
+
+    b.post(OSEvent("key_down", key="b", keycode=0))  # lazily recreated
+    assert len(dev.opened) == 2
+
+
+def test_backend_factory_returns_linux_backend(monkeypatch):
+    from freefall.act import backend
+    from freefall.act.quartz import DryRunBackend
+
+    monkeypatch.setattr(backend, "sys", SimpleNamespace(platform="linux"))
+    instance = backend.live_backend()
+    assert isinstance(instance, linux.LinuxBackend)
+    assert instance.name == "uinput"
+    assert instance._fd is None  # constructed without touching the device
+    # dry-run never touches the platform backend
+    assert isinstance(backend.make_input_backend(False), DryRunBackend)

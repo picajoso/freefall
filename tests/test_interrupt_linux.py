@@ -161,6 +161,19 @@ def test_two_bytes_fire_the_kill_switch(brake):
         stop_brake(monitor)
 
 
+def test_the_lua_bind_excludes_the_virtual_keyboards(brake):
+    # Real Drive mode: every `wtype` run made Hyprland fire the bare-Escape
+    # bind once, so two typed text chunks became Esc x2 and the brake tripped
+    # by itself. The registered Lua must exclude both virtual input devices
+    # by name, exactly as `hyprctl devices -j` reports them.
+    monitor = UserInputMonitor(KillSwitch())
+    brake.start(monitor)
+    script = _evals(brake)[0][2]
+    assert "device = {inclusive = false, list = {" in script
+    assert "[==[hl-virtual-keyboard-wtype]==]" in script  # wtype's virtual keyboard
+    assert "[==[freefall-virtual-input]==]" in script  # our uinput device (act/linux.py)
+
+
 def test_own_escape_presses_are_ignored(brake):
     seen = []
     killed = []

@@ -4,9 +4,12 @@
   that can exclude apps by bundle id. The GPU scales to the target size, so a
   5K display costs about the same as a 1280 px one.
 - mss: portable fallback (CGWindowListCreateImage on macOS). Scales on CPU.
+- grim: Linux/Wayland screenshot tool; mss does not work on Wayland.
 """
 from __future__ import annotations
 
+import io
+import subprocess
 import sys
 import threading
 import time
@@ -130,8 +133,40 @@ class MSSBackend:
         return downscale(img, max_edge)
 
 
+class GrimBackend:
+    name = "grim"
+
+    def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
+        from .displays_linux import monitor_name
+
+        name = monitor_name(display.display_id)
+        if name:
+            cmd = ["grim", "-t", "ppm", "-o", name, "-"]
+        else:
+            # grim -g takes logical compositor coordinates.
+            geo = f"{int(display.x)},{int(display.y)} {int(display.width_pt)}x{int(display.height_pt)}"
+            cmd = ["grim", "-t", "ppm", "-g", geo, "-"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=3)
+        except FileNotFoundError as exc:
+            raise CaptureError("grim not found: install grim (the Wayland screenshot tool)") from exc
+        if proc.returncode != 0:
+            detail = proc.stderr.decode(errors="replace").strip() or f"exit {proc.returncode}"
+            raise CaptureError(f"grim failed: {detail}")
+        img = Image.open(io.BytesIO(proc.stdout))
+        return downscale(img.convert("RGB"), max_edge)
+
+
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
     errors = []
+    if sys.platform.startswith("linux"):
+        if exclude_bundle_ids:
+            raise CaptureError("--exclude-app requires macOS. Linux captures the entire selected display.")
+        if prefer in ("sck", "screencapturekit"):
+            raise CaptureError("sck is macOS-only; the Linux backend is grim")
+        if prefer in ("auto", "grim"):
+            return GrimBackend()
+        raise CaptureError(f"unknown capture backend {prefer} on Linux; use grim")
     if sys.platform == "win32":
         if exclude_bundle_ids:
             raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")

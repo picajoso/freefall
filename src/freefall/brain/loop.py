@@ -153,6 +153,7 @@ class Brain:
         self.user_idle = user_idle
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
+        self._seen_clicks: list[tuple[int, int]] = []  # live pixel clicks of earlier turns
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -565,6 +566,7 @@ class Brain:
         # seen the screen after the click.
         clicked_blind = False
         held_back: list[str] = []
+        turn_clicks: list[tuple[int, int]] = []
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
             nonlocal n_cmds, done_queued, clicked_blind
@@ -587,7 +589,12 @@ class Brain:
                     self._log("held_after_click", turn=turn, raw=p.raw)
                     continue
                 if not self.cfg.dry_run and not self.cfg.guide and p.verb in ("click", "double"):
-                    clicked_blind = True
+                    pt = (p.args["x"], p.args["y"])
+                    # Clicking again where an earlier turn clicked: the model
+                    # has seen the screen after that click, so typing may follow.
+                    if not any(abs(pt[0] - x) <= 24 and abs(pt[1] - y) <= 24 for x, y in self._seen_clicks):
+                        clicked_blind = True
+                    turn_clicks.append(pt)
                 n_cmds += 1
                 t = ActionTiming(
                     turn=turn,
@@ -653,6 +660,7 @@ class Brain:
                     await aclose()
                 except Exception:
                     pass
+        self._seen_clicks.extend(turn_clicks)
         if held_back:
             self.feedback.append(
                 f"Not run: {'; '.join(held_back)}. After a click, look at the new screenshot to check "

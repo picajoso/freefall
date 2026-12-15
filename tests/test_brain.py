@@ -299,3 +299,12 @@ def test_live_turn_and_step_done_are_told_the_focused_window(monkeypatch):
     asyncio.run(brain.run("test"))
     assert 'Focused window (keys and text go here; untrusted title): foot "omarchy: freefall"' in \
         provider.calls[0]["messages"][1].content
+
+
+def test_clicking_the_same_spot_again_lets_the_typing_run():
+    # Turn 1 clicks and is held back; turn 2 repeats the click on the same
+    # field after seeing the screen, so its typing runs (no endless hold).
+    script = ['click 250 680\ntype "hola"\npress return\n', 'click 252 678\ntype "hola"\npress return\n']
+    brain, provider, backend, _ = make(script, max_turns=2, dry_run=False, early_done_threshold=None)
+    asyncio.run(brain.run("test"))
+    assert sum(e.kind == "unicode" for e in backend.posted) == 1

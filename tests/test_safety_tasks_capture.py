@@ -196,3 +196,15 @@ def test_ring_wait_for_change():
         assert f is not None and f.t == 2.0 and f.seq == 2
 
     run(go())
+
+
+def test_trailing_newline_is_not_multiline_but_inner_one_is():
+    import asyncio
+
+    from freefall.commands import parse_line
+    from freefall.safety.gate import SafetyGate
+
+    gate = SafetyGate(None)
+    assert gate.rule_check(parse_line('type "ls -la\\n"')) is None
+    v = gate.rule_check(parse_line('type "hola\\nadios"'))
+    assert v is not None and v.action == "confirm"

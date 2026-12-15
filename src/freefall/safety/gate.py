@@ -191,8 +191,11 @@ class SafetyGate:
                     sys.platform == "win32" and WINDOWS_DENY_TEXT.search(text)):
                 return Verdict("deny", "dangerous shell text")
             self.typed = (self.typed + text)[-TYPED_BUFFER:]
-            if "\n" in text or "\r" in text:
+            body = text.rstrip("\r\n")
+            if "\n" in body or "\r" in body:
                 # Typing this presses Return mid-text in whatever app has focus.
+                # A single trailing newline is just `press return` after the
+                # text: the risk check below judges it like one.
                 return Verdict("confirm", "multiline text presses Return")
         if cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}:
             self.typed = ""  # the text was submitted; the buffer is stale

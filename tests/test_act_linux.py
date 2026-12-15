@@ -20,6 +20,12 @@ from freefall.act.keys import KEY_CODES
 from freefall.commands import parse_line
 
 
+def eval_move(x: int, y: int) -> list[str]:
+    """The exact argv of the Lua dispatch, verified against Hyprland 0.57.2:
+    hl.dsp.cursor.move takes ONE table, and dispatch is a hl.dispatch shortcut."""
+    return ["hyprctl", "eval", f"hl.dispatch(hl.dsp.cursor.move({{x = {x}, y = {y}}}))"]
+
+
 @pytest.fixture
 def dev(monkeypatch):
     """LinuxBackend side effects recorded instead of executed."""
@@ -32,7 +38,8 @@ def dev(monkeypatch):
         cmds=[],  # (argv, kwargs) passed to subprocess.run
         sleeps=[],
         atexit=[],
-        run_result=SimpleNamespace(returncode=0, stdout="", stderr=""),
+        run_result=SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+        run_queue=[],  # per-call results while non-empty (probe + fallback)
         run_exc=None,
     )
 
@@ -51,7 +58,7 @@ def dev(monkeypatch):
         rec.cmds.append((list(cmd), kwargs))
         if rec.run_exc is not None:
             raise rec.run_exc
-        return rec.run_result
+        return rec.run_queue.pop(0) if rec.run_queue else rec.run_result
 
     monkeypatch.setattr(linux, "os", SimpleNamespace(
         open=fake_open,
@@ -111,7 +118,7 @@ def test_left_click_moves_then_presses_and_releases(dev):
     b.post(OSEvent("mouse_down", button="left"))
     b.post(OSEvent("mouse_up", button="left"))
 
-    assert [cmd for cmd, _kw in dev.cmds] == [["hyprctl", "dispatch", "movecursor", "100", "200"]]
+    assert [cmd for cmd, _kw in dev.cmds] == [eval_move(100, 200)]
     assert dev.cmds[0][1]["timeout"] == 2
     assert dev.events == [
         (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, linux.SYN_REPORT, 0),
@@ -125,11 +132,7 @@ def test_coordinates_move_before_each_button_event(dev):
     b.post(OSEvent("mouse_up", 100, 200, button="right"))
     b.post(OSEvent("mouse_down", 5, 6, button="middle"))
 
-    assert [cmd for cmd, _kw in dev.cmds] == [
-        ["hyprctl", "dispatch", "movecursor", "100", "200"],
-        ["hyprctl", "dispatch", "movecursor", "100", "200"],
-        ["hyprctl", "dispatch", "movecursor", "5", "6"],
-    ]
+    assert [cmd for cmd, _kw in dev.cmds] == [eval_move(100, 200), eval_move(100, 200), eval_move(5, 6)]
     codes = [c for t, c, _v in dev.events if t == linux.EV_KEY]
     assert codes == [linux.BTN_RIGHT, linux.BTN_RIGHT, linux.BTN_MIDDLE]
 
@@ -161,11 +164,11 @@ def test_drag_moves_with_the_button_held(dev):
     b.post(OSEvent("mouse_up", 30, 50, button="left"))
 
     assert [cmd for cmd, _kw in dev.cmds] == [
-        ["hyprctl", "dispatch", "movecursor", "10", "10"],
-        ["hyprctl", "dispatch", "movecursor", "10", "10"],
-        ["hyprctl", "dispatch", "movecursor", "20", "30"],
-        ["hyprctl", "dispatch", "movecursor", "30", "50"],
-        ["hyprctl", "dispatch", "movecursor", "30", "50"],
+        eval_move(10, 10),
+        eval_move(10, 10),
+        eval_move(20, 30),
+        eval_move(30, 50),
+        eval_move(30, 50),
     ]
     assert dev.events == [
         (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, 0, 0),
@@ -188,7 +191,7 @@ def test_press_ctrl_t_uses_linux_keycodes(dev):
 def test_scroll_maps_cg_line_units_to_linux_wheel(dev):
     b = linux.LinuxBackend()
     b.post(OSEvent("scroll", 10, 20, dx=0, dy=-3))  # CG: dy -3 = 3 lines down
-    assert [cmd for cmd, _kw in dev.cmds] == [["hyprctl", "dispatch", "movecursor", "10", "20"]]
+    assert [cmd for cmd, _kw in dev.cmds] == [eval_move(10, 20)]
     assert dev.events == [(linux.EV_REL, linux.REL_WHEEL, -1), (linux.EV_SYN, 0, 0)] * 3
 
     b.post(OSEvent("scroll", None, None, dx=-2, dy=1))  # CG: dx -2 = right, dy +1 = up
@@ -251,13 +254,62 @@ def test_unmapped_key_raises_value_error(dev):
         b.post(OSEvent("key_down", key="fn", keycode=KEY_CODES["fn"]))
 
 
-def test_movecursor_failure_raises_oserror(dev):
-    dev.run_result = SimpleNamespace(returncode=1, stdout="", stderr="bad dispatch")
+def test_move_tries_lua_eval_first_and_caches_it(dev):
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_move", 10, 20))
+    assert [cmd for cmd, _kw in dev.cmds] == [eval_move(10, 20)]
+    assert dev.cmds[0][1]["timeout"] == 2
+    b.post(OSEvent("mouse_move", 30, 40))  # cached eval: no second probe
+    assert [cmd for cmd, _kw in dev.cmds] == [eval_move(10, 20), eval_move(30, 40)]
+
+
+def test_old_hyprland_falls_back_to_movecursor_and_caches_it(dev):
+    dev.run_queue = [
+        SimpleNamespace(returncode=0, stdout="unknown request", stderr=""),  # hyprlang build
+        SimpleNamespace(returncode=0, stdout="ok", stderr=""),
+    ]
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_move", 10, 20))
+    assert [cmd for cmd, _kw in dev.cmds] == [
+        eval_move(10, 20),
+        ["hyprctl", "dispatch", "movecursor", "10", "20"],
+    ]
+    b.post(OSEvent("mouse_move", 30, 40))  # cached dispatch: eval never retried
+    assert [cmd for cmd, _kw in dev.cmds] == [
+        eval_move(10, 20),
+        ["hyprctl", "dispatch", "movecursor", "10", "20"],
+        ["hyprctl", "dispatch", "movecursor", "30", "40"],
+    ]
+
+
+def test_both_move_methods_failing_raises_oserror_with_the_text(dev):
+    dev.run_queue = [
+        SimpleNamespace(returncode=0, stdout="unknown request", stderr=""),
+        SimpleNamespace(returncode=7, stdout="error: ... ) expected near ...", stderr=""),
+    ]
+    b = linux.LinuxBackend()
+    with pytest.raises(OSError, match="expected near"):
+        b.post(OSEvent("mouse_move", 10, 20))
+
+
+def test_eval_error_other_than_unknown_request_raises_oserror(dev):
+    dev.run_result = SimpleNamespace(returncode=1, stdout="error: bad dispatch", stderr="")
     b = linux.LinuxBackend()
     with pytest.raises(OSError, match="bad dispatch"):
         b.post(OSEvent("mouse_move", 1, 2))
 
+
+def test_error_stdout_with_exit_code_zero_still_raises(dev):
+    # hyprctl sometimes returns 0 with an error on stdout: only "ok" counts.
+    dev.run_result = SimpleNamespace(returncode=0, stdout="error: ... ) expected near ...", stderr="")
+    b = linux.LinuxBackend()
+    with pytest.raises(OSError, match="expected near"):
+        b.post(OSEvent("mouse_move", 1, 2))
+
+
+def test_missing_hyprctl_raises_oserror(dev):
     dev.run_exc = FileNotFoundError(2, "No such file or directory")
+    b = linux.LinuxBackend()
     with pytest.raises(OSError, match="hyprctl not found"):
         b.post(OSEvent("mouse_move", 1, 2))
 

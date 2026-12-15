@@ -3,8 +3,10 @@
 Wayland exposes no global injection API like CGEvent or SendInput, so the
 backend combines the three pieces a Hyprland session leaves us:
 
-- pointer position through `hyprctl dispatch movecursor` (integers in
-  logical layout pixels, the same space as capture's DisplayGeometry),
+- pointer position through hyprctl (integers in logical layout pixels, the
+  same space as capture's DisplayGeometry): `eval "hl.dispatch(...)"` on
+  Lua-config Hyprland (0.57+), falling back to `dispatch movecursor` on
+  hyprlang builds,
 - buttons, keys and wheel through a virtual evdev device on /dev/uinput,
 - text through `wtype`, which types Unicode over the virtual-keyboard
   protocol independent of the keyboard layout (the user's layout is
@@ -96,6 +98,8 @@ class LinuxBackend:
     def __init__(self) -> None:
         self._fd: int | None = None
         self._atexit_done = False
+        # Which hyprctl move dispatch this Hyprland speaks; probed on first use.
+        self._move_kind: str | None = None
 
     def _ensure_device(self) -> int:
         """Open and configure the virtual device once, on first use."""
@@ -131,20 +135,55 @@ class LinuxBackend:
         syn = struct.pack(_EVENT_FMT, 0, 0, EV_SYN, SYN_REPORT, 0)
         os.write(fd, event + syn)
 
-    def _move(self, x: float, y: float) -> None:
-        px, py = int(round(x)), int(round(y))
+    @staticmethod
+    def _move_eval_expr(px: int, py: int) -> str:
+        # Hyprland with Lua config (0.57+): dispatch is a shortcut for
+        # hl.dispatch(...), and hl.dsp.cursor.move takes ONE table.
+        return f"hl.dispatch(hl.dsp.cursor.move({{x = {px}, y = {py}}}))"
+
+    def _move_argv(self, px: int, py: int) -> list[str]:
+        if self._move_kind == "dispatch":
+            return ["hyprctl", "dispatch", "movecursor", str(px), str(py)]
+        return ["hyprctl", "eval", self._move_eval_expr(px, py)]
+
+    @staticmethod
+    def _run_hyprctl(argv: list[str]):
         try:
-            proc = subprocess.run(
-                ["hyprctl", "dispatch", "movecursor", str(px), str(py)],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
+            return subprocess.run(argv, capture_output=True, text=True, timeout=2)
         except FileNotFoundError as exc:
             raise OSError("hyprctl not found: install Hyprland and run Freefall inside a Hyprland session") from exc
-        if proc.returncode != 0:
-            detail = proc.stderr.strip() or f"exit {proc.returncode}"
-            raise OSError(f"hyprctl dispatch movecursor {px} {py} failed: {detail}")
+
+    @staticmethod
+    def _hyprctl_detail(proc) -> str:
+        return proc.stdout.strip() or proc.stderr.strip() or f"exit {proc.returncode}"
+
+    def _move(self, x: float, y: float) -> None:
+        px, py = int(round(x)), int(round(y))
+        if self._move_kind is None:
+            self._move_first(px, py)
+            return
+        # The kind is cached: success is stdout "ok" only — hyprctl sometimes
+        # returns 0 with an error on stdout, so the exit code proves nothing.
+        proc = self._run_hyprctl(self._move_argv(px, py))
+        if proc.stdout.strip() != "ok":
+            raise OSError(f"hyprctl move failed: {self._hyprctl_detail(proc)}")
+
+    def _move_first(self, px: int, py: int) -> None:
+        """The first move of the instance also detects the dispatch style and
+        caches it. Hyprland with Lua config answers `hyprctl eval "hl.dispatch
+        (...)"` with "ok"; old hyprlang builds reject eval with "unknown
+        request", where the classic movecursor dispatch is what works."""
+        proc = self._run_hyprctl(["hyprctl", "eval", self._move_eval_expr(px, py)])
+        out = proc.stdout.strip()
+        if out == "ok":
+            self._move_kind = "eval"
+            return
+        if out != "unknown request":
+            raise OSError(f"hyprctl eval failed: {self._hyprctl_detail(proc)}")
+        proc = self._run_hyprctl(["hyprctl", "dispatch", "movecursor", str(px), str(py)])
+        if proc.stdout.strip() != "ok":
+            raise OSError(f"hyprctl dispatch movecursor failed: {self._hyprctl_detail(proc)}")
+        self._move_kind = "dispatch"
 
     def _type_text(self, text: str) -> None:
         if not text:

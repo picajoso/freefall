@@ -483,6 +483,10 @@ class Brain:
             if t.app_response_t is not None and t.feedback_t is None and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq:
                 t.feedback_t = request_t
         cursor_px = self._cursor_px(frame)
+        focus = "" if self.cfg.dry_run else await _focused_window()
+        if focus:
+            # Keys go to this window: the model must not type into the wrong one.
+            self.feedback.append(f"Focused window (keys and text go here; untrusted title): {focus}")
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -734,6 +738,10 @@ class Brain:
         state = table.state_text() if table and table.frame_seq >= frame.seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
+    async def _focus_state(self) -> str:
+        focus = "" if self.cfg.dry_run else await _focused_window()
+        return f"\nFocused window now (untrusted title): {focus}" if focus else ""
+
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
         frame = self.ring.newest()
@@ -742,7 +750,7 @@ class Brain:
         answers = await self._decide(
             [dq.step_done()],
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
-            + await self._app_state(frame),
+            + await self._app_state(frame) + await self._focus_state(),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -756,7 +764,7 @@ class Brain:
         if frame is None:
             return None
         answers = await self._decide(
-            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame),
+            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame) + await self._focus_state(),
             images=[frame],
         )
         if not answers or answers[0].probability is None:
@@ -904,6 +912,18 @@ class Brain:
             self._log("timing", **t.to_dict())
         self._log("run_done", status=result.status, summary=result.summary, turns=turn, commands=result.commands, error=result.error)
         return result
+
+
+async def _focused_window() -> str:
+    """Linux/Hyprland: the focused window, from hyprctl; "" elsewhere."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    from ..capture.displays_linux import focused_window
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(focused_window), 1.0)
+    except Exception:
+        return ""
 
 
 def _types_or_submits(cmd) -> bool:

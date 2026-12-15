@@ -62,3 +62,16 @@ def monitor_name(display_id: int) -> str | None:
 def cursor_position() -> tuple[float, float]:
     pos = _hyprctl_json(["cursorpos", "-j"])
     return float(pos["x"]), float(pos["y"])
+
+
+def focused_window() -> str:
+    """'class "title"' of the focused window, or "" when unknown. Window
+    titles come from apps (a web page sets its own): untrusted text."""
+    try:
+        win = _hyprctl_json(["activewindow"])
+    except Exception:
+        return ""
+    if not isinstance(win, dict) or not win.get("class"):
+        return ""
+    title = " ".join(str(win.get("title", "")).split())[:80]
+    return f'{win["class"]} "{title}"'

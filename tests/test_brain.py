@@ -285,3 +285,17 @@ def test_typing_without_a_click_runs_and_dry_run_is_unchanged():
     brain, _, backend, _ = make('click 10 10\ntype "hola"\n', max_turns=1)
     result = asyncio.run(brain.run("test"))
     assert [t.command for t in result.timings] == ["click 10 10", 'type "hola"']
+
+
+def test_live_turn_and_step_done_are_told_the_focused_window(monkeypatch):
+    import freefall.brain.loop as loop
+
+    async def fake_focus():
+        return 'foot "omarchy: freefall"'
+
+    monkeypatch.setattr(loop, "_focused_window", fake_focus)
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    brain, provider, _, _ = make('done "ok"\n', decider=decider, max_turns=1, dry_run=False)
+    asyncio.run(brain.run("test"))
+    assert 'Focused window (keys and text go here; untrusted title): foot "omarchy: freefall"' in \
+        provider.calls[0]["messages"][1].content

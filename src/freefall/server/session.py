@@ -414,7 +414,11 @@ class Session:
             executor=sink,
             clock=self.clock,
             tasks=self.tasks,
-            gate=WireGate(self, decision),
+            gate=WireGate(self, decision,
+                          # Instant commands are the user's own words (a typed
+                          # or spoken "click"), not a model's plan: the blind-
+                          # target ask never applies to them.
+                          ask_when_blind=model is None),
             printer=lambda _: None,
             pointer=None if guide else self.pointer(),  # the pointer lane clicks: never in Guide
             elements=self.elements if self.target_app and not self.local else None,

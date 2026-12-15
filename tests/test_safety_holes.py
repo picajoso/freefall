@@ -12,6 +12,7 @@ import pytest
 
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
+from freefall.decide.local import LocalDecider
 from freefall.elements import parse_table
 from freefall.safety import gate
 from freefall.safety.gate import SafetyGate
@@ -111,6 +112,7 @@ NOT_DANGEROUS = [
     "git rm file.txt",
     "sudoku",
     "find . -name x",
+    "I will find time to re-delete later",  # -delete glued to a word: prose
 ]
 
 
@@ -149,6 +151,24 @@ def test_fallback_in_dry_run_still_runs_on_silence():
     assert v.action == "allow"
 
 
+def test_the_local_decider_is_the_same_blind_judge():
+    # The CLI without a key configures the local decider itself (cli.py
+    # swaps a keyless spec for "local"): the ask applies to it exactly as it
+    # applies to no decider at all.
+    g = SafetyGate(LocalDecider(), live=True)
+    v = run(g.assess(parse_line("click 100 200"), None, "Task: tidy the desktop"))
+    assert v.action == "confirm" and v.risk >= g.threshold and v.backend == "local"
+
+
+def test_ask_when_blind_off_lets_the_click_run():
+    # Instant commands are the user's own words, not a model's plan: their
+    # gate is built with ask_when_blind=False and never prompts for a blind
+    # pixel click, with or without a decider.
+    g = SafetyGate(None, live=True, ask_when_blind=False)
+    v = run(g.check(parse_line("click 100 200"), None, "Task: tidy the desktop"))
+    assert v.action == "allow" and v.risk == 0.0
+
+
 def test_a_decider_answer_is_never_bumped():
     d = FakeDecider({"risk": 0})
     g = SafetyGate(d, live=True)
@@ -164,10 +184,10 @@ class BrokenDecider:
 
 
 def test_a_configured_decider_that_fails_falls_back_without_the_ask():
-    # A decider was configured but fails (no key, network down): the gate
-    # falls back to the heuristic and says so. It does not turn the click into
-    # a prompt: keyless instant commands reach this path on every action and
-    # must stay runnable without a key.
+    # A decider configured as something else fails (no key, network down):
+    # the gate falls back to the heuristic and says so in the backend. The
+    # blind-target ask is scoped to gates whose judge is the offline
+    # heuristic itself, so this keeps running the click.
     g = SafetyGate(BrokenDecider(), live=True)
     v = run(g.assess(parse_line("click 100 200"), None, "Task: tidy the desktop"))
     assert v.action == "allow" and v.risk == 0.0

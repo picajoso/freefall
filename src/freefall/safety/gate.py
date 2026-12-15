@@ -11,10 +11,11 @@ Order of checks:
    about irreversible, high-risk actions: sending a message or email,
    deleting, purchases and payments, entering credentials. Everything else
    (drags, pastes, quitting an app, ordinary clicks and typing) runs without
-   a prompt; holds are risk-checked like presses. With no decider configured
-   the offline heuristic is the only judge: for a command whose target it
-   cannot see (a pixel click, Enter, typing) and no hint in it, a live gate
-   asks instead of trusting that silence.
+   a prompt; holds are risk-checked like presses. When the offline heuristic
+   is the judge (no decider configured, or the local one the CLI picks when
+   no key is set), it cannot see the target of a pixel click, Enter or typed
+   text: a live gate asks instead of trusting its silence. Instant commands
+   are the user's own words and pass ask_when_blind=False.
 A low risk score never overrides rules 1-2.
 
 `confirmations=False` (the user turned confirmations off) turns every
@@ -43,8 +44,9 @@ DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
     r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable|"
     # Running downloaded code: pipe, process substitution `bash <(curl ...)`
-    # or command substitution `sh -c "$(curl ...)"`; and find ... -delete.
-    r"<\(\s*(?:curl|wget)\b|\$\(\s*(?:curl|wget)\b|\bfind\b.*-delete\b)",
+    # or command substitution `sh -c "$(curl ...)"`; and find with -delete as
+    # its own option (not prose like "find time to re-delete").
+    r"<\(\s*(?:curl|wget)\b|\$\(\s*(?:curl|wget)\b|\bfind\b.*\s-delete\b)",
     re.I,
 )
 # Match command positions (including shell wrappers and pipelines) instead
@@ -158,6 +160,7 @@ class SafetyGate:
         confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
         live: bool = False,
         confirmations: bool = True,
+        ask_when_blind: bool = True,
     ):
         self.decider = decider
         self.fallback = LocalDecider()
@@ -168,6 +171,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.ask_when_blind = ask_when_blind
         self.held: set[str] = set()
         self.typed: str = ""  # recent typed text, for the deny check across lines
         self.last_point: tuple[int, int] | None = None  # where the pointer last was
@@ -259,15 +263,16 @@ class SafetyGate:
             backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
         score = normalized_score(answers[0], self.levels)
-        if (fell_back and self.decider is None and self.live and self.mode != "off"
+        offline_judge = self.decider is None or isinstance(self.decider, LocalDecider)
+        if (self.ask_when_blind and offline_judge and self.live and self.mode != "off"
                 and not what and self._target_blind(cmd) and not score):
-            # No decider is configured: the heuristic that cannot see the
-            # target (a pixel click, `press return`, typed text) is the only
-            # judge, and it found no hint. A live gate asks instead of
-            # trusting that silence. A decider that was configured and failed
-            # falls back the same way but does not trigger the ask: keyless
-            # instant commands (spoken or typed) reach this path on every
-            # action and must stay runnable without a key.
+            # The configured judge is the offline heuristic: it cannot see the
+            # target of this command (a pixel click, `press return`, typed
+            # text) and found no hint. A live gate asks instead of trusting
+            # that silence. A decider configured as something else (even one
+            # that failed) keeps the old behaviour: its presence is the
+            # user's choice and the flows built around it must not start
+            # prompting on every action.
             score = self.threshold
         return score, ms, backend
 

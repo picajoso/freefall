@@ -267,3 +267,21 @@ def test_missing_verifier_preserves_dry_run_and_explicit_opt_out():
         brain.decider = None
         result = asyncio.run(brain.run("check the label"))
         assert result.status == "done" and result.verified_p is None
+
+
+def test_live_typing_after_a_click_waits_for_the_next_screenshot():
+    brain, provider, backend, _ = make('click 10 10\ntype "hola"\npress return\npress ctrl+t\n',
+                                       max_turns=1, dry_run=False)
+    result = asyncio.run(brain.run("test"))
+    assert [t.command for t in result.timings] == ["click 10 10", "press ctrl+t"]
+    assert not any(e.kind == "unicode" for e in backend.posted)
+    assert any("Not run: type \"hola\"; press return" in f for f in brain.feedback)
+
+
+def test_typing_without_a_click_runs_and_dry_run_is_unchanged():
+    brain, _, backend, _ = make('press ctrl+t\ntype "hola"\npress return\n', max_turns=1, dry_run=False)
+    asyncio.run(brain.run("test"))
+    assert any(e.kind == "unicode" for e in backend.posted)
+    brain, _, backend, _ = make('click 10 10\ntype "hola"\n', max_turns=1)
+    result = asyncio.run(brain.run("test"))
+    assert [t.command for t in result.timings] == ["click 10 10", 'type "hola"']

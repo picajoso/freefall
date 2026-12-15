@@ -555,9 +555,15 @@ class Brain:
         timing_obj = None
 
         done_queued = False
+        # Live, after a pixel click the model cannot know where the focus
+        # landed: typed text and Enter written in the same reply would go
+        # wherever it is (a chat box sends it). Hold them until the model has
+        # seen the screen after the click.
+        clicked_blind = False
+        held_back: list[str] = []
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
+            nonlocal n_cmds, done_queued, clicked_blind
             pt = getattr(self.provider, "timing", None)
             headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
             for p in parsed:
@@ -571,6 +577,13 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
+                if clicked_blind and _types_or_submits(p):
+                    held_back.append(p.raw)
+                    self.print(f"held: {p.raw} (typing after a click waits for the next screenshot)")
+                    self._log("held_after_click", turn=turn, raw=p.raw)
+                    continue
+                if not self.cfg.dry_run and not self.cfg.guide and p.verb in ("click", "double"):
+                    clicked_blind = True
                 n_cmds += 1
                 t = ActionTiming(
                     turn=turn,
@@ -636,6 +649,11 @@ class Brain:
                     await aclose()
                 except Exception:
                     pass
+        if held_back:
+            self.feedback.append(
+                f"Not run: {'; '.join(held_back)}. After a click, look at the new screenshot to check "
+                "where the focus is before typing or pressing Enter. To type into a new browser tab, "
+                "press ctrl+t instead of clicking.")
         pt = getattr(self.provider, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:
@@ -886,6 +904,13 @@ class Brain:
             self._log("timing", **t.to_dict())
         self._log("run_done", status=result.status, summary=result.summary, turns=turn, commands=result.commands, error=result.error)
         return result
+
+
+def _types_or_submits(cmd) -> bool:
+    """Typed text or a bare Enter: both act on whatever has the focus."""
+    if cmd.verb == "type":
+        return True
+    return cmd.verb == "press" and set(cmd.args.get("keys", [])) == {"return"}
 
 
 def timing_table(timings: list[ActionTiming]) -> str:

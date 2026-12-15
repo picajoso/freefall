@@ -23,6 +23,7 @@ from __future__ import annotations
 import atexit
 import fcntl
 import os
+from os import environ as _environ
 import struct
 import subprocess
 import time
@@ -39,6 +40,7 @@ BUS_USB = 0x03
 
 _UINPUT_PATH = "/dev/uinput"
 _DEVICE_NAME = "freefall-virtual-input"
+WTYPE_DELAY_MS = 12  # between keystrokes; FREEFALL_WTYPE_DELAY_MS overrides
 _VENDOR_ID = 0x1234
 _PRODUCT_ID = 0x5678
 _SETUP_SLEEP_S = 0.3  # give the compositor time to notice the new device
@@ -192,7 +194,13 @@ class LinuxBackend:
         # the window as our own input (even on failure) so the brake ignores it.
         with selfinput.own_input():
             try:
-                proc = subprocess.run(["wtype", "--", text], capture_output=True, text=True, timeout=10)
+                # Without a gap between keys Firefox drops some ("Mdrid").
+                try:
+                    delay = max(0, int(_environ.get("FREEFALL_WTYPE_DELAY_MS", WTYPE_DELAY_MS)))
+                except ValueError:
+                    delay = WTYPE_DELAY_MS
+                proc = subprocess.run(["wtype", "-d", str(delay), "--", text], capture_output=True, text=True,
+                                      timeout=10 + len(text) * delay / 1000)
             except FileNotFoundError as exc:
                 raise OSError("wtype not found: install wtype to type text on Linux") from exc
             if proc.returncode != 0:

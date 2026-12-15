@@ -210,8 +210,8 @@ def test_scroll_maps_cg_line_units_to_linux_wheel(dev):
 def test_unicode_runs_wtype_with_the_exact_text(dev):
     b = linux.LinuxBackend()
     b.post(OSEvent("unicode", text="ñ@€"))
-    assert dev.cmds[0][0] == ["wtype", "--", "ñ@€"]
-    assert dev.cmds[0][1]["timeout"] == 10
+    assert dev.cmds[0][0] == ["wtype", "-d", "12", "--", "ñ@€"]
+    assert dev.cmds[0][1]["timeout"] == 10 + 3 * 12 / 1000  # grows with the per-key delay
     assert dev.opened == []  # text needs no virtual device
 
 
@@ -236,7 +236,7 @@ def test_wtype_marks_own_input_during_the_call(dev):
     dev.run_hook = lambda argv: seen.append(linux.selfinput.own_escape_recent())
     b = linux.LinuxBackend()
     b.post(OSEvent("unicode", text="ñ@€"))
-    assert [cmd for cmd, _kw in dev.cmds] == [["wtype", "--", "ñ@€"]]
+    assert [cmd for cmd, _kw in dev.cmds] == [["wtype", "-d", "12", "--", "ñ@€"]]
     assert seen == [True]  # our own input while wtype runs
     assert linux.selfinput.own_escape_recent()  # the window outlives the call
 

@@ -1,4 +1,5 @@
-"""Display enumeration and cursor position: Quartz on macOS, Win32 on Windows."""
+"""Display enumeration and cursor position: Quartz on macOS, Win32 on
+Windows, Hyprland (hyprctl) on Linux."""
 from __future__ import annotations
 
 import sys
@@ -47,6 +48,10 @@ def _cursor_position_quartz() -> tuple[float, float]:
 
 
 def list_displays() -> list[DisplayGeometry]:
+    if sys.platform.startswith("linux"):
+        from .displays_linux import list_displays as _linux_list
+
+        return _linux_list()
     if sys.platform == "win32":
         from .displays_win import list_displays as _win_list
 
@@ -55,6 +60,10 @@ def list_displays() -> list[DisplayGeometry]:
 
 
 def cursor_position() -> tuple[float, float]:
+    if sys.platform.startswith("linux"):
+        from .displays_linux import cursor_position as _linux_cursor
+
+        return _linux_cursor()
     if sys.platform == "win32":
         from .displays_win import cursor_position as _win_cursor
 

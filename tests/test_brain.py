@@ -374,3 +374,47 @@ def test_a_toggle_is_not_pressed_again_right_after_a_rejected_done(monkeypatch):
     asyncio.run(brain.run("put the browser in full screen"))
     assert any("toggle already pressed" in c for c in brain.confirmed)
     assert "pressing again undoes them" in provider.calls[1]["messages"][1].content
+
+
+def test_ask_uses_the_confirm_channel_and_feeds_the_answer_back():
+    asked = []
+
+    async def confirm(cmd, verdict):
+        asked.append(cmd.args["text"])
+        return True
+
+    brain, provider, backend, _ = make(['ask "May I delete test.py?"\n', 'done "ok"\n'], max_turns=2,
+                                       dry_run=False, early_done_threshold=None)
+    brain.gate.confirm = confirm
+    asyncio.run(brain.run("delete test.py but ask me first"))
+    assert asked == ["May I delete test.py?"]
+    assert "The user answered YES to: May I delete test.py?" in provider.calls[1]["messages"][1].content
+
+
+def test_ask_in_dry_run_does_not_prompt():
+    brain, provider, _, _ = make(['ask "Send it?"\n'], max_turns=1)
+    asyncio.run(brain.run("t"))
+    assert any("assume No" in f for f in brain.feedback)
+
+
+def test_a_turn_that_runs_out_of_tokens_is_retried_without_reasoning():
+    from freefall.providers.base import ProviderError
+
+    brain, provider, backend, _ = make(['done "ok"\n'], max_turns=3, dry_run=False, early_done_threshold=None)
+    real_stream = provider.stream
+    calls = {"n": 0}
+
+    def stream(messages, **kw):
+        calls["n"] += 1
+        calls.setdefault("bodies", []).append(kw.get("extra_body"))
+        if calls["n"] == 1:
+            async def boom():
+                raise ProviderError("the model used its whole max_tokens budget (8000) before answering")
+                yield ""
+            return boom()
+        return real_stream(messages, **kw)
+
+    provider.stream = stream
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "done"
+    assert calls["bodies"][1] == {"reasoning_effort": "none"}

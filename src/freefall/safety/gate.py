@@ -355,8 +355,10 @@ async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
 
     lang = os.environ.get("FREEFALL_UI_LANG", "en")[:2]
     text, yes, no = _DIALOG_TEXT.get(lang, _DIALOG_TEXT["en"])
-    what = describe_command(cmd)
+    what = cmd.args["text"] if cmd.verb == "ask" else describe_command(cmd)
     what = what if len(what) <= 300 else what[:299] + "…"
+    if cmd.verb == "ask":  # the agent's own question: show it as is
+        text, yes = "{what}", ("Sí" if lang == "es" else "Yes")
     try:
         proc = await asyncio.create_subprocess_exec(
             "zenity", "--question", "--no-markup", "--title", "Freefall", "--width", "520",
@@ -382,7 +384,10 @@ def pick_confirm():
 
 
 async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
-    prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
+    if cmd.verb == "ask":
+        prompt = f"\n[Freefall asks] {cmd.args['text']} [y/N] "
+    else:
+        prompt = f"\n[confirm] {describe_command(cmd)}  ({verdict.reason}). Run it? [y/N] "
     try:
         answer = await asyncio.wait_for(asyncio.to_thread(input, prompt), timeout=60)
     except Exception:

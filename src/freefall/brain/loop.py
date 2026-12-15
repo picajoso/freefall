@@ -156,6 +156,7 @@ class Brain:
         self._seen_clicks: list[tuple[int, int]] = []  # live pixel clicks of earlier turns
         self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
         self._after_reject = False  # the verifier just rejected the model's done
+        self._think_off_next = False  # retry a turn whose reasoning used the whole budget
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -345,6 +346,8 @@ class Brain:
         elif cmd.verb == "say":
             self.print(f'say: "{cmd.args["text"]}"')
             self.said.append(cmd.args["text"])
+        elif cmd.verb == "ask":
+            await self._ask(cmd)
         elif cmd.verb == "inspect":
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
@@ -585,7 +588,8 @@ class Brain:
             messages,
             images=images,
             max_tokens=self.cfg.max_tokens,
-            extra_body=self.cfg.planner_extra_body,
+            extra_body=({**(self.cfg.planner_extra_body or {}), "reasoning_effort": "none"}
+                        if self._think_off_next else self.cfg.planner_extra_body),
         )
         line_start: float | None = None
         stopped = False
@@ -779,6 +783,24 @@ class Brain:
         state = table.state_text() if table and table.frame_seq >= frame.seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
+    async def _ask(self, cmd: Command) -> None:
+        """A yes/no question to the user, through the gate's confirmation
+        channel (terminal or desktop dialog); the answer is next turn's feedback."""
+        question = cmd.args["text"]
+        if self.cfg.dry_run or self.gate.confirm is None:
+            self.feedback.append(f"ask {question!r}: no one to ask here (dry run); assume No.")
+            self.print(f"ask (not asked, dry run): {question}")
+            return
+        self.print(f"ask: {question}")
+        try:
+            yes = await self.gate.confirm(cmd, Verdict("confirm", "the agent asks"))
+        except Exception:
+            yes = False
+        answer = "YES" if yes else "NO"
+        self.feedback.append(f"The user answered {answer} to: {question}")
+        self.confirmed.append(f"ask {question!r} -> {answer}")
+        self._log("ask", question=question, answer=answer)
+
     async def _wrong_focus(self) -> str:
         """Linux: if the task names one app and another window has the focus,
         why typing now would go astray; "" when it looks fine or is unknown."""
@@ -917,8 +939,18 @@ class Brain:
                 n, stopped = await turn_task
                 self._after_reject = False  # only the turn right after a rejected done
             except Exception as exc:
+                if "max_tokens budget" in str(exc) and not self._think_off_next and turn < self.cfg.max_turns:
+                    # The model reasoned until the budget ran out and wrote no
+                    # command. One retry without reasoning instead of failing.
+                    self.print("model ran out of tokens while reasoning: next turn answers without reasoning")
+                    self._log("budget_retry", turn=turn)
+                    self.feedback.append("Your last reply ran out of tokens while thinking and had no commands. "
+                                         "Reply now with the next few commands only.")
+                    self._think_off_next = True
+                    continue
                 result.status, result.error = "error", f"{type(exc).__name__}: {str(exc)[:300]}"
                 break
+            self._think_off_next = False
             result.commands += n
             if stopped and self.killswitch.stopped:
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

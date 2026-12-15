@@ -1,10 +1,11 @@
 """Exercise Windows command handling on every CI host without touching the desktop."""
 import asyncio
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from freefall.act import keys, windows
+from freefall.act import windows
 from freefall.act.events import HeldState, plan_events
 from freefall.brain import prompt
 from freefall.capture import backends
@@ -15,8 +16,9 @@ from freefall.safety import gate
 
 @pytest.fixture(autouse=True)
 def windows_platform(monkeypatch):
-    for module in (keys, gate, prompt, backends):
-        monkeypatch.setattr(module, "sys", SimpleNamespace(platform="win32"))
+    # keys, gate, prompt and backends all read sys.platform on every call
+    # (prompt through freefall.platform), so one global patch covers them.
+    monkeypatch.setattr(sys, "platform", "win32")
 
 
 @pytest.mark.parametrize("combo", ["shift+delete", "rightshift+del", "shift+forwarddelete", "ctrl+shift+delete"])

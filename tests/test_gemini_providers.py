@@ -204,10 +204,10 @@ def test_grid_denormalize_points_and_bounds():
         (
             "type",
             {"x": 500, "y": 100, "text": "Freefall", "clear_before_typing": True},
-            ["click 640 80", "press ctrl+a" if sys.platform == "win32" else "press cmd+a", "press delete", 'type "Freefall"'],
+            ["click 640 80", "press cmd+a", "press delete", 'type "Freefall"'],
         ),
         ("press_key", {"key": "Enter"}, ["press return"]),
-        ("press_key", {"key": "BackSpace"}, ["press backspace" if sys.platform == "win32" else "press delete"]),
+        ("press_key", {"key": "BackSpace"}, ["press delete"]),
         ("press_key", {"key": "Delete"}, ["press forwarddelete"]),
         ("press_key", {"key": "ArrowUp"}, ["press up"]),
         ("press_key", {"key": " "}, ["press space"]),
@@ -220,7 +220,10 @@ def test_grid_denormalize_points_and_bounds():
         ("wait_5_seconds", {}, ["wait 5000"]),
     ],
 )
-def test_action_to_lines_supported_actions(action, args, expected):
+def test_action_to_lines_supported_actions(action, args, expected, monkeypatch):
+    # The expected lines above are the macOS mappings; pin the platform so
+    # the test reads the same on Linux and Windows machines too.
+    monkeypatch.setattr(sys, "platform", "darwin")
     lines = action_to_lines(action, args, width=1280, height=800)
     assert lines == expected
     for line in lines:
@@ -298,11 +301,14 @@ def test_safety_decision_handling():
     assert allowed == ["click 640 400"]
 
 
-def test_normalize_gemini_key_aliases():
+def test_normalize_gemini_key_aliases(monkeypatch):
+    # The BackSpace mapping below is the macOS one; pin the platform so the
+    # test reads the same on Linux and Windows machines too.
+    monkeypatch.setattr(sys, "platform", "darwin")
     assert normalize_gemini_key("Control_L") == "control"
     assert normalize_gemini_key("Super_L") == "cmd"
     assert normalize_gemini_key("Alt_R") == "rightoption"
-    assert normalize_gemini_key("BackSpace") == ("backspace" if sys.platform == "win32" else "delete")
+    assert normalize_gemini_key("BackSpace") == "delete"
     assert normalize_gemini_key("Delete") == "forwarddelete"
     assert normalize_gemini_key("UnknownKeyXYZ") is None
 

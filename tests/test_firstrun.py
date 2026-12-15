@@ -41,6 +41,11 @@ def test_doctor_all_good(monkeypatch):
 
 
 def test_doctor_explains_missing_permissions_and_keys(monkeypatch):
+    # The System Settings advice is the macOS one; pin the platform so the
+    # test reads the same when the test machine is Linux.
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
     _clear_keys(monkeypatch)
     perms = [("Screen Recording", "MISSING", ""), ("Accessibility", "ok", ""), ("Microphone", "DENIED", "")]
     fixes = doctor_fixes(perms, set(), set(), Config(), host_app="Terminal")

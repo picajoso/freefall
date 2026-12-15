@@ -1,0 +1,208 @@
+"""Linux platform awareness: prompts, Gemini select-all and the doctor.
+
+Every test monkeypatches sys.platform (or the tools the checks call) so the
+behaviour is pinned on any machine.
+"""
+import os
+import shutil
+import sys
+import types
+
+from freefall import platform as ffplatform
+
+
+def _as_linux(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+
+
+def _fake_linux_env(monkeypatch, *, wayland=True, hyprland=True, grim=True, hyprctl=True,
+                    uinput_writable=True):
+    """Control the env, tool lookups and /dev/uinput the doctor checks read."""
+    for var in ("XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"):
+        monkeypatch.delenv(var, raising=False)
+    if wayland:
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    if hyprland:
+        monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig123")
+    real_which = shutil.which
+    found = {"hyprctl": hyprctl, "grim": grim}
+
+    def fake_which(name, *args, **kwargs):
+        if name in found:
+            return f"/usr/bin/{name}" if found[name] else None
+        return real_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    real_exists = os.path.exists
+    real_access = os.access
+    monkeypatch.setattr(os.path, "exists", lambda p: True if p == "/dev/uinput" else real_exists(p))
+    monkeypatch.setattr(os, "access", lambda p, mode: uinput_writable if p == "/dev/uinput" else real_access(p, mode))
+
+
+# --------------------------------------------------------------- platform module
+def test_platform_helpers_follow_sys_platform(monkeypatch):
+    _as_linux(monkeypatch)
+    assert ffplatform.is_linux() and not ffplatform.is_windows() and not ffplatform.is_mac()
+    assert ffplatform.os_name() == "Linux"
+    assert ffplatform.primary_modifier() == "ctrl"
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert ffplatform.is_mac() and not ffplatform.is_linux()
+    assert ffplatform.os_name() == "macOS"
+    assert ffplatform.primary_modifier() == "cmd"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert ffplatform.is_windows() and not ffplatform.is_linux()
+    assert ffplatform.os_name() == "Windows"
+    assert ffplatform.primary_modifier() == "ctrl"
+
+
+# ---------------------------------------------------------------- planner prompt
+def test_linux_prompt_says_linux_and_ctrl(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall.brain.prompt import system_prompt
+
+    text = system_prompt()
+    assert "Linux (Omarchy, Hyprland)" in text
+    assert "ctrl+l" in text and "ctrl+t" in text
+    assert "super+space" in text and "super+return" in text and "super+w" in text
+    assert "ctrl+shift+c" in text and "ctrl+shift+v" in text  # clipboard in a terminal
+    assert "alt+tab is NOT reliable" in text
+    assert "cmd" not in text and "Mac" not in text and "macOS" not in text
+
+
+def test_linux_prompt_is_selected_only_on_linux(monkeypatch):
+    from freefall.brain.prompt import _platform_prompt
+
+    _as_linux(monkeypatch)
+    assert "Linux (Omarchy, Hyprland)" in _platform_prompt()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac = _platform_prompt()
+    assert "macOS" in mac and "Linux" not in mac
+
+
+def test_build_context_reports_px_on_linux_and_pt_on_mac(monkeypatch):
+    from freefall.brain.prompt import build_context
+    from freefall.types import DisplayGeometry, Frame
+
+    frame = Frame(b"x", 1280, 800, 0.5, display=DisplayGeometry(1, 0, 0, 2560, 1440))
+
+    def context():
+        return build_context(task="t", frame=frame, turn=1, max_turns=3, held="", confirmed=[], feedback=[])
+
+    _as_linux(monkeypatch)
+    assert "2560x1440 px" in context()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert "2560x1440 pt" in context()
+
+
+# ------------------------------------------------------------- live agent prompt
+def test_live_prompt_says_linux_and_ctrl_on_linux(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall.live.agent import live_prompt
+
+    text = live_prompt()
+    assert "Linux machine" in text
+    assert "press ctrl+a" in text
+    assert "Mac" not in text and "cmd" not in text
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac = live_prompt()
+    assert "Mac" in mac and "press cmd+a" in mac and "Linux" not in mac
+
+
+# -------------------------------------------------------- gemini computer use
+def test_gemini_select_all_is_ctrl_a_on_linux(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall.providers.gemini_computer_use import action_to_lines
+
+    lines = action_to_lines("type", {"text": "hi", "clear_before_typing": True}, width=1280, height=800)
+    assert lines == ["press ctrl+a", "press delete", 'type "hi"']
+
+
+def test_gemini_backspace_maps_to_delete_on_linux(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall.providers.gemini_computer_use import normalize_gemini_key
+
+    assert normalize_gemini_key("BackSpace") == "delete"
+
+
+# ------------------------------------------------------------------ doctor checks
+def test_perm_checks_linux_all_ok(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall import cli
+
+    _fake_linux_env(monkeypatch, wayland=True, hyprland=True, grim=True, hyprctl=True, uinput_writable=True)
+    monkeypatch.setitem(sys.modules, "sounddevice", types.ModuleType("sounddevice"))
+    rows = {name: status for name, status, _ in cli._perm_checks_linux()}
+    assert rows == {"Wayland session": "ok", "Hyprland": "ok", "Screen capture": "ok",
+                    "Input injection": "ok", "Microphone": "ok"}
+
+
+def test_perm_checks_linux_reports_missing(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall import cli
+
+    _fake_linux_env(monkeypatch, wayland=False, hyprland=False, grim=False, hyprctl=False, uinput_writable=False)
+    monkeypatch.setitem(sys.modules, "sounddevice", None)  # the import must fail
+    rows = {name: (status, why) for name, status, why in cli._perm_checks_linux()}
+    assert rows["Wayland session"][0] == "MISSING"
+    assert rows["Hyprland"][0] == "MISSING"
+    assert rows["Screen capture"][0] == "MISSING"
+    assert rows["Input injection"][0] == "MISSING"
+    assert rows["Microphone"] == ("not checked", "--voice needs pip install 'freefall[voice]'")
+
+
+def test_perm_checks_dispatches_to_linux(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall import cli
+
+    monkeypatch.setattr(cli, "_perm_checks_linux", lambda: [("Wayland session", "ok", "test")])
+    assert cli._perm_checks() == [("Wayland session", "ok", "test")]
+
+
+def test_doctor_fixes_linux_gives_linux_advice_and_no_system_settings(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall import cli
+    from freefall.config import Config
+
+    _fake_linux_env(monkeypatch, wayland=False, hyprland=False, grim=False, hyprctl=False, uinput_writable=False)
+    fixes = cli.doctor_fixes(cli._perm_checks_linux(), set(), set(), Config())
+    text = "\n".join(fixes)
+    assert "System Settings" not in text
+    assert "sudo pacman -S grim" in text
+    assert "Wayland" in text
+
+
+def test_doctor_fixes_macos_keeps_system_settings(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    from freefall import cli
+    from freefall.config import Config
+
+    fixes = cli.doctor_fixes([("Accessibility", "MISSING", "AX inspect")], set(), set(), Config())
+    assert any("System Settings" in f for f in fixes)
+
+
+def test_doctor_output_on_linux_has_no_mac_advice(monkeypatch, capsys):
+    _as_linux(monkeypatch)
+    from freefall import cli
+
+    _fake_linux_env(monkeypatch, wayland=True, hyprland=True, grim=False, hyprctl=True, uinput_writable=True)
+    monkeypatch.setitem(sys.modules, "freefall.capture.displays", None)  # hermetic: skip the display probe
+    monkeypatch.setattr(cli, "_port_open", lambda host, port: False)
+    monkeypatch.setattr(cli, "pointer_check", lambda cfg: ("off (optional)", None))
+    monkeypatch.setattr(cli, "chatgpt_plan_check", lambda cfg: ("Codex CLI not found (test)", None))
+
+    async def no_local_servers(cfg, transport=None):
+        return []
+
+    monkeypatch.setattr(cli, "_local_servers", no_local_servers)
+    rc = cli.cmd_doctor(cli.build_parser().parse_args(["doctor"]))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "System Settings" not in out
+    assert "Freefall.app starts one by itself" not in out
+    assert "sudo pacman -S grim" in out
+    assert "Wayland session" in out and "Hyprland" in out
+    assert "start with freefall serve" in out

@@ -104,6 +104,7 @@ class Corrections:
 class Models:
     def __init__(self):
         self.ready = threading.Event()
+        self.stream_ready = threading.Event()  # Nemotron loads first (~1 s)
         self.error: str | None = None
         self.cohere_lock = threading.Lock()
         self.stream_lock = threading.Lock()
@@ -116,13 +117,17 @@ class Models:
             import torch
             from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
+            if STREAM:
+                # The small streaming model first: live text shows up in ~1 s
+                # while the big one is still loading.
+                self.recognizer = self._nemotron()
+                log(f"streaming ready in {time.perf_counter() - t0:.1f}s")
+            self.stream_ready.set()
             torch.set_num_threads(THREADS)
             self.torch = torch
             self.processor = AutoProcessor.from_pretrained(COHERE_ID)
             self.model = AutoModelForSpeechSeq2Seq.from_pretrained(
                 COHERE_ID, dtype=torch.float32, device_map="cpu").eval()
-            if STREAM:
-                self.recognizer = self._nemotron()
             import numpy as np
             self._cohere(np.zeros(SR // 2, dtype=np.float32))  # warm-up
             log(f"models ready in {time.perf_counter() - t0:.1f}s (lang {LANG})")
@@ -130,6 +135,7 @@ class Models:
             self.error = f"{type(exc).__name__}: {exc}"
             log(f"model load failed: {self.error}")
         finally:
+            self.stream_ready.set()
             self.ready.set()
 
     def _nemotron(self):
@@ -274,7 +280,7 @@ def stream_client(conn: socket.socket) -> None:
         out.write(json.dumps({kind: FIX.apply(text)}, ensure_ascii=False) + "\n")
 
     try:
-        MODELS.wait()
+        MODELS.stream_ready.wait(120)
         rec = MODELS.recognizer
         if rec is None:
             raise RuntimeError("streaming is off (FREEFALL_STT_NO_STREAM=1)")

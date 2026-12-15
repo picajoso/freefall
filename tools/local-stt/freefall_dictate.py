@@ -43,6 +43,7 @@ SOCK = os.environ.get("FREEFALL_STT_SOCKET") or os.path.join(
 ACCEPT_S = float(os.environ.get("FREEFALL_DICTATE_ACCEPT_S", "2"))
 SR = 16000
 NO_SPEECH_S = 12.0
+FINAL_WAIT_S = float(os.environ.get("FREEFALL_DICTATE_FINAL_WAIT_S", "6"))
 # The server marks an endpoint after 0.8 s of silence; we wait this much more
 # before closing, so a pause between two sentences does not cut the order.
 PAUSE_S = float(os.environ.get("FREEFALL_DICTATE_PAUSE_S", "1.0"))
@@ -356,12 +357,16 @@ def main() -> int:
         if kind == "audio":
             pcm = value
             line(f"{D}Transcribiendo…{R}")
+            quick = getattr(listen, "last_partial", "")
             try:
-                text = transcribe(pcm)
+                # With live text in hand, do not wait long for the precise
+                # model: on a cold start it may still be loading.
+                text = transcribe(pcm, timeout=FINAL_WAIT_S if quick else 60)
             except Exception as exc:
-                text = getattr(listen, "last_partial", "")
+                text = quick
                 line("")
-                say(f"{RED}Transcripción final falló ({exc}); uso la parcial.{R}")
+                why = "aún está cargando" if "timed out" in str(exc) else f"falló: {exc}"
+                say(f"{D}El modelo preciso {why}; uso el texto en directo (edítalo con e si hace falta).{R}")
             if not text:
                 line(f"{D}No he entendido nada.{R}")
                 say()

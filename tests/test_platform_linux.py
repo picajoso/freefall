@@ -264,7 +264,7 @@ def test_hypr_binds_text_lists_described_shortcuts(monkeypatch):
     binds = [
         {"modmask": 64, "key": "J", "description": "Toggle window split", "mouse": False},
         {"modmask": 65, "key": "E", "description": "Email", "mouse": False},
-        {"modmask": 64, "key": "1", "description": "Switch to workspace 1", "mouse": False},
+        {"modmask": 64, "key": "", "description": "Switch to workspace 1", "mouse": False},
         {"modmask": 0, "key": "XF86AudioMute", "description": "Mute", "mouse": False},
         {"modmask": 64, "key": "mouse:272", "description": "Move window", "mouse": True},
     ]
@@ -273,4 +273,5 @@ def test_hypr_binds_text_lists_described_shortcuts(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(binds), ""))
     text = prompt.hypr_binds_text()
     assert "super+j = Toggle window split" in text and "super+shift+e = Email" in text
-    assert "workspace 1" not in text and "Mute" not in text and "Move window" not in text
+    assert "Switch to workspace 1\"" not in text and "super+1 ... super+9" in text
+    assert "Mute" not in text and "Move window =" not in text

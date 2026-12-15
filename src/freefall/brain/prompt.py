@@ -1,6 +1,8 @@
 """Planner prompt and per-turn context."""
 from __future__ import annotations
 
+import re
+
 from ..platform import is_linux, is_mac, is_windows
 from ..types import Frame
 
@@ -74,7 +76,10 @@ def hypr_binds_text(max_lines: int = 160) -> str:
         if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
             out = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=2).stdout
             lines = []
+            numbered = False
             for b in json.loads(out):
+                if re.fullmatch(r"Switch to workspace \d+", str(b.get("description") or "")):
+                    numbered = True
                 desc = " ".join(str(b.get("description") or "").split())
                 key = str(b.get("key") or "")
                 if not desc or b.get("mouse") or not key or key.upper().startswith("XF86"):
@@ -83,6 +88,10 @@ def hypr_binds_text(max_lines: int = 160) -> str:
                     continue
                 combo = "+".join([n for m, n in _HYPR_MODS if int(b.get("modmask", 0)) & m] + [key.lower()])
                 lines.append(f"{combo} = {desc[:70]}")
+            if numbered:
+                # Their keys are keycodes (empty names), so they would be lost above.
+                lines.insert(0, "super+1 ... super+9, super+0 = Switch to workspace 1-10 (a number with no windows "
+                                "gives a new, empty workspace); super+shift+NUMBER = Move the active window there")
             if lines:
                 text = ("\nThis computer's desktop shortcuts (Hyprland; use these, never guess one that is not "
                         "listed):\n" + "\n".join(dict.fromkeys(lines[:max_lines])) + "\n")

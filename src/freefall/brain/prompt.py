@@ -10,7 +10,7 @@ _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser addres
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
 _LINUX_SHORTCUTS = """- Prefer keyboard shortcuts: ctrl+l for the browser address bar, ctrl+t for a new tab, super+space opens the app launcher, super+return opens a terminal and super+w closes a window.
-- Use ctrl+c and ctrl+v for the clipboard (in a terminal that is ctrl+shift+c and ctrl+shift+v).
+- Use ctrl+c and ctrl+v for the clipboard (in a terminal that is ctrl+shift+c and ctrl+shift+v). Delete removes the next character, backspace the previous one.
 - alt+tab is NOT reliable on Hyprland: to switch apps prefer the launcher (super+space). Apps have no global menu bar: press the item's shortcut (ctrl+o, ctrl+s, ctrl+,)."""
 
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.

@@ -1,4 +1,4 @@
-"""Linux platform awareness: prompts, Gemini select-all and the doctor.
+"""Linux platform awareness: prompts, Gemini keys, combo rules and the doctor.
 
 Every test monkeypatches sys.platform (or the tools the checks call) so the
 behaviour is pinned on any machine.
@@ -68,6 +68,8 @@ def test_linux_prompt_says_linux_and_ctrl(monkeypatch):
     assert "ctrl+l" in text and "ctrl+t" in text
     assert "super+space" in text and "super+return" in text and "super+w" in text
     assert "ctrl+shift+c" in text and "ctrl+shift+v" in text  # clipboard in a terminal
+    # The Windows delete-semantics sentence, in the Linux prompt too.
+    assert "Delete removes the next character, backspace the previous one." in text
     assert "alt+tab is NOT reliable" in text
     assert "cmd" not in text and "Mac" not in text and "macOS" not in text
 
@@ -121,11 +123,45 @@ def test_gemini_select_all_is_ctrl_a_on_linux(monkeypatch):
     assert lines == ["press ctrl+a", "press delete", 'type "hi"']
 
 
-def test_gemini_backspace_maps_to_delete_on_linux(monkeypatch):
+def test_gemini_backspace_maps_to_backspace_on_linux(monkeypatch):
+    # Linux keyboards match Windows: Delete is forward delete, BackSpace the
+    # backspace key. The adapter keeps "backspace" so the emitted line does
+    # not re-normalize to forward delete.
     _as_linux(monkeypatch)
     from freefall.providers.gemini_computer_use import normalize_gemini_key
 
-    assert normalize_gemini_key("BackSpace") == "delete"
+    assert normalize_gemini_key("BackSpace") == "backspace"
+    assert normalize_gemini_key("Delete") == "forwarddelete"
+
+
+# ------------------------------------------------------------- combo rules
+def test_linux_uses_the_windows_combo_lists(monkeypatch):
+    _as_linux(monkeypatch)
+    from freefall.commands import parse_line
+    from freefall.safety import gate
+
+    g = gate.SafetyGate()
+    # Ctrl-based navigation like Windows: no risk check.
+    assert not g.needs_risk_check(parse_line("press ctrl+t"))
+    assert not g.needs_risk_check(parse_line("press ctrl+shift+c"))  # terminal copy
+    # The launcher super+space normalizes to the canonical {"cmd", "space"}.
+    assert not g.needs_risk_check(parse_line("press super+space"))
+    # Shift+Delete is the permanent delete: the rule confirms before any decider.
+    assert g.rule_check(parse_line("press shift+delete")).action == "confirm"
+    # ctrl+return is no navigation key: it is risk-checked like any press.
+    assert g.needs_risk_check(parse_line("press ctrl+return"))
+    # The Windows shell deny check stays Windows-only.
+    assert g.rule_check(parse_line('type "del file.txt"')) is None
+
+
+# ------------------------------------------------------------- capture backend
+def test_capture_backend_accepts_grim():
+    # The Linux Wayland backend exists in capture/backends.py; the CLI must
+    # let it be selected explicitly.
+    from freefall.cli import build_parser
+
+    args = build_parser().parse_args(["run", "--capture-backend", "grim"])
+    assert args.capture_backend == "grim"
 
 
 # ------------------------------------------------------------------ doctor checks

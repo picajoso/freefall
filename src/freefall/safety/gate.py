@@ -67,8 +67,9 @@ WINDOWS_DENY_TEXT = re.compile(
         )""",
     re.I | re.X,
 )
-# Windows: Shift+Delete deletes files without the Recycle Bin. Like the macOS
-# list below, only deleting asks; locking, Run and closing an app do not.
+# Windows and Linux: Shift+Delete deletes files without the Recycle Bin /
+# Trash. Like the macOS list below, only deleting asks; locking, Run and
+# closing an app do not.
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
 
 
@@ -114,6 +115,9 @@ SAFE_COMBOS = [
 WINDOWS_SAFE_COMBOS = [
     {"control", key} for key in ("l", "t", "f", "c", "a", "z", "r", "tab", "=", "+", "-")
 ] + [{"shift", "tab"}, {"option", "tab"}, {"control", "shift", "tab"}, {"control", "shift", "t"}]
+# Linux desktops are ctrl-based like Windows; the launcher (super+space, and
+# super normalizes to cmd) and the terminal copy join the Windows lists.
+LINUX_SAFE_COMBOS = WINDOWS_SAFE_COMBOS + [{"cmd", "space"}, {"control", "shift", "c"}]
 CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
 # Element commands are gated like the pixel commands they replace: `press #N`
 # like a click (always risk-checked, with the element's role and name in the
@@ -197,7 +201,7 @@ class SafetyGate:
             # A held modifier completes the combo: `hold cmd` then `press
             # delete` is cmd+delete.
             keys = {_base_key(k) for k in pressed} | {_base_key(k) for k in self.held - {"mouse"}}
-            if sys.platform == "win32" and any(c <= keys for c in WINDOWS_CONFIRM_COMBOS):
+            if sys.platform in ("win32", "linux") and any(c <= keys for c in WINDOWS_CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(pressed)}")
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(pressed)}")
@@ -215,6 +219,8 @@ class SafetyGate:
             keys |= self.held - {"mouse"}  # a held modifier completes the combo
             if sys.platform == "win32":
                 return not (keys <= SAFE_KEYS or keys in WINDOWS_SAFE_COMBOS)
+            if sys.platform == "linux":
+                return not (keys <= SAFE_KEYS or keys in LINUX_SAFE_COMBOS)
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
         return True
 

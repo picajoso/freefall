@@ -48,12 +48,59 @@ def _field(row, key):
         raise ValueError(f"Missing {key} in decision answer") from None
 
 
+def _first_answers_object(raw):
+    """The first balanced {...} in raw that parses to a dict with an answers key.
+
+    Reasoning models wrap the JSON in prose or a <think> block, so a plain
+    json.loads fails on the wrapper even when the object itself is fine.
+    """
+    for start in (i for i, ch in enumerate(raw) if ch == "{"):
+        depth = 0
+        in_string = escaped = False
+        end = None
+        for i in range(start, len(raw)):
+            ch = raw[i]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end is None:
+            continue  # unbalanced from this start
+        try:
+            obj = json.loads(raw[start : end + 1])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict) and "answers" in obj:
+            return obj
+    return None
+
+
 def _rows(raw):
     """The answers list of a model reply, as a ValueError when malformed."""
     try:
-        rows = json.loads(raw)["answers"]
-    except (ValueError, TypeError, KeyError, RecursionError):
-        raise ValueError("Decision reply is not a JSON answers object") from None
+        obj = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        obj = None
+    if not (isinstance(obj, dict) and "answers" in obj):
+        obj = _first_answers_object(raw)
+    if obj is None:
+        # Keep the first 200 chars of the reply in the message: the next real
+        # failure in the field must be diagnosable from the error alone.
+        raise ValueError(f"Decision reply is not a JSON answers object: {raw[:200]!r}")
+    rows = obj["answers"]
     if not isinstance(rows, list):
         raise ValueError("Decision answers must be a list")
     return rows
@@ -135,10 +182,12 @@ class StructuredDecider:
             ],
         }
         messages = [Message("system", _PROMPT), Message("user", json.dumps(payload))]
+        # Reasoning models spend tokens thinking before the JSON: a small
+        # budget truncates the answers object mid-stream.
         chunks = [
             chunk
             async for chunk in self.provider.stream(
-                messages, images=images, max_tokens=max(800, 128 * len(questions))
+                messages, images=images, max_tokens=max(2000, 256 * len(questions))
             )
         ]
         raw = "".join(chunks).strip()

@@ -38,7 +38,13 @@ def test_hold_key_is_risk_checked_like_press():
     assert not SafetyGate(mode="off").needs_risk_check(parse_line("hold cmd"))
 
 
-def test_hold_cmd_then_press_delete_asks():
+def test_hold_cmd_then_press_delete_asks(monkeypatch):
+    # This pins the macOS cmd+delete rule: on Windows and Linux the literal
+    # "delete" normalizes to forward delete, so pin the platform for the test
+    # to read the same on every host.
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
     g = SafetyGate(FakeDecider({"risk": 0}))
     assert run(g.check(parse_line("hold cmd"))).action == "allow"
     v = run(g.check(parse_line("press delete")))

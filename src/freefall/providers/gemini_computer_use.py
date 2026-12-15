@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
-from ..platform import is_windows, primary_modifier
+from ..platform import is_linux, is_windows, primary_modifier
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -121,8 +121,10 @@ def normalize_gemini_key(raw: str) -> str | None:
         return "forwarddelete"
     token = _GEMINI_KEY_ALIASES.get(token, token)
     key = normalize_key(token)
-    # The adapter emits a command line that the parser will normalize again.
-    return "backspace" if is_windows() and key == "delete" else key
+    # The adapter emits a command line that the parser normalizes again: on
+    # Windows and Linux a bare `delete` would come back as forward delete, so
+    # keep `backspace` for the key that deletes backwards.
+    return "backspace" if (is_windows() or is_linux()) and key == "delete" else key
 
 
 def _extract_xy(args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y") -> tuple[int, int] | None:

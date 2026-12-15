@@ -166,9 +166,10 @@ def wav_bytes(pcm: bytes) -> bytes:
 # --- server -----------------------------------------------------------------------
 
 def start_server() -> None:
-    if not os.path.exists(SOCK):
-        subprocess.run(["systemctl", "--user", "start", "--no-block", "freefall-stt"],
-                       capture_output=True, timeout=5)
+    # Always ask: a server stopped with SIGTERM can leave its socket file behind,
+    # and starting a running unit is a no-op.
+    subprocess.run(["systemctl", "--user", "start", "--no-block", "freefall-stt"],
+                   capture_output=True, timeout=5)
 
 
 def connect_stream(deadline: float) -> socket.socket | None:

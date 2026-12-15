@@ -365,7 +365,18 @@ def idle_watch() -> None:
             os._exit(0)
 
 
+def _on_term(signum, frame) -> None:
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    os._exit(0)
+
+
 def main() -> None:
+    import signal
+
+    signal.signal(signal.SIGTERM, _on_term)
     httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=MODELS.load, daemon=True).start()
     if STREAM:

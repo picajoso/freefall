@@ -2,8 +2,8 @@
 
 Lookup order (later wins): defaults, ~/.config/freefall/config.toml,
 ./freefall.toml, environment (FREEFALL_*), CLI flags. The
-working-directory file may not set keys, endpoints or safety settings
-(CWD_CONFIG_UNTRUSTED).
+working-directory file may not set keys, endpoints, providers, safety
+settings or storage locations (CWD_CONFIG_UNTRUSTED).
 
 API keys are never stored in config. Config only names the environment
 variable that holds each key, so `secret-run exec --use NAME` style injection
@@ -58,13 +58,18 @@ CONFIG_PATHS = [
     CWD_CONFIG,
 ]
 # A config file in the working directory can ride along with a cloned repo.
-# It may not reroute API traffic or screen frames, pick which env vars are
-# read as keys, weaken the safety check, or choose a program to run (codex_bin).
-# The user config and an explicit --config path keep full trust; environment
-# variables still apply.
+# It may not reroute API traffic or screen frames (provider, stt,
+# live_provider, grounder, exclude_bundle_ids), pick which env vars are read
+# as keys (keys, key_envs), weaken the safety check (decider, risk_check,
+# risk_threshold, risk_timeout_s, confirmations), choose a program to run
+# (codex_bin), or move where data and logs are written (data_dir, runs_dir,
+# log_sessions). The user config and an explicit --config path keep full
+# trust; environment variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
+    "confirmations", "exclude_bundle_ids", "provider", "stt", "live_provider", "grounder",
+    "data_dir", "runs_dir", "log_sessions",
 })
 
 

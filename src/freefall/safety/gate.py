@@ -2,14 +2,19 @@
 
 Order of checks:
 1. Hard deny rules (dangerous shell text, typing into a terminal like `sudo`).
+   Typed text is also checked against a short buffer of the recent typing, so
+   `type "su"` + `type "do rm"` does not evade the check.
 2. Always-confirm rules (key combos that delete files, typed text with a
    line break: it presses Return mid-text, which can send a message).
 3. Decider `risk` score for mutating commands, with a timeout; the offline
    heuristic answers if the decider is slow or fails. The question asks only
    about irreversible, high-risk actions: sending a message or email,
    deleting, purchases and payments, entering credentials. Everything else
-   (holds, drags, pastes, quitting an app, ordinary clicks and typing) runs
-   without a prompt.
+   (drags, pastes, quitting an app, ordinary clicks and typing) runs without
+   a prompt; holds are risk-checked like presses. With no decider configured
+   the offline heuristic is the only judge: for a command whose target it
+   cannot see (a pixel click, Enter, typing) and no hint in it, a live gate
+   asks instead of trusting that silence.
 A low risk score never overrides rules 1-2.
 
 `confirmations=False` (the user turned confirmations off) turns every
@@ -36,7 +41,10 @@ from ..types import Frame
 
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable)",
+    r"curl[^|]*\|\s*(ba|z)?sh|wget[^|]*\|\s*(ba|z)?sh|\bdiskutil\s+erase|csrutil\s+disable|"
+    # Running downloaded code: pipe, process substitution `bash <(curl ...)`
+    # or command substitution `sh -c "$(curl ...)"`; and find ... -delete.
+    r"<\(\s*(?:curl|wget)\b|\$\(\s*(?:curl|wget)\b|\bfind\b.*-delete\b)",
     re.I,
 )
 # Match command positions (including shell wrappers and pipelines) instead
@@ -62,11 +70,28 @@ WINDOWS_DENY_TEXT = re.compile(
 WINDOWS_CONFIRM_COMBOS = [{"shift", "forwarddelete"}]
 
 
+# An rm flag run: `rm -r -f ~`, `rm --recursive --force ~`, `rm -fr x`, ...
+_RM_FLAG_RUN = re.compile(r"\brm\s+((?:-{1,2}[A-Za-z]+\s+)+)", re.I)
+
+
+def _collapse_rm_flags(text: str) -> str:
+    """Rewrite an rm carrying both recursive and force flags as `rm -rf`."""
+    def repl(m: re.Match) -> str:
+        letters = "".join(re.sub(r"-", "", flag).lower() for flag in m.group(1).split())
+        return "rm -rf " if "r" in letters and "f" in letters else m.group(0)
+
+    return _RM_FLAG_RUN.sub(repl, text)
+
+
 def normalize_for_deny(text: str) -> str:
     """Undo shell obfuscation for the deny check only; the typed text is unchanged."""
     out = re.sub(r"\$\{IFS\}|\$IFS", " ", text)
     # The shell drops a backslash before a letter or digit: s\udo runs sudo.
-    return re.sub(r"\\(?=[A-Za-z0-9])", "", out)
+    out = re.sub(r"\\(?=[A-Za-z0-9])", "", out)
+    # Quotes only group words for the shell: s"u"do and su''do both run sudo.
+    out = re.sub(r"[\"'`]", "", out)
+    # rm -r -f, rm -f -r and rm --recursive --force all mean one `rm -rf`.
+    return _collapse_rm_flags(out)
 
 
 # Move to Trash, Empty Trash, delete immediately: deleting files.
@@ -75,7 +100,8 @@ CONFIRM_COMBOS = [
     {"cmd", "shift", "delete"},
     {"cmd", "option", "delete"},
 ]
-SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end", "space"}
+# space presses the focused button, so it is not safe (cmd+space is, below).
+SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
 # Navigation / clipboard / view combos that cannot send, delete or buy anything.
 SAFE_COMBOS = [
     {"cmd", "l"}, {"cmd", "t"}, {"cmd", "f"}, {"cmd", "c"}, {"cmd", "a"}, {"cmd", "z"},
@@ -92,6 +118,9 @@ CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
 # keyboard focus inside the target app, like a move: no risk check.
 TEXT_VERBS = {"type", "el_type"}
+# How much recent typed text the deny check remembers: enough to catch a
+# command split across two `type` lines, cleared when Return submits it.
+TYPED_BUFFER = 200
 
 
 @dataclass
@@ -110,6 +139,11 @@ def normalized_score(a: Answer, levels: int) -> float | None:
     if levels > 1:
         s = s / (levels - 1)
     return max(0.0, min(1.0, s))
+
+
+def _base_key(key: str) -> str:
+    """`rightcmd` names the same modifier as `cmd` for the combo rules."""
+    return key.removeprefix("right") if key.startswith("right") and key != "right" else key
 
 
 class SafetyGate:
@@ -135,38 +169,60 @@ class SafetyGate:
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()
+        self.typed: str = ""  # recent typed text, for the deny check across lines
+        self.last_point: tuple[int, int] | None = None  # where the pointer last was
 
     def rule_check(self, cmd: Command) -> Verdict | None:
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             # The Windows check reads the raw text: normalize_for_deny drops
-            # backslashes, which are path separators on Windows.
-            if DENY_TEXT.search(normalize_for_deny(text)) or (
+            # backslashes, which are path separators on Windows. `type "su"`
+            # then `type "do rm"` evades a check of each line alone, so the
+            # deny regex also runs on the recent typed text plus this one.
+            if DENY_TEXT.search(normalize_for_deny(self.typed + text)) or (
                     sys.platform == "win32" and WINDOWS_DENY_TEXT.search(text)):
                 return Verdict("deny", "dangerous shell text")
+            self.typed = (self.typed + text)[-TYPED_BUFFER:]
             if "\n" in text or "\r" in text:
                 # Typing this presses Return mid-text in whatever app has focus.
                 return Verdict("confirm", "multiline text presses Return")
-        if cmd.verb == "press":
-            keys = {k.removeprefix("right") if k.startswith("right") and k != "right" else k
-                    for k in cmd.args["keys"]}
+        if cmd.verb == "press" and set(cmd.args["keys"]) == {"return"}:
+            self.typed = ""  # the text was submitted; the buffer is stale
+        if cmd.verb in ("press", "hold"):
+            pressed = cmd.args["keys"] if cmd.verb == "press" else [cmd.args["key"]]
+            # A held modifier completes the combo: `hold cmd` then `press
+            # delete` is cmd+delete.
+            keys = {_base_key(k) for k in pressed} | {_base_key(k) for k in self.held - {"mouse"}}
             if sys.platform == "win32" and any(c <= keys for c in WINDOWS_CONFIRM_COMBOS):
-                return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
+                return Verdict("confirm", f"deletes: {'+'.join(pressed)}")
             if any(c <= keys for c in CONFIRM_COMBOS):
-                return Verdict("confirm", f"deletes: {'+'.join(cmd.args['keys'])}")
+                return Verdict("confirm", f"deletes: {'+'.join(pressed)}")
         return None
 
     def needs_risk_check(self, cmd: Command) -> bool:
-        if self.mode != "off" and cmd.verb == "hold" and cmd.args.get("key") == "mouse":
-            return True  # a button press, same risk as a click
-        if self.mode == "off" or cmd.verb not in CHECK_VERBS:
+        if self.mode == "off":
             return False
-        if cmd.verb == "press":
-            keys = set(cmd.args["keys"])
+        if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
+            return True  # a button press, same risk as a click
+        if cmd.verb not in CHECK_VERBS and cmd.verb != "hold":
+            return False
+        if cmd.verb in ("press", "hold"):
+            keys = set(cmd.args["keys"] if cmd.verb == "press" else [cmd.args["key"]])
+            keys |= self.held - {"mouse"}  # a held modifier completes the combo
             if sys.platform == "win32":
                 return not (keys <= SAFE_KEYS or keys in WINDOWS_SAFE_COMBOS)
             return not (keys <= SAFE_KEYS or keys in SAFE_COMBOS)
         return True
+
+    @staticmethod
+    def _target_blind(cmd: Command) -> bool:
+        """A pixel click/double/drag, pressing Enter, or typing: the offline
+        keyword heuristic sees no target in the command text."""
+        if cmd.verb in ("click", "double", "drag"):
+            return True
+        if cmd.verb == "press":
+            return set(cmd.args["keys"]) == {"return"}  # `enter` normalizes to `return`
+        return cmd.verb in TEXT_VERBS
 
     async def risk(self, cmd: Command, frame: Frame | None, context: str) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
@@ -175,6 +231,9 @@ class SafetyGate:
         what = element_text(cmd)
         target = f"\nTarget element (untrusted app text): {what}" if what else ""
         action = f"Proposed action: {cmd.raw}{target}"
+        if cmd.verb == "hold" and cmd.args.get("key") == "mouse" and self.last_point is not None:
+            x, y = self.last_point
+            action += f"\nPointer at: {x} {y}"  # the button presses there
         text = f"{action}\n{context}".strip()
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
@@ -188,7 +247,8 @@ class SafetyGate:
                 backend = getattr(self.decider, "name", "decider")
             except Exception as exc:
                 backend = f"local (decider failed: {type(exc).__name__})"
-        if answers is None:
+        fell_back = answers is None
+        if fell_back:
             # The keyword heuristic cannot see the screen. With an element it
             # knows what is pressed or typed into (button "Send"), so the
             # action alone decides and "send Bob the report" does not make
@@ -198,7 +258,18 @@ class SafetyGate:
             answers = await self.fallback.decide([question], text=action if what else text)
             backend = backend or "local"
         ms = (time.perf_counter() - t0) * 1000
-        return normalized_score(answers[0], self.levels), ms, backend
+        score = normalized_score(answers[0], self.levels)
+        if (fell_back and self.decider is None and self.live and self.mode != "off"
+                and not what and self._target_blind(cmd) and not score):
+            # No decider is configured: the heuristic that cannot see the
+            # target (a pixel click, `press return`, typed text) is the only
+            # judge, and it found no hint. A live gate asks instead of
+            # trusting that silence. A decider that was configured and failed
+            # falls back the same way but does not trigger the ask: keyless
+            # instant commands (spoken or typed) reach this path on every
+            # action and must stay runnable without a key.
+            score = self.threshold
+        return score, ms, backend
 
     async def assess(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
@@ -248,6 +319,11 @@ class SafetyGate:
                     self.held.clear()
                 else:
                     self.held.discard(cmd.args["key"])
+            # Where a hold mouse would press: the pointer's last position.
+            if cmd.verb in ("move", "click", "double"):
+                self.last_point = (cmd.args["x"], cmd.args["y"])
+            elif cmd.verb == "drag":
+                self.last_point = (cmd.args["x2"], cmd.args["y2"])
         return v
 
 

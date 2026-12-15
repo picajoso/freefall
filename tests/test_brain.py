@@ -308,3 +308,33 @@ def test_clicking_the_same_spot_again_lets_the_typing_run():
     brain, provider, backend, _ = make(script, max_turns=2, dry_run=False, early_done_threshold=None)
     asyncio.run(brain.run("test"))
     assert sum(e.kind == "unicode" for e in backend.posted) == 1
+
+
+def test_typing_is_held_when_the_task_app_is_not_focused(monkeypatch):
+    import freefall.brain.loop as loop
+
+    focus = {"now": 'foot "omarchy: freefall"'}
+
+    async def fake_focus():
+        return focus["now"]
+
+    monkeypatch.setattr(loop, "_focused_window", fake_focus)
+    brain, provider, backend, _ = make('press ctrl+t\ntype "nytimes.com"\npress return\n',
+                                       max_turns=1, dry_run=False)
+    asyncio.run(brain.run("Abre una pestaña nueva en Firefox con el New York Times"))
+    assert not any(e.kind == "unicode" for e in backend.posted)
+    assert any("NOT run" in f and "Firefox" in f for f in brain.feedback)
+
+    focus["now"] = 'firefox "New Tab"'
+    brain, provider, backend, _ = make('type "nytimes.com"\n', max_turns=1, dry_run=False)
+    asyncio.run(brain.run("Abre una pestaña nueva en Firefox con el New York Times"))
+    assert any(e.kind == "unicode" for e in backend.posted)
+
+
+def test_task_app_needs_exactly_one_app_family():
+    from freefall.brain.loop import _task_app
+
+    assert _task_app("abre Firefox")[0] == "Firefox"
+    assert _task_app("manda un mensaje a la terminal donde está Claude Code")[1][0] == "foot"
+    assert _task_app("copia de Firefox a la terminal") is None
+    assert _task_app("sube el volumen") is None

@@ -296,6 +296,19 @@ class Brain:
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
             return
+        if not self.cfg.dry_run and _types_or_submits(cmd):
+            wrong = await self._wrong_focus()
+            if wrong:
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (held: wrong window focused)")
+                self.feedback.append(f"{cmd.as_written} NOT run: {wrong}")
+                self.print(f"  HELD {cmd.raw}: {wrong}")
+                self._log("wrong_focus", line=cmd.raw, why=wrong)
+                self._finish_timing(timing)
+                return
         self._showed = True
         if cmd.verb == "inspect":
             self._inspected = True
@@ -746,6 +759,21 @@ class Brain:
         state = table.state_text() if table and table.frame_seq >= frame.seq else ""
         return f"\nApp state from accessibility (untrusted app text): {state}" if state else ""
 
+    async def _wrong_focus(self) -> str:
+        """Linux: if the task names one app and another window has the focus,
+        why typing now would go astray; "" when it looks fine or is unknown."""
+        want = _task_app(self.task)
+        if want is None:
+            return ""
+        focus = await _focused_window()
+        if not focus:
+            return ""
+        cls = focus.split(" ", 1)[0].lower()
+        if any(c in cls for c in want[1]):
+            return ""
+        return (f"the task is about {want[0]} but the focused window is {focus}. Focus {want[0]} first "
+                f"(click inside its window or open it from the launcher), then type.")
+
     async def _focus_state(self) -> str:
         focus = "" if self.cfg.dry_run else await _focused_window()
         return f"\nFocused window now (untrusted title): {focus}" if focus else ""
@@ -932,6 +960,29 @@ async def _focused_window() -> str:
         return await asyncio.wait_for(asyncio.to_thread(focused_window), 1.0)
     except Exception:
         return ""
+
+
+# App names a spoken task may use -> window classes (lowercase substrings).
+_APPS = {
+    "firefox": ("Firefox", ("firefox",)),
+    "chrome": ("Chrome", ("chrom",)),
+    "chromium": ("Chromium", ("chrom",)),
+    "navegador": ("the browser", ("firefox", "chrom", "brave", "zen")),
+    "browser": ("the browser", ("firefox", "chrom", "brave", "zen")),
+    "terminal": ("a terminal", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),
+    "claude code": ("the terminal running Claude Code", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),
+    "cloud code": ("the terminal running Claude Code", ("foot", "alacritty", "kitty", "ghostty", "wezterm")),
+}
+
+
+def _task_app(task: str) -> tuple[str, tuple[str, ...]] | None:
+    """The one app family the task names, or None (none, or several)."""
+    low = (task or "").lower()
+    found = {}
+    for word, (label, classes) in _APPS.items():
+        if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", low):
+            found[classes] = (label, classes)
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 def _types_or_submits(cmd) -> bool:

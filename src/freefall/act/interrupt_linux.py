@@ -10,10 +10,19 @@ Hyprland 0.57+ configures itself in Lua and `hyprctl keyword` no longer
 exists: it answers "unknown request" on stdout but exits 0, so trusting the
 exit code would disable the brake silently. The bind is therefore installed
 with `hyprctl eval` Lua — hl.bind("ESCAPE", hl.dsp.exec_cmd(cmd),
-{non_consuming = true, description = desc}) — and older hyprlang Hyprland,
-which answers "unknown request" to eval, falls back to `keyword bindn`. Both
-paths count as success only when hyprctl prints "ok" AND `hyprctl binds -j`
-then shows the non-consuming bare-Escape bind; anything else raises.
+{non_consuming = true, device = ..., description = desc}) — and older
+hyprlang Hyprland, which answers "unknown request" to eval, falls back to
+`keyword bindn`. Both paths count as success only when hyprctl prints "ok"
+AND `hyprctl binds -j` then shows the non-consuming bare-Escape bind;
+anything else raises.
+
+The Lua bind excludes the virtual keyboards (device = {inclusive = false,
+list = EXCLUDED_DEVICES}): every `wtype` run used to make Hyprland fire the
+bare-Escape bind once, so two typed text chunks became Esc x2 and the brake
+tripped by itself. The hyprlang keyword syntax has no device field, so on
+those builds the brake also hears wtype/uinput key events; the protection
+there is act.selfinput around the key events Freefall itself injects (see
+act/linux.py).
 
 The bind keeps the key working for the desktop. Each byte read from the FIFO
 is one user Escape: two within the KillSwitch window fire on_kill. A press
@@ -37,12 +46,18 @@ import threading
 
 from . import selfinput
 from .interrupt import ESC_KEYCODE
+from .linux import _DEVICE_NAME  # the uinput device name: one source of truth for EXCLUDED_DEVICES
 
 POLL_S = 0.1  # how often the read loop re-checks the stop event
 FIFO_PREFIX = "freefall-brake-"
 FIFO_SUFFIX = ".fifo"
 EVAL_OK = "ok"  # the only answer hyprctl gives when it really did the work
 EVAL_UNKNOWN = "unknown request"  # this Hyprland does not have that method
+# Virtual keyboards whose key events must not fire the brake: every `wtype`
+# run made Hyprland fire the bare-Escape bind once, so two typed text chunks
+# became Esc x2 and the brake tripped by itself; our own uinput device types
+# keys too. `hyprctl devices -j` reports these names.
+EXCLUDED_DEVICES = ("hl-virtual-keyboard-wtype", _DEVICE_NAME)
 _ORPHAN_PID = re.compile(r"freefall-brake-(\d+)\.fifo")
 
 
@@ -160,14 +175,22 @@ def _register_bind(fifo: str) -> None:
     script = f"[ -p {quoted} ] && printf e 1<>{quoted}"
     cmd = f"sh -c {shlex.quote(script)}"
     description = f"freefall-brake {fifo}"
+    devices = ", ".join(_lua_long_string(name) for name in EXCLUDED_DEVICES)
+    # device = {inclusive = false, ...} keeps the bind away from the virtual
+    # keyboards: without it, every wtype run fired the bare-Escape bind once.
     lua = (
         f'hl.bind("ESCAPE", hl.dsp.exec_cmd({_lua_long_string(cmd)}), '
-        f"{{non_consuming = true, description = {_lua_long_string(description)}}})"
+        f"{{non_consuming = true, device = {{inclusive = false, list = {{{devices}}}}}, "
+        f"description = {_lua_long_string(description)}}})"
     )
     proc = _hyprctl(["eval", lua])
     text = (proc.stdout or "").strip()
     if text == EVAL_UNKNOWN:
-        # Old hyprlang Hyprland: no eval, but keyword still works.
+        # Old hyprlang Hyprland: no eval, but keyword still works. The
+        # keyword syntax has no device field, so this fallback bind cannot
+        # exclude the virtual keyboards and also hears wtype/uinput key
+        # events; there the protection is act.selfinput around the key
+        # events Freefall itself injects (see act/linux.py).
         proc = _hyprctl(["keyword", "bindn", f",Escape,exec,{cmd}"])
         text = (proc.stdout or "").strip()
     if text != EVAL_OK:

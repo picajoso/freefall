@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -13,6 +14,10 @@ from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
+
+# A blind sleep would run `wait 5000` to the end after an Esc x2; waits end
+# within this of the kill switch triggering.
+_SLEEP_CHUNK_S = 0.05
 
 
 @dataclass
@@ -69,7 +74,9 @@ class Executor:
                 res.error = "stopped by kill switch"
                 break
             if ev.kind == "sleep":
-                await asyncio.sleep(ev.ms / 1000.0)
+                await self._sleep_until_stopped(ev.ms / 1000.0)
+                if self.killswitch.stopped:
+                    res.error = "stopped by kill switch"
                 continue
             if self.live and prev is not None and prev.kind == "mouse_move" and ev.kind == "mouse_down":
                 await asyncio.sleep(0.015)  # let the target see hover before the press
@@ -86,6 +93,16 @@ class Executor:
             elif ev.kind == "mouse_up":
                 self.held.button = None
             prev = ev
+
+    async def _sleep_until_stopped(self, seconds: float) -> None:
+        """Sleep in short chunks so a kill switch trigger ends the wait at
+        once instead of after it."""
+        end = time.monotonic() + seconds
+        while not self.killswitch.stopped:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(remaining, _SLEEP_CHUNK_S))
 
     def release_all(self) -> list[OSEvent]:
         evs = release_all(self.held)

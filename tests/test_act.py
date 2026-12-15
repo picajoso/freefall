@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 from freefall.act.events import HeldState, plan_events, release_all
 from freefall.act.executor import Executor
@@ -205,6 +206,28 @@ def test_executor_dry_run_records_and_honours_killswitch():
         assert r.events == []
         ks.trigger("test")
         r = await ex.execute(parse_line("click 10 10"), frame)
+        assert r.error == "stopped by kill switch"
+
+    asyncio.run(go())
+
+
+def test_wait_ends_soon_after_the_kill_switch_triggers():
+    # A `wait 5000` used to sleep blind: it ran on for seconds after Esc x2.
+    async def go():
+        ks = KillSwitch()
+        backend = DryRunBackend()
+        ex = Executor(backend, SessionClock(), ks, live=False)
+        t0 = time.monotonic()
+
+        async def fire():
+            await asyncio.sleep(0.1)
+            ks.trigger("Esc pressed twice")
+
+        task = asyncio.create_task(fire())
+        r = await ex.execute(parse_line("wait 5000"), None)
+        elapsed = time.monotonic() - t0
+        await task
+        assert elapsed < 0.5  # the blind wait would have taken 5 s
         assert r.error == "stopped by kill switch"
 
     asyncio.run(go())

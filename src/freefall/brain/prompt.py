@@ -53,11 +53,50 @@ _WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts
 _LINUX_PROMPT = _TEMPLATE.format(os_name="Linux (Omarchy, Hyprland)", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS)
 
 
+_HYPR_MODS = ((64, "super"), (4, "ctrl"), (8, "alt"), (1, "shift"))
+_hypr_binds_cache: str | None = None
+
+
+def hypr_binds_text(max_lines: int = 160) -> str:
+    """This machine's Hyprland shortcuts with their descriptions, so the model
+    presses real ones instead of guessing (a guessed super+shift+e opened the
+    email app three times). Per-workspace number binds and media keys are left
+    out. "" when hyprctl is unavailable."""
+    global _hypr_binds_cache
+    if _hypr_binds_cache is not None:
+        return _hypr_binds_cache
+    import json
+    import os
+    import subprocess
+
+    text = ""
+    try:
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            out = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=2).stdout
+            lines = []
+            for b in json.loads(out):
+                desc = " ".join(str(b.get("description") or "").split())
+                key = str(b.get("key") or "")
+                if not desc or b.get("mouse") or not key or key.upper().startswith("XF86"):
+                    continue
+                if "workspace" in desc.lower() and any(ch.isdigit() for ch in desc):
+                    continue
+                combo = "+".join([n for m, n in _HYPR_MODS if int(b.get("modmask", 0)) & m] + [key.lower()])
+                lines.append(f"{combo} = {desc[:70]}")
+            if lines:
+                text = ("\nThis computer's desktop shortcuts (Hyprland; use these, never guess one that is not "
+                        "listed):\n" + "\n".join(dict.fromkeys(lines[:max_lines])) + "\n")
+    except Exception:
+        text = ""
+    _hypr_binds_cache = text
+    return text
+
+
 def _platform_prompt() -> str:
     if is_windows():
         return _WINDOWS_PROMPT
     if is_linux():
-        return _LINUX_PROMPT
+        return _LINUX_PROMPT + hypr_binds_text()
     return _MAC_PROMPT
 
 

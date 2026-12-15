@@ -253,3 +253,24 @@ def test_perm_checks_linux_mic_via_pipewire(monkeypatch):
     monkeypatch.setitem(sys.modules, "sounddevice", None)
     rows = {name: (status, why) for name, status, why in cli._perm_checks_linux()}
     assert rows["Microphone"] == ("ok", "--voice via PipeWire pw-record")
+
+
+def test_hypr_binds_text_lists_described_shortcuts(monkeypatch):
+    import json
+    import subprocess
+
+    from freefall.brain import prompt
+
+    binds = [
+        {"modmask": 64, "key": "J", "description": "Toggle window split", "mouse": False},
+        {"modmask": 65, "key": "E", "description": "Email", "mouse": False},
+        {"modmask": 64, "key": "1", "description": "Switch to workspace 1", "mouse": False},
+        {"modmask": 0, "key": "XF86AudioMute", "description": "Mute", "mouse": False},
+        {"modmask": 64, "key": "mouse:272", "description": "Move window", "mouse": True},
+    ]
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+    monkeypatch.setattr(prompt, "_hypr_binds_cache", None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(binds), ""))
+    text = prompt.hypr_binds_text()
+    assert "super+j = Toggle window split" in text and "super+shift+e = Email" in text
+    assert "workspace 1" not in text and "Mute" not in text and "Move window" not in text

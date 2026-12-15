@@ -4,6 +4,8 @@ macOS uses a CGEvent tap (kCGEventTapOptionListenOnly); Windows uses
 WH_KEYBOARD_LL / WH_MOUSE_LL hooks. Neither modifies or blocks events. Our own
 injected events carry OUR_TAG and are ignored. On macOS the tap needs Input
 Monitoring permission; without it the tap cannot be created and we warn instead.
+Linux has no listen-only device without the `input` group, so it uses a
+Hyprland non-consuming bind that writes to a FIFO (see interrupt_linux).
 """
 from __future__ import annotations
 
@@ -62,6 +64,17 @@ class UserInputMonitor:
                 run_hook(self)
             except Exception as exc:
                 self.error = f"Windows input monitor failed: {exc}"
+                if self._ready.is_set():
+                    self.killswitch.trigger(self.error)
+                self._ready.set()
+            return
+        if sys.platform == "linux":
+            try:
+                from .interrupt_linux import run_brake
+
+                run_brake(self)
+            except Exception as exc:
+                self.error = f"Linux input monitor failed: {exc}"
                 if self._ready.is_set():
                     self.killswitch.trigger(self.error)
                 self._ready.set()
@@ -133,6 +146,11 @@ class UserInputMonitor:
             from .interrupt_win import stop_hook
 
             stop_hook(self)
+            return
+        if sys.platform == "linux":
+            from .interrupt_linux import stop_brake
+
+            stop_brake(self)
             return
         if self._loop is not None:
             import Quartz as Q

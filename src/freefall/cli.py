@@ -596,7 +596,10 @@ async def _run_async(args, cfg: Config) -> int:
                 capturer.stop()
                 return 2
         else:
-            out("input tap on: Esc twice within 1 s stops everything" + ("; your input pauses the agent" if live else ""))
+            if is_linux():
+                out("Esc x2 stops everything (Hyprland bind); pausing on mouse/keyboard use is not available on Linux")
+            else:
+                out("input tap on: Esc twice within 1 s stops everything" + ("; your input pauses the agent" if live else ""))
 
     task_text = args.text
     voice_task = None

@@ -597,7 +597,15 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
-                handle(parser.flush(), self.clock.now(), line_start)
+                pt = getattr(self.provider, "timing", None)
+                if getattr(pt, "finish_reason", None) == "length" and parser.buffer.strip():
+                    # The reply was cut by max_tokens: the text after the last
+                    # newline is half a command (a coordinate cut mid-number
+                    # clicks the wrong place); never run it.
+                    self.print(f"reply truncated: not running the partial last line {parser.buffer.strip()!r}")
+                    self._log("truncated", turn=turn, partial=parser.buffer.strip()[:200])
+                else:
+                    handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:

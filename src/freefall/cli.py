@@ -618,7 +618,13 @@ async def _run_async(args, cfg: Config) -> int:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
         out(f"task: {task_text}")
+        # A --text/voice task is new: activate it before the run. Brain._run
+        # only adds a task when none is active, so a stale task left by an
+        # earlier run would otherwise stay in the context and hijack this one.
+        store_task = tasks.add(task_text, activate=True)
         result = await brain.run(task_text)
+        if result.status == "done":
+            tasks.done(store_task.id)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise

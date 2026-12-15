@@ -67,6 +67,7 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
+        produced = False
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
@@ -79,8 +80,12 @@ class OpenAICompatibleProvider:
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 raise ProviderError(f"{self.vendor} error: {redact(msg)[:200]}")
             for choice in ev.get("choices") or []:
+                reason = choice.get("finish_reason")
+                if reason:
+                    self.timing.finish_reason = reason
                 text = (choice.get("delta") or {}).get("content")
                 if text:
+                    produced = True
                     self.timing.mark_token()
                     yield text
             usage = ev.get("usage")
@@ -88,6 +93,13 @@ class OpenAICompatibleProvider:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.mark_done()
+        if self.timing.finish_reason == "length" and not produced:
+            # Reasoning models can spend the whole budget thinking: the stream
+            # ends with finish_reason "length" and no content at all.
+            raise ProviderError(
+                f"the model used its whole max_tokens budget ({max_tokens}) before answering, "
+                "probably reasoning; raise max_tokens (FREEFALL_MAX_TOKENS or max_tokens in config)"
+            )
 
 
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:

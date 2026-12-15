@@ -11,11 +11,11 @@ become `say "..."` lines and are never silently dropped.
 from __future__ import annotations
 
 import math
-import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
+from ..platform import is_windows, primary_modifier
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -122,7 +122,7 @@ def normalize_gemini_key(raw: str) -> str | None:
     token = _GEMINI_KEY_ALIASES.get(token, token)
     key = normalize_key(token)
     # The adapter emits a command line that the parser will normalize again.
-    return "backspace" if sys.platform == "win32" and key == "delete" else key
+    return "backspace" if is_windows() and key == "delete" else key
 
 
 def _extract_xy(args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y") -> tuple[int, int] | None:
@@ -255,7 +255,7 @@ def action_to_lines(
                 return [_unsupported_say(action, data, "invalid x/y for type")]
             lines.append(f"click {pt[0]} {pt[1]}")
         if data.get("clear_before_typing"):
-            lines.append("press ctrl+a" if sys.platform == "win32" else "press cmd+a")
+            lines.append(f"press {primary_modifier()}+a")
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:

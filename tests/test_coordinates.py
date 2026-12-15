@@ -131,10 +131,11 @@ def test_prompt_names_the_grid_only_for_grid_models():
 
 
 def test_prompt_uses_menus_by_keyboard_and_its_keys_parse(monkeypatch):
-    from types import SimpleNamespace
-    from freefall.brain import prompt
+    import sys
 
-    monkeypatch.setattr(prompt, "sys", SimpleNamespace(platform="darwin"))
+    # The menu-by-keyboard prompt is the macOS one; make the platform check
+    # see darwin even when the test machine is Linux or Windows.
+    monkeypatch.setattr(sys, "platform", "darwin")
     for space in (PIXELS, NORM1000):
         assert "never by clicking the menu bar" in system_prompt(space)
     for line in ("press cmd+shift+/", "press cmd+,", "press down", "press return"):

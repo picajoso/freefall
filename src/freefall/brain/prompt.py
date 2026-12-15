@@ -1,8 +1,7 @@
 """Planner prompt and per-turn context."""
 from __future__ import annotations
 
-import sys
-
+from ..platform import is_linux, is_mac, is_windows
 from ..types import Frame
 
 _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+l focuses a browser address bar, cmd+t opens a new tab, cmd+tab switches apps.
@@ -10,6 +9,9 @@ _MAC_SHORTCUTS = """- Prefer keyboard shortcuts: cmd+space opens Spotlight, cmd+
 _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - Use ctrl+c and ctrl+v for the clipboard. Delete removes the next character, backspace the previous one.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
+_LINUX_SHORTCUTS = """- Prefer keyboard shortcuts: ctrl+l for the browser address bar, ctrl+t for a new tab, super+space opens the app launcher, super+return opens a terminal and super+w closes a window.
+- Use ctrl+c and ctrl+v for the clipboard (in a terminal that is ctrl+shift+c and ctrl+shift+v).
+- alt+tab is NOT reliable on Hyprland: to switch apps prefer the launcher (super+space). Apps have no global menu bar: press the item's shortcut (ctrl+o, ctrl+s, ctrl+,)."""
 
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
@@ -46,10 +48,15 @@ How to work:
 
 _MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS)
 _WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS)
+_LINUX_PROMPT = _TEMPLATE.format(os_name="Linux (Omarchy, Hyprland)", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS)
 
 
 def _platform_prompt() -> str:
-    return _WINDOWS_PROMPT if sys.platform == "win32" else _MAC_PROMPT
+    if is_windows():
+        return _WINDOWS_PROMPT
+    if is_linux():
+        return _LINUX_PROMPT
+    return _MAC_PROMPT
 
 
 SYSTEM_PROMPT = _platform_prompt()
@@ -150,7 +157,7 @@ def build_context(
         lines.append("Notes: " + " | ".join(notes[-5:]))
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
-        unit = "px" if sys.platform == "win32" else "pt"
+        unit = "pt" if is_mac() else "px"
         screen += f" of display {d.display_id} ({d.width_pt:.0f}x{d.height_pt:.0f} {unit})"
     screen += f", captured at t={frame.t:.2f}s"
     if grid:

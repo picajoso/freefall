@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import Config, ConfigError, load_config, split_spec
+from .platform import is_linux, is_mac, is_windows
 
 DEFAULT_PING_MODELS = {
     "openai": "openai:gpt-6-luna",
@@ -121,9 +122,43 @@ def _perm_checks_macos() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _perm_checks_linux() -> list[tuple[str, str, str]]:
+    """No TCC-style prompts on Linux: report the Wayland session and the
+    tools capture and injection need."""
+    import shutil
+
+    rows = []
+    session = os.environ.get("XDG_SESSION_TYPE", "")
+    wayland_display = os.environ.get("WAYLAND_DISPLAY", "")
+    if session == "wayland" or wayland_display:
+        rows.append(("Wayland session", "ok", f"XDG_SESSION_TYPE={session or 'wayland'}"))
+    else:
+        rows.append(("Wayland session", "MISSING", "not a Wayland session: Freefall needs one (Hyprland is Wayland)"))
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        rows.append(("Hyprland", "ok", "HYPRLAND_INSTANCE_SIGNATURE set, hyprctl on PATH"))
+    else:
+        rows.append(("Hyprland", "MISSING", "not a Hyprland session: the launcher shortcuts need one"))
+    if shutil.which("grim"):
+        rows.append(("Screen capture", "ok", "grim on PATH (Wayland screenshots)"))
+    else:
+        rows.append(("Screen capture", "MISSING", "no grim: Wayland screenshots need it"))
+    writable = os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK)
+    rows.append(("Input injection", "ok" if writable else "MISSING",
+                 "--live via /dev/uinput" if writable else "--live needs /dev/uinput writable by your user"))
+    try:
+        import sounddevice  # noqa: F401
+
+        rows.append(("Microphone", "ok", "--voice (optional extra installed)"))
+    except Exception:
+        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
+    return rows
+
+
 def _perm_checks() -> list[tuple[str, str, str]]:
-    if sys.platform == "win32":
+    if is_windows():
         return _perm_checks_windows()
+    if is_linux():
+        return _perm_checks_linux()
     return _perm_checks_macos()
 
 
@@ -279,6 +314,17 @@ PERM_PANES = {
                     "live mode cannot post clicks or keys."),
 }
 
+# Plain-word fixes for the _perm_checks_linux rows that are not "ok".
+LINUX_PERM_FIXES = {
+    "Wayland session": "Freefall needs a Wayland session: log out, pick the Wayland entry at your login "
+                       "screen (Hyprland is Wayland-only) and log back in.",
+    "Hyprland": "This is not a Hyprland session, so the launcher shortcuts (super+space, super+return) "
+                "and window rules will not work. Install it with sudo pacman -S hyprland and log into it.",
+    "Screen capture": "install grim: sudo pacman -S grim (Freefall takes Wayland screenshots with it).",
+    "Input injection": "--live injects through /dev/uinput, which your user cannot write to: grant write "
+                       "access to /dev/uinput (e.g. a udev rule) or stay in dry-run.",
+}
+
 
 def _host_app() -> str:
     """Plain name of the app that owns this terminal's permissions."""
@@ -291,11 +337,16 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
                  host_app: str = "your terminal app") -> list[str]:
     """Plain-word fixes for what `doctor` found. Empty list = nothing to fix."""
     fixes: list[str] = []
+    linux = is_linux()
     for name, status, _why in perms:
         if name == "Microphone":
-            if status == "DENIED":
+            if status == "DENIED" and not linux:
                 fixes.append(f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
                              "System Settings > Privacy & Security > Microphone, then restart the app.")
+            continue
+        if linux:
+            if status != "ok" and name in LINUX_PERM_FIXES:
+                fixes.append(LINUX_PERM_FIXES[name])
             continue
         if status == "ok" or name not in PERM_PANES:
             continue
@@ -305,7 +356,7 @@ def doctor_fixes(perms: list[tuple[str, str, str]], key_vendors: set[str], local
                      f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'")
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
-    if not usable and sys.platform == "win32":
+    if not usable and is_windows():
         fixes.append("No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
                      "For an offline demo run freefall run --provider fake:demo --text hi")
     elif not usable:
@@ -398,7 +449,7 @@ def cmd_doctor(args) -> int:
         from .capture.displays import cursor_position, list_displays
 
         print("\nDisplays:")
-        unit = "px" if sys.platform == "win32" else "pt"
+        unit = "pt" if is_mac() else "px"
         for d in list_displays():
             main = " main" if d.is_main else ""
             print(f"  id {d.display_id}{main}: origin ({d.x:.0f},{d.y:.0f}) {d.width_pt:.0f}x{d.height_pt:.0f} {unit} @{d.scale:g}x")
@@ -416,11 +467,13 @@ def cmd_doctor(args) -> int:
     for vendor, status in local:
         print(f"  {vendor:<18} {status}")
     print(f"\nConfigured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}")
-    selection = (None, None) if sys.platform == "win32" else app_selection()
+    # Freefall.app (and its Keychain-backed settings) is macOS-only.
+    selection = (None, None) if is_windows() or is_linux() else app_selection()
     for line in selected_key_report(cfg, *selection):
         print(line)
     brain_up = _port_open("127.0.0.1", 8765)
-    how = "start with freefall serve" if sys.platform == "win32" else "Freefall.app starts one by itself; by hand: freefall serve"
+    how = ("start with freefall serve" if is_windows() or is_linux()
+           else "Freefall.app starts one by itself; by hand: freefall serve")
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"))
     if args.ping:
         print("\nPing (tiny text request, a fraction of a cent each):")
@@ -497,7 +550,7 @@ async def _run_async(args, cfg: Config) -> int:
         backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
         gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
     )
-    unit = "px" if sys.platform == "win32" else "pt"
+    unit = "pt" if is_mac() else "px"
     out(f"capture: {backend.name} display {display.display_id} {display.width_pt:.0f}x{display.height_pt:.0f} {unit} "
         f"@{display.scale:g}x, <= {cfg.max_edge} px, {cfg.fps:g} fps max, change-gated")
     capturer.start()
@@ -730,7 +783,8 @@ def cmd_replay(args) -> int:
 
 # ----------------------------------------------------------------------- bench
 def cmd_bench(args) -> int:
-    if args.target == "live" and sys.platform == "win32":
+    # bench live drives the native macOS client and FixtureApp.app.
+    if args.target == "live" and not is_mac():
         print("bench live requires the macOS app", file=sys.stderr)
         return 2
     if args.target == "live":

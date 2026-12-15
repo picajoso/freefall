@@ -83,6 +83,12 @@ class Provider(Protocol):
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        extra_body: dict | None = None,
     ) -> AsyncIterator[str]:
-        """Yield text deltas. Implemented as `async def ... yield`."""
+        """Yield text deltas. Implemented as `async def ... yield`.
+
+        `extra_body` merges extra keys into the request body (per-role config
+        like turning a local model's reasoning off for the decider). Only the
+        OpenAI-compatible adapters act on it; every other provider accepts and
+        ignores it so callers can pass it unconditionally."""
         ...

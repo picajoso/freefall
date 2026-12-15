@@ -32,7 +32,7 @@ class OpenAIRealtime:
         self.base_url = base_url.rstrip("/")
 
     async def stream(
-        self, messages, *, images=(), tools=(), max_tokens=800, audio=None
+        self, messages, *, images=(), tools=(), max_tokens=800, audio=None, extra_body=None
     ):
         """Supply a finite async iterable of PCM chunks via audio to stream an utterance."""
         self.timing = StreamTiming()

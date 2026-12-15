@@ -48,9 +48,10 @@ class FakeProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        extra_body: dict | None = None,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
-        self.calls.append({"messages": messages, "images": len(images)})
+        self.calls.append({"messages": messages, "images": len(images), "extra_body": extra_body})
         idx = min(len(self.calls) - 1, len(self.scripts) - 1)
         text = self.scripts[idx]
         if self.first_token_s:

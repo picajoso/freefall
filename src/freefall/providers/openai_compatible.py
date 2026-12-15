@@ -63,15 +63,21 @@ class OpenAICompatibleProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        extra_body: dict | None = None,
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         self.timing = StreamTiming()
+        payload = self.payload(messages, images, max_tokens)
+        if extra_body:
+            # Config-checked: the keys the adapter sets itself cannot come
+            # from here (freefall.config.RESERVED_BODY_KEYS).
+            payload = {**payload, **extra_body}
         produced = False
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
-            payload=self.payload(messages, images, max_tokens),
+            payload=payload,
             timing=self.timing,
             base_url=self.base_url,
         ):

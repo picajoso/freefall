@@ -56,6 +56,10 @@ class BrainConfig:
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
     coordinate_space: str = "auto"
+    # Extra keys merged into the planner's chat-completions request body for
+    # the OpenAI-compatible providers (see Config.planner_extra_body). Wired
+    # from the top-level config by the CLI and the server session.
+    planner_extra_body: dict = field(default_factory=dict)
     # Guide mode: the teaching prompt, and every line outside GUIDE_VERBS is
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
@@ -539,7 +543,12 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        stream = self.provider.stream(
+            messages,
+            images=images,
+            max_tokens=self.cfg.max_tokens,
+            extra_body=self.cfg.planner_extra_body,
+        )
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []

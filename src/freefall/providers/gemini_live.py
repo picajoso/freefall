@@ -650,6 +650,7 @@ class GeminiLiveProvider:
         audio: AsyncIterator[bytes] | None = None,
         frames: AsyncIterator[Frame] | None = None,
         pace_images: bool = False,
+        extra_body: dict | None = None,
     ) -> AsyncIterator[str]:
         """Run one Live turn: send screen frames (<= 1 fps), messages, and optional
         mic PCM audio chunks, yielding text deltas as soon as they arrive.

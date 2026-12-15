@@ -156,8 +156,9 @@ to a number from 0 to 1). For score add score (number from 0 to levels minus 1).
 
 
 class StructuredDecider:
-    def __init__(self, provider: Provider):
+    def __init__(self, provider: Provider, extra_body: dict | None = None):
         self.provider = provider
+        self.extra_body = extra_body
         self.name = f"structured:{provider.name}"
 
     async def decide(
@@ -187,7 +188,10 @@ class StructuredDecider:
         chunks = [
             chunk
             async for chunk in self.provider.stream(
-                messages, images=images, max_tokens=max(2000, 256 * len(questions))
+                messages,
+                images=images,
+                max_tokens=max(2000, 256 * len(questions)),
+                extra_body=self.extra_body,
             )
         ]
         raw = "".join(chunks).strip()
@@ -199,4 +203,6 @@ class StructuredDecider:
 def create(spec_rest, config):
     from ..providers import get_provider
 
-    return StructuredDecider(get_provider(spec_rest, config))
+    # The decider gets its own extra body: a local model may reason when it
+    # plans but must answer fast and clean when it decides.
+    return StructuredDecider(get_provider(spec_rest, config), extra_body=config.decider_extra_body)

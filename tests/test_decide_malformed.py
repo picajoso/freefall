@@ -27,7 +27,7 @@ class Reply:
     def __init__(self, raw):
         self.raw = raw
 
-    async def stream(self, messages, *, images=(), max_tokens=0):
+    async def stream(self, messages, *, images=(), max_tokens=0, extra_body=None):
         yield self.raw
 
 
@@ -102,7 +102,7 @@ class Recording(Reply):
         super().__init__(raw)
         self.max_tokens = None
 
-    async def stream(self, messages, *, images=(), max_tokens=0):
+    async def stream(self, messages, *, images=(), max_tokens=0, extra_body=None):
         self.max_tokens = max_tokens
         yield self.raw
 

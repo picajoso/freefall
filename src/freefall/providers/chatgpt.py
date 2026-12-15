@@ -659,6 +659,7 @@ class ChatGPTProvider:
         images: Sequence[Frame] = (),
         tools: Sequence[ToolSpec] = (),
         max_tokens: int = 800,
+        extra_body: dict | None = None,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
         client = await self._client()

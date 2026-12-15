@@ -137,7 +137,7 @@ class AdapterTests(IsolatedAsyncioTestCase):
         class Fake:
             name = "local"
 
-            async def stream(self, messages, *, images, max_tokens):
+            async def stream(self, messages, *, images, max_tokens, extra_body=None):
                 self.images = images
                 yield '```json\n{"answers":['
                 yield '{"name":"done","type":"predicate","probability":0.2}]}\n```'

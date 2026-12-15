@@ -432,6 +432,7 @@ class Session:
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 planner_extra_body=cfg.planner_extra_body,
+                early_done_threshold=cfg.early_done or None,
                 guide=guide,
             ),
         )

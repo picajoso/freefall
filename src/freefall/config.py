@@ -184,6 +184,12 @@ class Config:
     codex_bin: str = ""
     codex_effort: str = "low"  # reasoning effort per planner turn; "" = the model's default
 
+    # After a turn that changed something, a step_done question may end the
+    # run before the planner speaks again when P(done) >= this. 0 turns it
+    # off: only the planner's own `done` ends a run (a weak judge model can
+    # call a half-done task complete).
+    early_done: float = 0.8
+
     # storage
     runs_dir: str = "runs"
     log_sessions: bool = False  # serve: write one JSONL timing log per app session to runs_dir

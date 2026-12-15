@@ -188,13 +188,16 @@ class LinuxBackend:
     def _type_text(self, text: str) -> None:
         if not text:
             return
-        try:
-            proc = subprocess.run(["wtype", "--", text], capture_output=True, text=True, timeout=10)
-        except FileNotFoundError as exc:
-            raise OSError("wtype not found: install wtype to type text on Linux") from exc
-        if proc.returncode != 0:
-            detail = proc.stderr.strip() or f"exit {proc.returncode}"
-            raise OSError(f"wtype failed: {detail}")
+        # wtype makes Hyprland fire the Esc brake's bind once per call: mark
+        # the window as our own input (even on failure) so the brake ignores it.
+        with selfinput.own_input():
+            try:
+                proc = subprocess.run(["wtype", "--", text], capture_output=True, text=True, timeout=10)
+            except FileNotFoundError as exc:
+                raise OSError("wtype not found: install wtype to type text on Linux") from exc
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or f"exit {proc.returncode}"
+                raise OSError(f"wtype failed: {detail}")
 
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":

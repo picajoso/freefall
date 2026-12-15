@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import struct
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,7 @@ def dev(monkeypatch):
         run_result=SimpleNamespace(returncode=0, stdout="ok", stderr=""),
         run_queue=[],  # per-call results while non-empty (probe + fallback)
         run_exc=None,
+        run_hook=None,  # called with the argv while a subprocess call is "running"
     )
 
     def fake_open(path, flags):
@@ -56,6 +58,8 @@ def dev(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         rec.cmds.append((list(cmd), kwargs))
+        if rec.run_hook is not None:
+            rec.run_hook(list(cmd))
         if rec.run_exc is not None:
             raise rec.run_exc
         return rec.run_queue.pop(0) if rec.run_queue else rec.run_result
@@ -223,6 +227,42 @@ def test_missing_wtype_raises_oserror(dev):
     b = linux.LinuxBackend()
     with pytest.raises(OSError, match="wtype not found"):
         b.post(OSEvent("unicode", text="hola"))
+
+
+def test_wtype_marks_own_input_during_the_call(dev):
+    # wtype makes Hyprland fire the Esc brake's bind once per call: the whole
+    # call must run inside a selfinput.own_input() window.
+    seen = []
+    dev.run_hook = lambda argv: seen.append(linux.selfinput.own_escape_recent())
+    b = linux.LinuxBackend()
+    b.post(OSEvent("unicode", text="ñ@€"))
+    assert [cmd for cmd, _kw in dev.cmds] == [["wtype", "--", "ñ@€"]]
+    assert seen == [True]  # our own input while wtype runs
+    assert linux.selfinput.own_escape_recent()  # the window outlives the call
+
+
+def test_wtype_failure_still_marks_own_input(dev):
+    dev.run_result = SimpleNamespace(returncode=1, stdout="", stderr="wtype: cannot connect")
+    b = linux.LinuxBackend()
+    with pytest.raises(OSError, match="cannot connect"):
+        b.post(OSEvent("unicode", text="hola"))
+    assert linux.selfinput.own_escape_recent()  # marked even when wtype fails
+
+
+def test_own_input_window_for_the_brake():
+    selfinput = linux.selfinput
+    selfinput.reset()
+    t = time.monotonic()
+    assert not selfinput.own_escape_recent(now=t)
+    with selfinput.own_input():
+        # active during: True even with a clock far past any window
+        assert selfinput.own_escape_recent(now=t + 1000)
+        with selfinput.own_input():  # nesting counts, it is not a flag
+            pass
+        assert selfinput.own_escape_recent(now=t + 1000)  # outer context still running
+    t_end = time.monotonic()  # ~ the exit mark
+    assert selfinput.own_escape_recent(now=t_end + 0.1)  # just after: True
+    assert not selfinput.own_escape_recent(now=t_end + selfinput.WINDOW_S + 0.1)  # past the window
 
 
 def test_escape_key_down_marks_own_escape(dev, monkeypatch):

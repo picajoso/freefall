@@ -52,7 +52,7 @@ def stale(cmd, frame, latest, now):
 
 
 class WireGate(SafetyGate):
-    def __init__(self, session, decider):
+    def __init__(self, session, decider, ask_when_blind=True):
         self.s = session
         cfg = session.cfg
         live = session.mode != "dry-run"
@@ -68,6 +68,7 @@ class WireGate(SafetyGate):
             # first unless the user turned confirmations off in the app.
             mode=cfg.risk_check if not live else "mutating",
             confirmations=getattr(session, "confirmations", True),
+            ask_when_blind=ask_when_blind,
         )
 
         self.held = session.held

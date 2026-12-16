@@ -392,6 +392,72 @@ def test_typing_into_a_terminal_is_held_unless_the_task_is_about_one(monkeypatch
     assert any(e.kind == "unicode" for e in backend.posted)
 
 
+def test_typing_is_held_when_no_window_has_the_focus(monkeypatch):
+    # The live failure: an empty workspace. Hyprland answers and no window has
+    # the keyboard focus; typed text and Enter go nowhere, so the line is held
+    # with an explicit message instead of vanishing into the void.
+    import freefall.brain.loop as loop
+
+    async def nothing_focused():
+        return ""  # hyprctl answered: no window has the focus
+
+    monkeypatch.setattr(loop, "_focused_window", nothing_focused)
+    events = []
+    brain, _, backend, _ = make('type "touch hola"\npress return\n', max_turns=1, dry_run=False)
+    brain._log = lambda type_, **fields: events.append(type_)
+    asyncio.run(brain.run("Abre una terminal y ejecuta en ella: touch hola"))
+    assert not any(e.kind == "unicode" for e in backend.posted)
+    assert not any(e.kind == "key_down" and e.key == "return" for e in backend.posted)
+    assert any("NOT run: no window has the keyboard focus" in f for f in brain.feedback)
+    assert any("Open or focus the app first, then type" in f for f in brain.feedback)
+    assert any("(held: no window has the focus)" in c for c in brain.confirmed)
+    assert events.count("no_focus") == 2 and "wrong_focus" not in events
+
+
+def test_unknown_focus_never_holds_typing(monkeypatch):
+    # hyprctl unavailable: the focus is unknown (None). Holding on a guess
+    # would block every line on a machine without Hyprland, so nothing is
+    # held and the turn says nothing about the focus.
+    import freefall.brain.loop as loop
+
+    async def unknown():
+        return None
+
+    monkeypatch.setattr(loop, "_focused_window", unknown)
+    brain, provider, backend, _ = make('type "hola"\npress return\n', max_turns=1, dry_run=False)
+    asyncio.run(brain.run("test"))
+    assert any(e.kind == "unicode" for e in backend.posted)
+    assert not any("Focused window" in f for f in brain.feedback)
+    assert "Focused window" not in provider.calls[0]["messages"][1].content
+
+
+def test_live_turn_says_focused_window_none_when_nothing_is_focused(monkeypatch):
+    import freefall.brain.loop as loop
+
+    async def nothing_focused():
+        return ""
+
+    monkeypatch.setattr(loop, "_focused_window", nothing_focused)
+    brain, provider, _, decider = make(['done "ok"\n'], max_turns=1, dry_run=False)
+    asyncio.run(brain.run("test"))
+    context = provider.calls[0]["messages"][1].content
+    assert "Focused window: none" in context
+    # The verifier is told the same, so it does not judge keys that never landed.
+    assert any("Focused window now: none" in call["text"] for call in decider.calls)
+
+
+def test_focused_window_none_is_not_said_in_dry_run(monkeypatch):
+    import freefall.brain.loop as loop
+
+    async def nothing_focused():
+        return ""  # would only be asked in live mode; dry run never queries
+
+    monkeypatch.setattr(loop, "_focused_window", nothing_focused)
+    brain, provider, _, _ = make(['done "ok"\n'], max_turns=1)
+    asyncio.run(brain.run("test"))
+    assert "Focused window" not in provider.calls[0]["messages"][1].content
+
+
 def test_english_task_words_are_recognised():
     from freefall.brain.loop import _mentions_terminal, _task_app
 

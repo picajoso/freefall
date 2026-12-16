@@ -296,6 +296,41 @@ def test_focused_window_asks_hyprctl_for_json(monkeypatch):
     assert seen["cmd"] == ["hyprctl", "activewindow", "-j"]
 
 
+def test_focused_window_tells_no_focus_apart_from_hyprctl_failure(monkeypatch):
+    # An empty workspace answers {} (or an object without a class): no window
+    # has the keyboard focus, which is "" — not the same as "unknown".
+    import json
+    import subprocess
+
+    from freefall.capture import displays_linux as d
+
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+    monkeypatch.setattr(d.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "{}", ""))
+    assert d.focused_window() == ""
+    assert d.focused_window_detail() == ""
+
+    # hyprctl missing or failing: the focus cannot be known -> None. Holding
+    # typing on that guess would block every line where Hyprland is absent.
+    def fail(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, "", "hyprctl: boom")
+
+    monkeypatch.setattr(d.subprocess, "run", fail)
+    assert d.focused_window() is None
+    assert d.focused_window_detail() is None
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError("hyprctl")
+
+    monkeypatch.setattr(d.subprocess, "run", missing)
+    assert d.focused_window() is None
+    assert d.focused_window_detail() is None
+
+    # A classless but parsed reply still counts as "answered": nothing focused.
+    monkeypatch.setattr(d.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, json.dumps({"title": "x"}), ""))
+    assert d.focused_window() == ""
+
+
 def test_window_list_names_what_runs_in_each_terminal(monkeypatch):
     from freefall.capture import displays_linux as d
 

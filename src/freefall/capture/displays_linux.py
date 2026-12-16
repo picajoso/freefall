@@ -64,15 +64,18 @@ def cursor_position() -> tuple[float, float]:
     return float(pos["x"]), float(pos["y"])
 
 
-def focused_window() -> str:
-    """'class "title"' of the focused window, or "" when unknown. Window
-    titles come from apps (a web page sets its own): untrusted text."""
+def focused_window() -> str | None:
+    """'class "title"' of the focused window. "" when Hyprland answers but no
+    window has the keyboard focus (an empty workspace returns {} or an object
+    without a class); None when the focus cannot be known (hyprctl unavailable
+    or failed). Window titles come from apps (a web page sets its own):
+    untrusted text."""
     try:
         win = _hyprctl_json(["activewindow", "-j"])
     except Exception:
-        return ""
+        return None  # no answer: the focus is unknown, not "none"
     if not isinstance(win, dict) or not win.get("class"):
-        return ""
+        return ""  # answered: nothing is focused
     title = " ".join(str(win.get("title", "")).split())[:80]
     return f'{win["class"]} "{title}"'
 
@@ -165,12 +168,14 @@ def window_list(frame_w: int, frame_h: int, grid: bool = False, max_windows: int
     return lines
 
 
-def focused_window_detail() -> str:
-    """The focused window as 'class "title", running prog', or ""."""
+def focused_window_detail() -> str | None:
+    """The focused window as 'class "title", running prog'. "" when Hyprland
+    answers and no window has the keyboard focus; None when it cannot be known
+    (hyprctl unavailable or failed) — same split as focused_window()."""
     try:
         win = _hyprctl_json(["activewindow", "-j"])
     except Exception:
-        return ""
+        return None
     if not isinstance(win, dict) or not win.get("class"):
         return ""
     children, names = _process_tree()

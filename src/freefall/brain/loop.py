@@ -135,6 +135,19 @@ class BrainConfig:
     # the OpenAI-compatible providers (see Config.planner_extra_body). Wired
     # from the top-level config by the CLI and the server session.
     planner_extra_body: dict = field(default_factory=dict)
+    # Fast mode (MiniSkydive-style escalation): every turn answers with
+    # fast_extra_body merged over planner_extra_body (reasoning off, 3-15x
+    # faster but weaker), and the turn after a problem signal of the previous
+    # turn (a held or rejected line, an unobserved expect, a rejected done,
+    # ...) thinks with planner_extra_body as-is; a clean think turn goes back
+    # to fast. False: every turn uses planner_extra_body exactly as before.
+    # Wired from Config.fast_mode (an innocuous config key).
+    fast_mode: bool = False
+    # The request-body keys of a fast turn, merged OVER planner_extra_body.
+    # An internal constant on purpose: it is not a config key, so fast mode
+    # cannot become another channel for request-body keys (the same reason
+    # planner_extra_body is untrusted from ./freefall.toml).
+    fast_extra_body: dict = field(default_factory=lambda: {"reasoning_effort": "none"})
     # Guide mode: the teaching prompt, and every line outside GUIDE_VERBS is
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
@@ -250,6 +263,12 @@ class Brain:
         self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
         self._after_reject = False  # the verifier just rejected the model's done
         self._think_off_next = False  # retry a turn whose reasoning used the whole budget
+        # Fast mode escalation: a problem signal of the current turn (a held or
+        # rejected line, an unobserved expect, a rejected done, a failed
+        # command, no visible effect, ...) marks this; the next turn's reasoning
+        # pick consumes it (one think turn per burst) so the model gets its
+        # full reasoning exactly where the fast regime struggled.
+        self._trouble = False
         self.ask_text = None  # async (question) -> answer | None, set by the client
         self._prev_windows: list[str] | None = None  # window list of the previous live turn
         # Target re-check (live only): the on-screen windows and the focused
@@ -488,6 +507,7 @@ class Brain:
                 "If the screenshot shows the change, reply done; the verifier can be wrong.")
             self.print(f"  HELD {cmd.raw}: toggle already pressed")
             self._log("held_toggle", line=cmd.raw)
+            self._trouble = True
             self._finish_timing(timing)
             return
         if not self.cfg.dry_run and not self.cfg.guide and cmd.verb in MUTATING:
@@ -513,6 +533,7 @@ class Brain:
                         "it is not working, try another way")
                     self.print(f"  HELD {cmd.raw}: same action {self._repeat_streak} times in a row")
                     self._log("held_repeat", line=cmd.raw, signature=sig, streak=self._repeat_streak)
+                    self._trouble = True
                     self._note_stuck(timing.turn)
                     self._finish_timing(timing)
                     return
@@ -534,6 +555,7 @@ class Brain:
                         f"{cmd.as_written} NOT run: you are going round in a loop ({loop}); change strategy")
                     self.print(f"  HELD {cmd.raw}: going round in a loop ({loop})")
                     self._log("held_cycle", line=cmd.raw, signature=sig, period=period)
+                    self._trouble = True
                     self._loop_seen = True
                     self._note_stuck(timing.turn)
                     self._finish_timing(timing)
@@ -557,6 +579,7 @@ class Brain:
                         f"{cmd.as_written} NOT run: it had no visible effect last time; try something else")
                     self.print(f"  HELD {cmd.raw}: no visible effect last time")
                     self._log("held_no_effect", line=cmd.raw, signature=sig)
+                    self._trouble = True
                     self._note_stuck(timing.turn)
                     self._finish_timing(timing)
                     return
@@ -577,6 +600,7 @@ class Brain:
                     "or nothing is focused). Open or focus the app first, then type.")
                 self.print(f"  HELD {cmd.raw}: no window has the focus")
                 self._log("no_focus", line=cmd.raw)
+                self._trouble = True
                 self._finish_timing(timing)
                 return
             wrong = self._wrong_focus(focus)
@@ -589,6 +613,7 @@ class Brain:
                 self.feedback.append(f"{cmd.as_written} NOT run: {wrong}")
                 self.print(f"  HELD {cmd.raw}: {wrong}")
                 self._log("wrong_focus", line=cmd.raw, why=wrong)
+                self._trouble = True
                 self._finish_timing(timing)
                 return
         self._showed = True
@@ -657,6 +682,9 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
+            # A denial (a denied confirmation included) means the plan went
+            # wrong: the next turn thinks (fast mode).
+            self._trouble = True
             self._finish_timing(timing)
             return
         # The gate may have blocked here for a while: a confirmation dialog can
@@ -681,6 +709,7 @@ class Brain:
                 self.feedback.append(f"{cmd.as_written} NOT run: {why}")
                 self.print(f"  HELD {cmd.raw}: target changed")
                 self._log("target_changed", line=cmd.raw, why=why)
+                self._trouble = True
                 self._finish_timing(timing)
                 return
         if not self.cfg.dry_run and verdict.action == "allow" and verdict.reason.endswith(CONFIRMED_SUFFIX):
@@ -696,6 +725,7 @@ class Brain:
                 self.feedback.append(f"{cmd.as_written} NOT run: {why}")
                 self.print(f"  HELD {cmd.raw}: {why}")
                 self._log("confirm_recheck", line=cmd.raw, why=why)
+                self._trouble = True
                 self._finish_timing(timing)
                 return
         # The point of the last action that had one, in this frame's pixels:
@@ -734,6 +764,11 @@ class Brain:
         if res.error:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+            # A failed command (the cursor landing error the backend refused a
+            # press with included) is a problem of the turn: the next turn
+            # thinks (fast mode). Marked here, where the feedback is generated,
+            # instead of re-detecting the error kind in the loop.
+            self._trouble = True
         self._finish_timing(timing)
 
     async def _target_changed(self, cmd: Command, frame: Frame) -> str | None:
@@ -1100,6 +1135,9 @@ class Brain:
                 "do not repeat these or assume they worked."
             )
             self._log("no_visible_effect", lines=lines)
+            # The acting turn drew no visible change: this turn (the one that
+            # receives the feedback) thinks in fast mode.
+            self._trouble = True
             # The acting turn ended without a visible effect: one stuck turn
             # for the plan-B hint counter (icode-dive).
             if stuck_turn is not None:
@@ -1155,9 +1193,32 @@ class Brain:
             self.feedback.append(
                 f'Expected effect "{self._expect}": NOT observed (p={p:.2f}): look again before going on'
             )
+            # The expected effect is not on the screen: this turn (the one that
+            # receives the feedback) thinks in fast mode.
+            self._trouble = True
         self._log("effect_check", expected=self._expect, p=round(p, 3), observed=p >= 0.5)
 
     # ------------------------------------------------------------------- turn
+    def _pick_reasoning(self) -> str:
+        """This turn's reasoning policy in fast mode: "fast" or "think".
+
+        MiniSkydive's escalation (fast executor, think on trouble): every turn
+        answers with fast_extra_body merged over planner_extra_body until a
+        problem signal of the turn before marks _trouble (set where the
+        feedbacks/logs already fire: a held or rejected line, an unobserved
+        expect, a rejected done, no visible effect, a failed command, a turn
+        without valid lines); the next turn then thinks with
+        planner_extra_body as-is, and a clean think turn goes back to fast.
+        The budget retry (_think_off_next) answers without reasoning and is
+        labelled "think": it is the planner turn retried, not the fast policy.
+        fast_mode off: every turn is "think", i.e. planner_extra_body exactly
+        as before. Consumes _trouble: one think turn per burst of signals."""
+        trouble = self._trouble or self._think_off_next
+        self._trouble = False
+        if not self.cfg.fast_mode:
+            return "think"
+        return "think" if trouble else "fast"
+
     async def _turn(self, turn: int, early: asyncio.Task | None = None) -> tuple[int, bool]:
         """Run one planner turn. `early` is the overlapped early step_done task
         (live mode, previous turn mutated), which _run may still use to end the
@@ -1268,12 +1329,17 @@ class Brain:
         prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
                                guide=self.cfg.guide)
         messages = [Message("system", prompt), Message("user", context)]
+        # Fast mode: this turn's reasoning policy. Picked here, after the
+        # start-of-turn checks ran (_resolve_no_effect and the expect check
+        # mark _trouble for THIS turn), and consumed so the next clean turn is
+        # fast again.
+        reasoning = self._pick_reasoning()
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
-            f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name}"
+            f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name} [{reasoning}]"
         )
         self._log("turn", turn=turn, frame_seq=frame.seq, frame_t=frame.t, request_t=request_t, context=context,
-                  elements=len(table) if table else 0)
+                  elements=len(table) if table else 0, reasoning=reasoning)
 
         parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
         queue: asyncio.Queue = asyncio.Queue()
@@ -1310,12 +1376,23 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
+        # The reasoning body of this turn. The budget retry keeps forcing
+        # "none" over whatever the policy chose; a fast turn merges
+        # fast_extra_body OVER planner_extra_body (its reasoning_effort wins);
+        # a think turn sends planner_extra_body as-is, exactly as before fast
+        # mode.
+        planner_body = self.cfg.planner_extra_body or {}
+        if self._think_off_next:
+            extra_body = {**planner_body, "reasoning_effort": "none"}
+        elif reasoning == "fast":
+            extra_body = {**planner_body, **self.cfg.fast_extra_body}
+        else:
+            extra_body = self.cfg.planner_extra_body
         stream = self.provider.stream(
             messages,
             images=images,
             max_tokens=self.cfg.max_tokens,
-            extra_body=({**(self.cfg.planner_extra_body or {}), "reasoning_effort": "none"}
-                        if self._think_off_next else self.cfg.planner_extra_body),
+            extra_body=extra_body,
         )
         line_start: float | None = None
         stopped = False
@@ -1345,11 +1422,13 @@ class Brain:
                     self.print(f"rejected: {p.raw!r} ({p.reason})")
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
+                    self._trouble = True
                     continue
                 if clicked_blind and _types_or_submits(p):
                     held_back.append(p.raw)
                     self.print(f"held: {p.raw} (typing after a click waits for the next screenshot)")
                     self._log("held_after_click", turn=turn, raw=p.raw)
+                    self._trouble = True
                     continue
                 if not self.cfg.dry_run and not self.cfg.guide and p.verb in ("click", "double"):
                     pt = (p.args["x"], p.args["y"])
@@ -1469,6 +1548,7 @@ class Brain:
         )
         if n_cmds == 0:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
+            self._trouble = True
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
         # Live: register the cheap OS "before" (focus, window list, last
@@ -2011,6 +2091,9 @@ class Brain:
                         )
                         self._after_reject = True
                         self._done_summary = None
+                        # The verifier rejected the done: the next turn thinks
+                        # (fast mode).
+                        self._trouble = True
                         continue
                     why = "dry-run: the screen never changes" if self.cfg.dry_run else "no turns left"
                     result.status = "unverified"

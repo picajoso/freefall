@@ -603,7 +603,7 @@ async def _run_async(args, cfg: Config) -> int:
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space, planner_extra_body=cfg.planner_extra_body,
                            early_done_threshold=cfg.early_done or None, say_command=cfg.say_command,
-                           dry_run=not live, show_events=not args.quiet),
+                           dry_run=not live, show_events=not args.quiet, fast_mode=cfg.fast_mode),
     )
     brain.ask_text = pick_ask_text() if live else None
 

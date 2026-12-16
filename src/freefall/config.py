@@ -143,6 +143,13 @@ class Config:
     # enable_thinking = false. The keys the adapter sets itself are refused.
     planner_extra_body: dict = field(default_factory=dict)
     decider_extra_body: dict = field(default_factory=dict)
+    # Fast mode (BrainConfig.fast_mode): the planner answers without reasoning
+    # (3-15x faster but weaker) and the turn after a problem signal of the
+    # previous turn thinks with planner_extra_body as-is. Innocuous enough to
+    # be set from ./freefall.toml (not in CWD_CONFIG_UNTRUSTED); the fast
+    # request body itself is an internal BrainConfig constant, never a config
+    # key, so fast mode opens no new body channel.
+    fast_mode: bool = False
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation

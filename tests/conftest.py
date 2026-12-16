@@ -19,6 +19,11 @@ def _no_real_hyprland_focus(monkeypatch):
 
     monkeypatch.setattr(loop, "_window_lines", no_windows)
 
+    async def no_snapshot():
+        return None  # window snapshot unknown: the OS evidence has nothing to diff
+
+    monkeypatch.setattr(loop, "_window_snapshot", no_snapshot)
+
     async def no_addresses():
         return None  # window list unknown: a launch watch relies on frames only
 

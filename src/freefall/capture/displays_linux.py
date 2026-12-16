@@ -92,6 +92,34 @@ def window_addresses() -> list[str]:
     return [str(c["address"]) for c in clients if isinstance(c, dict) and c.get("address")]
 
 
+def window_snapshot() -> list[dict]:
+    """One dict per Hyprland client window: address, class, title.
+
+    The brain's OS evidence (src/freefall/brain/loop.py, _os_evidence)
+    compares two of these snapshots around an `expect` claim: an address
+    that was not there is a window that appeared, a title that changed under
+    one address is a retitled window. Titles are app text: untrusted.
+    Raises when hyprctl is unavailable; callers guard and treat the failure
+    as "unknown", never as "no windows"."""
+    clients = _hyprctl_json(["clients", "-j"])
+    snap = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("address"):
+            continue
+        # Same visibility rule as window_list(): unmapped and hidden clients
+        # are not on screen, so they are not part of what the evidence saw.
+        if not c.get("mapped", True) or c.get("hidden"):
+            continue
+        snap.append(
+            {
+                "address": str(c["address"]),
+                "class": str(c.get("class", "?")),
+                "title": " ".join(str(c.get("title", "")).split())[:80],
+            }
+        )
+    return snap
+
+
 _SHELLS = {"bash", "sh", "zsh", "fish", "dash", "nu", "sudo", "login"}
 
 

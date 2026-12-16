@@ -29,7 +29,7 @@ from io import BytesIO
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig
-from freefall.brain.loop import _region_changed
+from freefall.brain.loop import REGION_DIFF_THRESHOLD, _region_mean_diff
 from freefall.capture.ring import FrameRing
 from freefall.clock import ActionTiming, SessionClock
 from freefall.commands import parse_line
@@ -339,7 +339,7 @@ def test_the_dialog_itself_over_the_point_does_not_hold_the_action(monkeypatch):
     asked = brain.ring.newest()
     dialog_frame = Frame(dialog_over(asked.jpeg), 640, 480, brain.clock.now())
     # The dialog capture really would hold under a newest()-based compare:
-    assert _region_changed(asked, dialog_frame, 320, 240)
+    assert _region_mean_diff(asked, dialog_frame, 320, 240) > REGION_DIFF_THRESHOLD
 
     async def confirm(cmd, verdict, target=None):
         brain.ring.push(dialog_frame)  # a capture with the dialog on screen
@@ -466,22 +466,27 @@ def test_the_confirm_dialog_is_recognized():
 # ------------------------------------------------------- the region compare
 
 
-def test_region_changed_ignores_jpeg_noise_and_sees_real_changes():
+def test_region_mean_diff_ignores_jpeg_noise_and_sees_real_changes():
+    # One helper, two callers: the confirm re-check holds an action when the
+    # mean exceeds REGION_DIFF_THRESHOLD, the OS evidence reports changed or
+    # unchanged against the same threshold. None means "no evidence" (the
+    # re-check fails open on it, the evidence says unknown).
     base = Frame(jpeg("navy"), 640, 480, 1.0)
     # A re-encode of the very same scene: encoder noise, not a change.
     noisy = Frame(jpeg("navy", quality=60), 640, 480, 2.0)
-    assert not _region_changed(base, noisy, 320, 240)
+    assert _region_mean_diff(base, noisy, 320, 240) <= REGION_DIFF_THRESHOLD
     # The very same capture: nothing moved.
-    assert not _region_changed(base, Frame(base.jpeg, 640, 480, 2.0), 320, 240)
+    assert _region_mean_diff(base, Frame(base.jpeg, 640, 480, 2.0), 320, 240) == 0.0
     # A real change under the point.
-    assert _region_changed(base, Frame(jpeg("red"), 640, 480, 3.0), 320, 240)
+    assert _region_mean_diff(base, Frame(jpeg("red"), 640, 480, 3.0), 320, 240) > REGION_DIFF_THRESHOLD
     # A change far from the point is outside the region: no hold.
     far = Frame(two_tone("red", "navy"), 640, 480, 3.0)
-    assert not _region_changed(Frame(two_tone("navy", "navy"), 640, 480, 1.0), far, 320, 400)
-    assert _region_changed(Frame(two_tone("navy", "navy"), 640, 480, 1.0), far, 320, 100)
-    # The captured area changed size: the screen itself moved.
-    assert _region_changed(base, Frame(jpeg("navy", 800, 600), 800, 600, 3.0), 320, 240)
-    # A frame that cannot be decoded says nothing: fail open, never hold.
+    assert _region_mean_diff(Frame(two_tone("navy", "navy"), 640, 480, 1.0), far, 320, 400) <= REGION_DIFF_THRESHOLD
+    assert _region_mean_diff(Frame(two_tone("navy", "navy"), 640, 480, 1.0), far, 320, 100) > REGION_DIFF_THRESHOLD
+    # The captured area changed size: the helper refuses to compare it (the
+    # confirm re-check holds on a size change itself — the screen moved).
+    assert _region_mean_diff(base, Frame(jpeg("navy", 800, 600), 800, 600, 3.0), 320, 240) is None
+    # A frame that cannot be decoded says nothing: no evidence, never a hold.
     broken = Frame(b"\xff\xd8not-a-jpeg", 640, 480, 2.0)
-    assert not _region_changed(broken, base, 320, 240)
-    assert not _region_changed(base, broken, 320, 240)
+    assert _region_mean_diff(broken, base, 320, 240) is None
+    assert _region_mean_diff(base, broken, 320, 240) is None

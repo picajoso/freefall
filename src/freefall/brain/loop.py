@@ -170,6 +170,13 @@ class Brain:
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
+        # Mutating actions still waiting for their app-response watcher:
+        # (signature, timing, watcher task). Resolved at the next turn start.
+        self._pending_effects: list[tuple[str, ActionTiming, asyncio.Task]] = []
+        # Signatures of live actions that drew no visible change -> the line
+        # as written and the dispatch time. A repeat of one is held until the
+        # ring keeps a changed frame after that dispatch time.
+        self._no_effect: dict[str, tuple[str, float]] = {}
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self.last_point = None  # PointResult of the last `point` line
@@ -318,6 +325,27 @@ class Brain:
             self._log("held_toggle", line=cmd.raw)
             self._finish_timing(timing)
             return
+        if not self.cfg.dry_run and not self.cfg.guide and cmd.verb in MUTATING:
+            # The same action drew no visible change last time and the screen
+            # has not changed since: running it again would just repeat the
+            # silence (the opensky-style guard).
+            sig = _effect_signature(cmd)
+            known = self._no_effect.get(sig) if sig is not None else None
+            if known is not None:
+                if self.ring.changed_after(known[1]) is not None:
+                    del self._no_effect[sig]  # the screen changed: repeating may make sense now
+                else:
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    self.confirmed.append(f"{cmd.as_written} (held: no visible effect last time)")
+                    self.feedback.append(
+                        f"{cmd.as_written} NOT run: it had no visible effect last time; try something else")
+                    self.print(f"  HELD {cmd.raw}: no visible effect last time")
+                    self._log("held_no_effect", line=cmd.raw, signature=sig)
+                    self._finish_timing(timing)
+                    return
         if not self.cfg.dry_run and _types_or_submits(cmd):
             wrong = await self._wrong_focus()
             if wrong:
@@ -512,9 +540,43 @@ class Brain:
             timing.app_response_t = f.t
             timing.extra["app_frame_seq"] = f.seq
 
+    async def _resolve_no_effect(self) -> None:
+        """Live turns only, before the context is built. Wait (bounded) for
+        the previous turn's app-response watchers, then tell the model once
+        which mutating actions drew no visible change and remember their
+        signatures: a repeat of one is held until the screen changes again.
+        The ring keeps only changed frames, so a timed-out watcher means
+        nothing visibly reacted within the timeout, not that the app ignored
+        the input; the feedback says exactly that."""
+        if self.cfg.dry_run or self.cfg.guide or not self._pending_effects:
+            return
+        pending = self._pending_effects
+        self._pending_effects = []
+        await asyncio.wait([w for _, _, w in pending], timeout=self.cfg.app_response_timeout_s + 0.5)
+        # A changed frame since the verdict means repeating may make sense now.
+        for sig in [s for s, (_, since) in self._no_effect.items() if self.ring.changed_after(since) is not None]:
+            del self._no_effect[sig]
+        lines = []
+        for sig, timing, watcher in pending:
+            if not watcher.done() or timing.dispatched_t is None or timing.app_response_t is not None:
+                continue  # still deciding, or the screen reacted to it
+            if self.ring.changed_after(timing.dispatched_t) is not None:
+                continue  # the reaction arrived just after the watcher gave up
+            self._no_effect[sig] = (timing.command, timing.dispatched_t)
+            lines.append(timing.command)
+        if lines:
+            self.feedback.append(
+                f"No visible change after: {'; '.join(lines)}. Look at the new screenshot; "
+                "do not repeat these or assume they worked."
+            )
+            self._log("no_visible_effect", lines=lines)
+
     # ------------------------------------------------------------------- turn
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
+        # Before the context is built: last turn's actions with no visible
+        # effect are reported and remembered (live mode only).
+        await self._resolve_no_effect()
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
         # The element table read for this frame (the client sends it just
@@ -604,6 +666,10 @@ class Brain:
                     w = asyncio.create_task(self._watch_app_response(timing))
                     watchers.append(w)
                     self._watchers.append(w)
+                    if timing.extra.get("verdict") != "deny":
+                        sig = _effect_signature(cmd)
+                        if sig is not None:
+                            self._pending_effects.append((sig, timing, w))
 
         assessments = []
         disp_task = asyncio.create_task(dispatcher())
@@ -1145,6 +1211,26 @@ def _types_or_submits(cmd) -> bool:
     if cmd.verb == "type":
         return True
     return cmd.verb == "press" and set(cmd.args.get("keys", [])) == {"return"}
+
+
+def _effect_signature(cmd: Command) -> str | None:
+    """Fingerprint of a mutating action for the no-visible-effect guard:
+    clicks, doubles, drags and scrolls round their coordinates to a 24 px
+    grid (the same spot pressed a pixel apart is the same intent), presses
+    match by key set and type by text. None for verbs the guard ignores."""
+    a = cmd.args
+    if cmd.verb in ("click", "double"):
+        return f"{cmd.verb} {round(a['x'] / 24) * 24} {round(a['y'] / 24) * 24}"
+    if cmd.verb == "drag":
+        return (f"drag {round(a['x1'] / 24) * 24} {round(a['y1'] / 24) * 24} "
+                f"{round(a['x2'] / 24) * 24} {round(a['y2'] / 24) * 24}")
+    if cmd.verb == "scroll":
+        return f"scroll {round(a['x'] / 24) * 24} {round(a['y'] / 24) * 24} {a['dx']} {a['dy']}"
+    if cmd.verb == "press":
+        return "press " + "+".join(sorted(a["keys"]))
+    if cmd.verb == "type":
+        return "type " + a["text"]
+    return None
 
 
 def timing_table(timings: list[ActionTiming]) -> str:

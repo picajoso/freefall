@@ -110,6 +110,41 @@ def test_live_mode_denies_unconfirmed_risky_action():
     assert result.timings[0].extra["verdict"] == "deny"
 
 
+def test_the_loop_gives_confirm_the_frame_and_the_point_of_the_click():
+    # The desktop dialog crops the frame around the point a pixel action
+    # touches, so the loop must carry the frame it captured this turn all
+    # the way to finalize(): without it the dialog would ask blind. Risk 4
+    # of 4 normalizes to 1.0 >= the 0.6 threshold, so in the live gate the
+    # click needs a confirmation.
+    asked = []
+
+    async def confirm(cmd, verdict, target):
+        # snapshot the action: finalize() rewrites the verdict object once
+        # the answer arrives (deny when No), so a stored reference would
+        # read back the post-answer state
+        asked.append((cmd, verdict.action, verdict.reason, target))
+        return False  # No: the click must not run
+
+    brain, _, backend, _ = make(['click 640 400\ndone "ok"\n'], decider=FakeDecider({"risk": 4}),
+                                dry_run=False, early_done_threshold=None)
+    brain.gate.live = True
+    brain.gate.confirm = confirm
+    result = asyncio.run(brain.run("click the button"))
+    assert len(asked) == 1
+    cmd, action, reason, target = asked[0]
+    assert cmd.raw == "click 640 400"
+    assert action == "confirm" and "risk" in reason
+    assert target is not None
+    assert target.point == (640, 400)
+    # the frame is the one this turn captured: the dialog crops that image
+    assert target.frame is brain.ring.newest()
+    # the user answered No: the click never reached the backend
+    assert backend.posted == []
+    assert result.timings[0].extra["verdict"] == "deny"
+    assert result.timings[0].extra.get("risk") == 1.0
+    assert result.status == "done"
+
+
 def test_kill_switch_stops_run():
     brain, provider, backend, _ = make(["click 1 1\n" * 50], delay=0.01)
 

@@ -59,8 +59,12 @@ How to work:
 
 # `find` needs tesseract, which this fork relies on only on Linux; elsewhere
 # the line stays out of the prompt (it would answer "find unavailable").
+# The last sentence matters: the model sees the screen at half resolution and
+# its own coordinates for a small target miss by ~10 px (between rows); the
+# prompt says to click the verified centre, and _find_snap corrects the click
+# when the model writes its own anyway.
 _FIND_CMD = """
-find "text"               (locate text on the screen with OCR: the next turn lists up to 8 verified centers of that text. Before clicking a small or text-labelled target you are unsure about, use find, then click the center it returns)"""
+find "text"               (locate text on the screen with OCR: the next turn lists up to 8 verified centers of that text. Before clicking a small or text-labelled target you are unsure about, use find, then click the center find gives you)"""
 
 _MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, find_cmd="")
 _WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, find_cmd="")

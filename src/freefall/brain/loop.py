@@ -22,7 +22,7 @@ from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
     GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, element_name,
-    parse_line, quote,
+    format_command, parse_line, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
@@ -121,6 +121,18 @@ WAIT_MIN_S = 0.2
 # the same reason), so Esc x2 or a takeover ends the wait at once.
 WAIT_POLL_S = 0.05
 
+# Find snap (the click that missed find's centre by a few pixels): the model
+# sees the screen at half resolution, and on small targets (a sidebar row)
+# its coordinates miss by 9-12 px — between rows, where a click does nothing.
+# A click or double whose point falls within this margin of a candidate box
+# the last `find` verified runs at that candidate's exact centre instead:
+# 16 px covers the model's drift plus half a row at the resolution it sees.
+SNAP_MARGIN_PX = 16
+# The stored find results are used on the find's own turn and the next one
+# (the turn whose context carries the centres); from two turns on they are
+# stale and a click keeps its own coordinates.
+FIND_SNAP_TURNS = 2
+
 # clarify is for a word of the user's dicted request that the speech
 # recognition mangled, asked BEFORE the run acts — and at most once per
 # run: in a test the model clicked first and then used clarify "Downloads"
@@ -216,6 +228,24 @@ class _OsBefore:
     windows: list[dict] | None  # window_snapshot() rows (address/class/title) or None
     frame: Frame  # the acting turn's capture: the region diff's "before" image
     point: tuple[int, int] | None  # the last action's point, frame pixels
+
+
+@dataclass
+class _FindResult:
+    """What the last `find` verified on one frame: the candidate texts with
+    their exact centres and boxes in frame pixels, plus when and where it ran
+    (the OCR'd frame's seq and capture time, the turn it dispatched on).
+    Brain._find stores it and _find_snap corrects clicks aimed near a
+    candidate with its centres; the result expires when the ring keeps a
+    changed frame after the OCR'd frame (the screen moved: the centres are
+    of another screen) or when FIND_SNAP_TURNS turns have passed."""
+
+    query: str
+    # (text, centre_x, centre_y, box) per candidate, frame pixels
+    candidates: list[tuple[str, int, int, tuple[int, int, int, int]]]
+    frame_seq: int
+    turn: int
+    t: float  # the OCR'd frame's capture time: the screen-change check compares against it
 
 
 class Printer:
@@ -375,6 +405,9 @@ class Brain:
         self._turn_expect: str | None = None
         self._expect: str | None = None
         self.last_point = None  # PointResult of the last `point` line
+        # The last `find`'s verified centres (stored by _find, used by
+        # _find_snap to correct a click aimed near a candidate).
+        self._find_result: _FindResult | None = None
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
@@ -513,6 +546,49 @@ class Brain:
         line = f"point #{n}" + (f" {quote(cmd.args['label'])}" if cmd.args.get("label") else "")
         return Command("el_point", {"el": n, "element": el, "table": table.table, "label": label}, line, cmd.index,
                        source=cmd.as_written)
+
+    def _find_snap(self, cmd: Command, turn: int) -> Command:
+        """A click/double the model aimed near a centre the last `find`
+        verified runs at that exact centre (the find-snap).
+
+        The real failure this fixes: the model sees the screen at half
+        resolution, `find "Downloads"` gives the exact centre, and the click
+        it writes with its own coordinates lands 9-12 px off — between rows,
+        where it does nothing. The last find's centres are OCR-verified
+        pixels, so a click inside a candidate's box grown by SNAP_MARGIN_PX
+        per side is rewritten to the candidate's centre: the closest
+        candidate when the point is near several, the line untouched when it
+        is near none. Like _snap this only corrects coordinates, before the
+        safety gate and in live and dry-run alike; the stored results expire
+        when the screen changes or FIND_SNAP_TURNS turns pass (see
+        _find_result)."""
+        if cmd.verb not in ("click", "double") or self._find_result is None:
+            return cmd
+        res = self._find_result
+        # Stale: two turns passed since the find, or the ring keeps a changed
+        # frame after the one it OCR'd (the screen moved: the centres are of
+        # another screen). A click on the new screen keeps its own point.
+        if turn - res.turn >= FIND_SNAP_TURNS or self.ring.changed_after(res.t) is not None:
+            return cmd
+        x, y = cmd.args["x"], cmd.args["y"]
+        best = None  # (text, cx, cy) of the closest candidate whose expanded box holds the point
+        best_dist = None
+        for text, cx, cy, (left, top, right, bottom) in res.candidates:
+            if not (left - SNAP_MARGIN_PX <= x <= right + SNAP_MARGIN_PX
+                    and top - SNAP_MARGIN_PX <= y <= bottom + SNAP_MARGIN_PX):
+                continue
+            dist = (x - cx) ** 2 + (y - cy) ** 2
+            if best is None or dist < best_dist:
+                best, best_dist = (text, cx, cy), dist
+        if best is None or best_dist == 0:
+            return cmd  # near none, or already exactly at a centre: nothing to correct
+        text, cx, cy = best
+        args = {**cmd.args, "x": cx, "y": cy}
+        raw = format_command(Command(cmd.verb, args, cmd.raw, cmd.index))
+        out = Command(cmd.verb, args, raw, cmd.index, source=cmd.as_written)
+        self.print(f"  snapped {cmd.raw} -> {cx} {cy} (find {text!r})")
+        self._log("find_snap", query=text, from_x=x, from_y=y, to_x=cx, to_y=cy, frame_seq=res.frame_seq)
+        return out
 
     def _stopping(self) -> bool:
         """The run is being stopped: the user hit the brake (Esc x2 -> kill
@@ -672,6 +748,11 @@ class Brain:
         if cmd.verb == "inspect":
             self._inspected = True
         cmd = self._snap(cmd)
+        # The find-snap: a click/double near a centre the last find verified
+        # runs at that exact centre — a coordinate correction like _snap's,
+        # before the safety gate, dry-run included (the correction is the
+        # same on a simulated click).
+        cmd = self._find_snap(cmd, timing.turn)
         if cmd.verb == "point":
             if assessment is not None:
                 assessment.cancel()  # each line the pointer returns is gated on its own
@@ -1076,7 +1157,9 @@ class Brain:
         seconds; to_thread keeps the loop streaming) and report the
         verified centres as next-turn feedback. The model clicks the
         centre itself; nothing is injected here, so dry-run and Guide
-        mode work unchanged."""
+        mode work unchanged. The verified centres are also stored for the
+        find-snap (_find_snap): a click the model aimed near one runs at
+        its exact centre instead of its own few-pixels-off guess."""
         from ..capture import ocr
 
         query = cmd.args["text"]
@@ -1090,6 +1173,21 @@ class Brain:
             why = str(exc)
         except Exception as exc:
             why = f"{type(exc).__name__}: {str(exc)[:160]}"
+        # Remember what this find verified for the find-snap: pixel centres
+        # of the OCR'd frame, with the frame's seq, this turn and the
+        # capture time the screen-change check compares against. An
+        # unavailable find stores nothing: it verified nothing.
+        if hits is None:
+            self._find_result = None
+        else:
+            self._find_result = _FindResult(
+                query=query,
+                candidates=[(text, (left + right) // 2, (top + bottom) // 2, (left, top, right, bottom))
+                            for text, (left, top, right, bottom) in hits],
+                frame_seq=frame.seq,
+                turn=timing.turn,
+                t=frame.t,
+            )
         if hits is None:
             line = f'find "{query}": find unavailable: {why}'
             summary = "find unavailable"

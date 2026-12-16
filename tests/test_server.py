@@ -24,6 +24,17 @@ from freefall.commands import parse_line
 # macOS confirms cmd+delete; on Windows and Linux the Delete key is forward
 # delete, so Shift+Delete is the combo that asks there.
 DELETE_COMBO = "press cmd+delete" if sys.platform == "darwin" else "press shift+delete"
+# Quitting and closing always ask (like deleting, and even with
+# confirmations off): cmd+q here, Ctrl+W on Windows and Linux.
+QUIT_COMBO = "press cmd+q" if sys.platform == "darwin" else "press ctrl+w"
+# Holding keys is not irreversible: a hold plus a key that is safe to press
+# under it runs without a prompt. cmd+q and its Windows/Linux cousins are
+# close combos now, so the hold part uses a safe one (cmd+l on macOS,
+# ctrl+l on Windows and Linux).
+SAFE_HELD = (
+    ["hold cmd", "press l", "release cmd"] if sys.platform == "darwin"
+    else ["hold control", "press l", "release control"]
+)
 
 
 def frame(seq=17, color="white"):
@@ -135,7 +146,7 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks():
         async with client("background") as (ws, s):
             # Holding keys is not irreversible: no prompt (a prompt would
             # stall here until the 3 s timeout).
-            lines = ["hold cmd", "press q", "release cmd"]
+            lines = SAFE_HELD
             work = asyncio.create_task(s.call("act", lines=lines))
             for line in lines:
                 command = (await until(ws, "computer.commands"))["cmds"][0]
@@ -145,6 +156,12 @@ def test_held_modifier_runs_without_confirmation_but_delete_asks():
             assert not s.held
             # Deleting still asks, and a no is a no.
             work = asyncio.create_task(s.call("act", lines=[DELETE_COMBO]))
+            q = await until(ws, "confirm.request")
+            await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
+            assert "denied" in (await work)[-1]
+            # Quitting and closing ask at any risk score, like deleting:
+            # a no posts nothing to the client.
+            work = asyncio.create_task(s.call("act", lines=[QUIT_COMBO]))
             q = await until(ws, "confirm.request")
             await send(ws, "confirm.reply", confirm_id=q["confirm_id"], approved=False)
             assert "denied" in (await work)[-1]

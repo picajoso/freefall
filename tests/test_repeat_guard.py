@@ -12,7 +12,12 @@ cap can hold.
 Part B (re-check on confirm, ported from DeskDive src/control/owner/review.rs):
 a confirmation dialog can stay open for up to 60 s and the screen may change
 while the user decides. After a yes, the focused window and the region around
-the action point are compared again; a drift holds the action.
+the action point are compared again; a drift holds the action. Both
+comparisons wait for the dialog to be out of the way first: Hyprland may
+return the focus a moment after the yes (the dialog itself is never counted
+as "another window"), and the newest ring frame can still hold the dialog
+floating over the point, so the region compare waits for a frame captured
+after the dialog closed.
 
 No real desktop, no real input: fake provider, dry-run backend, in-memory
 frames (real JPEGs, so the Pillow comparison runs) and monkeypatched focus.
@@ -192,6 +197,47 @@ def test_dry_run_never_guards_repeats():
 # ------------------------------------------------------------------ parte B
 
 
+def fast_settle(monkeypatch):
+    """Shorten the settle waits so a test that exercises the timeout path
+    stays fast; the arrival paths find their frame on the first poll."""
+    import freefall.brain.loop as loop
+
+    monkeypatch.setattr(loop, "CONFIRM_SETTLE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(loop, "CONFIRM_SETTLE_POLL_S", 0.005)
+
+
+def sequenced_focus(monkeypatch, values):
+    """_focused_window answering values in order, then the last one forever.
+    A type line reads the focus twice before the polls (the no-focus brake,
+    then the focus the question is asked against), so values[0:2] are that
+    pair and the rest are the polls while the dialog lets the focus go."""
+    import freefall.brain.loop as loop
+
+    it = iter(values)
+    last = values[-1]
+
+    async def fake():
+        try:
+            return next(it)
+        except StopIteration:
+            return last
+
+    monkeypatch.setattr(loop, "_focused_window", fake)
+
+
+def dialog_over(jpeg_body, color="red", box=(200, 150, 440, 330)):
+    """A capture with the confirmation dialog pasted in the middle: the dialog
+    floats centered over the screen, so while it is open it covers the point
+    a centered action acts on."""
+    from PIL import Image
+
+    img = Image.open(BytesIO(jpeg_body)).convert("RGB")
+    img.paste(Image.new("RGB", (box[2] - box[0], box[3] - box[1]), color), (box[0], box[1]))
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=90)
+    return buf.getvalue()
+
+
 def build(risk=4, **cfg):
     """A live brain (gate asks, dry run off) for one direct _dispatch call."""
     clock = SessionClock()
@@ -223,15 +269,18 @@ def dispatch(brain, line):
     return t
 
 
-def test_yes_with_a_changed_region_sends_nothing():
+def test_yes_with_a_changed_region_sends_nothing(monkeypatch):
     # The dialog crops the frame around the point and stays open up to 60 s:
     # the screen changes while the user decides, and the yes must not send.
+    # The changed capture is the one taken after the dialog closed (a future
+    # timestamp: the re-check must ignore dialog-era captures).
+    fast_settle(monkeypatch)
     brain, backend = build(dry_run=False)
     events = []
     brain._log = lambda type_, **fields: events.append(type_)
 
     async def confirm(cmd, verdict, target=None):
-        brain.ring.push(Frame(jpeg("red"), 640, 480, brain.clock.now()))
+        brain.ring.push(Frame(jpeg("red"), 640, 480, brain.clock.now() + 10))
         return True  # the user still answers yes
 
     brain.gate.confirm = confirm
@@ -244,14 +293,15 @@ def test_yes_with_a_changed_region_sends_nothing():
     assert "confirm_recheck" in events
 
 
-def test_yes_with_the_same_region_sends():
+def test_yes_with_the_same_region_sends(monkeypatch):
     # A new capture of the very same scene (different JPEG bytes, the pixels
     # are the same): encoder noise must not read as a change.
+    fast_settle(monkeypatch)
     brain, backend = build(dry_run=False)
     assert jpeg("navy", quality=70) != jpeg("navy")  # the bytes really differ
 
     async def confirm(cmd, verdict, target=None):
-        brain.ring.push(Frame(jpeg("navy", quality=70), 640, 480, brain.clock.now()))
+        brain.ring.push(Frame(jpeg("navy", quality=70), 640, 480, brain.clock.now() + 10))
         return True
 
     brain.gate.confirm = confirm
@@ -261,14 +311,15 @@ def test_yes_with_the_same_region_sends():
     assert not any("look again" in f for f in brain.feedback)
 
 
-def test_a_change_far_from_the_point_does_not_hold_the_action():
+def test_a_change_far_from_the_point_does_not_hold_the_action(monkeypatch):
     # The re-check reads the region around the point, not the whole frame:
     # the top half of the screen turned red, the region around the click did
     # not.
+    fast_settle(monkeypatch)
     brain, backend = build(dry_run=False)
 
     async def confirm(cmd, verdict, target=None):
-        brain.ring.push(Frame(two_tone("red", "navy"), 640, 480, brain.clock.now()))
+        brain.ring.push(Frame(two_tone("red", "navy"), 640, 480, brain.clock.now() + 10))
         return True
 
     brain.gate.confirm = confirm
@@ -277,23 +328,67 @@ def test_a_change_far_from_the_point_does_not_hold_the_action():
     assert t.extra["verdict"] == "allow"
 
 
+def test_the_dialog_itself_over_the_point_does_not_hold_the_action(monkeypatch):
+    # The dialog floats centered with the focus while open: a capture taken
+    # while it was open shows it on top of the click point. The re-check must
+    # wait for a frame captured AFTER the dialog closed and compare that —
+    # comparing the dialog-era capture would hold every confirmed centered
+    # action for Freefall's own window.
+    fast_settle(monkeypatch)
+    brain, backend = build(dry_run=False)
+    asked = brain.ring.newest()
+    dialog_frame = Frame(dialog_over(asked.jpeg), 640, 480, brain.clock.now())
+    # The dialog capture really would hold under a newest()-based compare:
+    assert _region_changed(asked, dialog_frame, 320, 240)
+
+    async def confirm(cmd, verdict, target=None):
+        brain.ring.push(dialog_frame)  # a capture with the dialog on screen
+        # The capture taken after the yes lands during the re-check's wait.
+        async def push_after_close():
+            brain.ring.push(Frame(asked.jpeg, 640, 480, brain.clock.now() + 10))
+
+        asyncio.ensure_future(push_after_close())
+        return True
+
+    brain.gate.confirm = confirm
+    t = dispatch(brain, "click 320 240")
+    assert [e.kind for e in backend.posted][:3] == ["mouse_move", "mouse_down", "mouse_up"]
+    assert t.extra["verdict"] == "allow"
+
+
+def test_with_no_frame_after_the_dialog_the_newest_is_used(monkeypatch):
+    # No capture arrives after the dialog closed within the wait: the
+    # re-check falls back to newest() instead of skipping itself.
+    fast_settle(monkeypatch)
+    brain, backend = build(dry_run=False)
+
+    async def confirm(cmd, verdict, target=None):
+        brain.ring.push(Frame(jpeg("red"), 640, 480, brain.clock.now()))  # before the close
+        return True
+
+    brain.gate.confirm = confirm
+    t = dispatch(brain, "click 320 240")
+    assert backend.posted == []  # compared against newest(): the changed frame holds
+    assert t.extra["verdict"] == "deny"
+
+
 def test_yes_with_a_changed_focus_sends_nothing(monkeypatch):
     # Keys and typed text land wherever the focus is: a focus change while
     # the dialog is open holds the action even with no region to compare.
-    import freefall.brain.loop as loop
-
-    focus = {"now": 'firefox "Mozilla Firefox"'}
-
-    async def fake_focus():
-        return focus["now"]
-
-    monkeypatch.setattr(loop, "_focused_window", fake_focus)
+    # The first poll still sees the dialog (Hyprland returns the focus a
+    # moment after the yes): the wait must look past it.
+    fast_settle(monkeypatch)
+    sequenced_focus(monkeypatch, [
+        'firefox "Mozilla Firefox"',  # the no-focus brake: a window, not empty
+        'firefox "Mozilla Firefox"',  # the focus when the question was asked
+        'org.freefall.confirm "Freefall"',  # poll 1: the dialog still holds it
+        'foot "omarchy: ~"',  # poll 2: the dialog closed, focus is elsewhere
+    ])
     brain, backend = build(dry_run=False)
     events = []
     brain._log = lambda type_, **fields: events.append(type_)
 
     async def confirm(cmd, verdict, target=None):
-        focus["now"] = 'foot "omarchy: freefall"'  # the user switched windows
         return True
 
     brain.gate.confirm = confirm
@@ -305,13 +400,32 @@ def test_yes_with_a_changed_focus_sends_nothing(monkeypatch):
     assert "confirm_recheck" in events
 
 
+def test_a_focus_that_never_leaves_the_dialog_never_holds(monkeypatch):
+    # The dialog holds the focus while open and Hyprland may not return it
+    # within the wait: our own dialog is never "another window". The action
+    # sends — a false hold here would stop every confirmed action.
+    fast_settle(monkeypatch)
+    sequenced_focus(monkeypatch, [
+        'firefox "Mozilla Firefox"',  # the no-focus brake: a window, not empty
+        'firefox "Mozilla Firefox"',  # the focus when the question was asked
+        'org.freefall.confirm "Freefall"',  # every poll: still the dialog
+    ])
+    brain, backend = build(dry_run=False)
+
+    async def confirm(cmd, verdict, target=None):
+        return True
+
+    brain.gate.confirm = confirm
+    t = dispatch(brain, 'type "hola"')
+    assert any(e.kind == "unicode" for e in backend.posted)
+    assert t.extra["verdict"] == "allow"
+    assert not any("look again" in f for f in brain.feedback)
+
+
 def test_yes_with_the_same_focus_sends(monkeypatch):
-    import freefall.brain.loop as loop
-
-    async def fake_focus():
-        return 'firefox "Mozilla Firefox"'
-
-    monkeypatch.setattr(loop, "_focused_window", fake_focus)
+    sequenced_focus(monkeypatch, [
+        'firefox "Mozilla Firefox"',  # the no-focus brake and the question's focus
+    ])
     brain, backend = build(dry_run=False)
 
     async def confirm(cmd, verdict, target=None):
@@ -323,24 +437,30 @@ def test_yes_with_the_same_focus_sends(monkeypatch):
     assert t.extra["verdict"] == "allow"
 
 
-def test_unknown_focus_never_holds_a_confirmed_action(monkeypatch):
+def test_unknown_focus_never_holds_a_confirmed_action():
     # No Hyprland (focus unknown): the focus half of the re-check says
     # nothing, and the region of a click is unchanged, so the action runs.
-    import freefall.brain.loop as loop
-
-    async def unknown():
-        return None
-
-    monkeypatch.setattr(loop, "_focused_window", unknown)
     brain, backend = build(dry_run=False)
 
     async def confirm(cmd, verdict, target=None):
+        brain.ring.push(Frame(jpeg("navy"), 640, 480, brain.clock.now() + 10))
         return True
 
     brain.gate.confirm = confirm
     t = dispatch(brain, 'type "hola"')
     assert any(e.kind == "unicode" for e in backend.posted)
     assert t.extra["verdict"] == "allow"
+
+
+def test_the_confirm_dialog_is_recognized():
+    from freefall.brain.loop import _is_confirm_dialog
+
+    assert _is_confirm_dialog('org.freefall.confirm "Freefall"')  # the GTK script
+    assert _is_confirm_dialog('zenity "Freefall"')  # the zenity fallback title
+    assert not _is_confirm_dialog('foot "omarchy: ~"')
+    assert not _is_confirm_dialog('firefox "Freefall is great"')  # not Freefall's dialog
+    assert not _is_confirm_dialog("")  # nothing focused
+    assert not _is_confirm_dialog(None)  # unknown
 
 
 # ------------------------------------------------------- the region compare

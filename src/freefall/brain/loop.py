@@ -61,6 +61,14 @@ CONFIRM_RECHECK_W = 240
 CONFIRM_RECHECK_H = 108
 CONFIRM_RECHECK_THRESHOLD = 10.0
 
+# The confirm re-check waits for the dialog to be out of the way before it
+# looks: the dialog (org.freefall.confirm / zenity "Freefall") floats
+# centered with the keyboard focus while open, and Hyprland can take a moment
+# after the yes to return the focus and repaint the screen behind it. Poll
+# the focus and the frame ring until the dialog is gone from both, this long.
+CONFIRM_SETTLE_TIMEOUT_S = 0.8
+CONFIRM_SETTLE_POLL_S = 0.1
+
 
 @dataclass
 class BrainConfig:
@@ -500,6 +508,10 @@ class Brain:
         # wherever the focus is).
         focus_before = await _focused_window() if assessed.action == "confirm" and not self.cfg.dry_run else None
         verdict: Verdict = await self.gate.finalize(cmd, assessed, frame)
+        # The dialog is closed now, but the compositor may still be handing the
+        # focus back and the screen behind the dialog may not be repainted
+        # yet: the re-check waits for both to settle before comparing.
+        confirm_end_t = self.clock.now()
         timing.extra["verdict"] = verdict.action
         if verdict.risk is not None:
             timing.extra["risk"] = round(verdict.risk, 3)
@@ -525,7 +537,7 @@ class Brain:
             # open for up to 60 s: the screen may have changed while they
             # decided (DeskDive re-checks the scene on confirm too). Nothing
             # is sent on a screen that no longer matches what was shown.
-            why = await self._confirm_recheck(cmd, frame, focus_before)
+            why = await self._confirm_recheck(cmd, frame, focus_before, confirm_end_t)
             if why:
                 timing.dispatched_t = self.clock.now()
                 timing.extra["verdict"] = "deny"
@@ -558,25 +570,60 @@ class Brain:
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
         self._finish_timing(timing)
 
-    async def _confirm_recheck(self, cmd: Command, asked_frame: Frame, focus_before: str | None) -> str:
+    async def _confirm_recheck(self, cmd: Command, asked_frame: Frame, focus_before: str | None,
+                               dialog_end_t: float) -> str:
         """Why a confirmed action must not run now, "" when it may. The
         confirmation dialog can stay open for up to 60 s and the screen may
         change while the user decides (DeskDive re-checks the scene on
         confirm too). A changed focused window holds every confirmed action —
         keys and typed text land wherever the focus is. A screen action
         additionally needs the region around its point to be unchanged.
-        Unknown focus (None: no Hyprland) and frames that cannot be compared
-        never hold: the re-check only stops what it can see move."""
-        focus_after = await _focused_window()
+        Both comparisons wait for the dialog to be out of the way first:
+        Hyprland may take a moment to return the focus after the yes, and the
+        newest ring frame can still hold the dialog floating over the point.
+        Unknown focus (None: no Hyprland), a focus that never leaves the
+        dialog, and frames that cannot be compared never hold: the re-check
+        only stops what it can see move."""
+        focus_after = await self._focus_settled()
         if focus_before is not None and focus_after is not None and focus_after != focus_before:
             return "the focused window changed while you were asked; look again"
         point = action_point(cmd, self.gate.last_point)
         if point is None:
             return ""  # keys and typed text: the focus above is the whole check
-        after = self.ring.newest()
+        after = await self._frame_after_dialog(dialog_end_t)
         if after is not None and _region_changed(asked_frame, after, point[0], point[1]):
             return "the screen changed while you were asked; look again"
         return ""
+
+    async def _focus_settled(self) -> str | None:
+        """The focused window once the confirmation dialog has let it go,
+        None when it still cannot be known. The dialog holds the keyboard
+        focus while open and Hyprland can return it a moment after the yes,
+        so poll (every CONFIRM_SETTLE_POLL_S, up to CONFIRM_SETTLE_TIMEOUT_S)
+        until the focus is not a Freefall dialog. A dialog that still holds
+        the focus at the deadline reports None, never a window: counting our
+        own dialog as "the focus changed" would hold every confirmed action.
+        Unknown focus (None) passes straight through: nothing to wait for."""
+        deadline = asyncio.get_running_loop().time() + CONFIRM_SETTLE_TIMEOUT_S
+        while True:
+            focus = await _focused_window()
+            if not _is_confirm_dialog(focus):
+                return focus
+            if asyncio.get_running_loop().time() >= deadline:
+                return None
+            await asyncio.sleep(CONFIRM_SETTLE_POLL_S)
+
+    async def _frame_after_dialog(self, dialog_end_t: float) -> Frame | None:
+        """A ring frame captured after the dialog closed, or the newest one
+        when none arrives in time. The dialog floats centered over the
+        screen, so a frame taken while it was open shows the dialog on top
+        of the action point; comparing it would hold the action for our own
+        window. Wait for a frame with a capture time after dialog_end_t (the
+        yes returned and finalize closed the dialog), then fall back to
+        newest() so a slow capture never skips the re-check entirely."""
+        after = await self.ring.wait_for(
+            lambda f: f.t > dialog_end_t, CONFIRM_SETTLE_TIMEOUT_S, CONFIRM_SETTLE_POLL_S)
+        return after if after is not None else self.ring.newest()
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
         """Hand one instruction to the pointer lane; gate and run each line it returns."""
@@ -1571,6 +1618,20 @@ async def _focused_window() -> str | None:
         return await asyncio.wait_for(asyncio.to_thread(focused_window), 1.0)
     except Exception:
         return None
+
+
+def _is_confirm_dialog(focus: str | None) -> bool:
+    """Whether the focused window is Freefall's own confirmation dialog:
+    the GTK script (class org.freefall.confirm) or zenity asked with the
+    exact title "Freefall". The focus string is 'class "title"', so either
+    half naming Freefall identifies it — the class by substring (Hyprland
+    lowercases it), the title exactly (a window merely mentioning Freefall
+    in its title is another window). The confirm re-check must never count
+    the dialog itself as the window the focus moved to."""
+    if not focus:
+        return False
+    cls, _, title = focus.partition('"')
+    return "freefall" in cls.lower() or title.rstrip('"').strip() == "Freefall"
 
 
 _TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")

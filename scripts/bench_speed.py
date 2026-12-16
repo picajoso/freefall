@@ -316,6 +316,11 @@ async def run_one(task: BenchTask, capture: TimingCapture, args) -> dict:
     )
     brain.ask_text = None  # nobody is there to answer an ask in a bench
 
+    # capture.turns accumulates for the whole bench (one TimingCapture serves
+    # every task x rep) and the run doc is serialized only after all records
+    # exist, so storing a live reference here would write the whole run's
+    # turns into every record. Snapshot this record's slice, copied.
+    turns_base = len(capture.turns)
     start = time.monotonic()
     try:
         result = await brain.run(task.text)
@@ -337,7 +342,7 @@ async def run_one(task: BenchTask, capture: TimingCapture, args) -> dict:
         "first_command_ms": first_command_ms,
         "events_posted": len(backend.posted),  # planned events; the backend injected nothing
         "frame": {"width": frame.width, "height": frame.height, "jpeg_kb": round(len(frame.jpeg) / 1024)},
-        "turns_detail": capture.turns,
+        "turns_detail": list(capture.turns[turns_base:]),  # this record's turns only
         "commands_detail": [t.to_dict() for t in result.timings],
     }
 

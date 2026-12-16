@@ -225,6 +225,30 @@ def test_run_bench_repeats_and_writes_the_run_doc(bench, tmp_path):
     assert doc["args"]["reps"] == 2
 
 
+def test_run_bench_keeps_each_records_turns_detail_to_its_own_turns(bench, tmp_path):
+    """Regression: run_one used to store the live TimingCapture list in every
+    record, so after serialization each record carried the whole run's turns
+    and bench_report showed one task's ttft and tokens for all tasks."""
+    make_image(tmp_path)
+    tasks_path = tmp_path / "tasks.toml"
+    tasks_path.write_text(
+        '[[task]]\nname = "t1"\ntext = "primera tarea"\nimage = "img.png"\n\n'
+        '[[task]]\nname = "t2"\ntext = "segunda tarea"\nimage = "img.png"\n',
+        encoding="utf-8",
+    )
+    script = tmp_path / "script.txt"
+    script.write_text('press cmd+space\ntype "hola"\ndone "listo"\n', encoding="utf-8")
+    args = parse(bench, ["--provider", "fake", "--tasks", str(tasks_path),
+                         "--fake-script", str(script), "--reps", "1"])
+    doc = asyncio.run(bench.run_bench(args))
+    doc = json.loads(json.dumps(doc))  # aliasing only shows up after serialization
+    assert len(doc["results"]) == 2
+    for record in doc["results"]:
+        # one planner turn == one provider stream == one turns_detail entry;
+        # with the shared-list bug each record carried both tasks' turns.
+        assert len(record["turns_detail"]) == record["turns"] >= 1
+
+
 def test_main_list_and_write(bench, tmp_path, capsys):
     tasks_path = write_toml_tasks(tmp_path)
     assert bench.main(["--list", "--tasks", str(tasks_path)]) == 0

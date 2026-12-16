@@ -88,6 +88,71 @@ def test_summary_counts_only_done_and_unverified(report):
     assert "| tarea | 0/1 |" in report.render_doc(doc)
 
 
+def two_task_doc() -> dict:
+    """Synthetic run with two tasks whose numbers differ on purpose. If any
+    column leaked values across tasks (the bug seen on a real run file, where
+    every record carried the whole run's turns), the rows below would agree
+    with the run as a whole instead of with their own task."""
+
+    def record(task, rep, status, total, ttft, out_tok, turns):
+        return {
+            "task": task,
+            "text": "haz algo",
+            "image": "img.png",
+            "rep": rep,
+            "status": status,
+            "error": None if status == "done" else "max turns reached",
+            "turns": turns,
+            "commands": turns,
+            "total_ms": total,
+            "first_command_ms": total / 2,
+            "events_posted": 3,
+            "frame": {"width": 800, "height": 600, "jpeg_kb": 30},
+            "turns_detail": [{
+                "ttft_ms": ttft,
+                "transport_ms": None,
+                "inference_ms": ttft,
+                "generation_ms": ttft * 2,
+                "input_tokens": 500,
+                "output_tokens": out_tok,
+                "finish_reason": "stop",
+            }],
+            "commands_detail": [],
+        }
+
+    return {
+        "args": {"label": "synthetic", "base_url": "http://x/v1", "model": "m",
+                 "extra_body": "{}", "reps": 2},
+        "provider": "test:provider",
+        "machine": "test machine",
+        "date": "2026-01-01 00:00:00",
+        "results": [
+            record("rapida", 1, "done", 100, 20, 10, 1),
+            record("rapida", 2, "done", 300, 60, 10, 1),
+            record("lenta", 1, "done", 500, 200, 100, 2),
+            record("lenta", 2, "max_turns", 700, 600, 100, 2),
+        ],
+    }
+
+
+def test_summary_computes_every_column_per_task(report):
+    # Row layout after split("|"): '', task, ok, total, 1st cmd, ttft, turns, tok/turn.
+    lines = report.render_doc(two_task_doc()).splitlines()
+    rows = {line.split("|")[1].strip(): [c.strip() for c in line.split("|")]
+            for line in lines if line.startswith("| rapida") or line.startswith("| lenta")}
+    rapida, lenta = rows["rapida"], rows["lenta"]
+    # ttft p50 / p95 from each task's own reps: [20, 60] -> 40 / 58,
+    # [200, 600] -> 400 / 580. Over the whole run they would be 130 / 540.
+    assert rapida[5] == "40 / 58"
+    assert lenta[5] == "400 / 580"
+    # out tok/turn per task: rapida 20 tok / 2 turns = 10, lenta 200 / 4 = 50.
+    assert rapida[7] == "10"
+    assert lenta[7] == "50"
+    # ok distinguishes done from max_turns: rapida finished both reps, lenta one.
+    assert rapida[2] == "2/2"
+    assert lenta[2] == "1/2"
+
+
 def test_summary_missing_values_render_as_dash(report):
     doc = make_doc("base", totals=[None], ttfts=[None])
     text = report.render_doc(doc)

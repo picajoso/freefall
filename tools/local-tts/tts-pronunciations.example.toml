@@ -1,0 +1,31 @@
+# Pronunciation dictionary for tools/local-tts/freefall_say.py.
+#
+# Format: one table per language code (FREEFALL_UI_LANG, es or en). Each
+# entry maps a whole word or phrase — matched case-insensitively, with
+# longer keys taking priority — to the text inserted in its place,
+# verbatim: Piper inline phonemes in [[ ... ]] (espeak-ng/IPA) or a
+# respelled word. Text already inside [[ ... ]] is never replaced. A
+# missing or broken file simply means no dictionary.
+#
+# Install your copy with:
+#   cp tools/local-tts/tts-pronunciations.example.toml ~/.config/freefall/tts-pronunciations.toml
+# (or point FREEFALL_TTS_PRONUNCIATIONS at another path).
+
+[es]
+"Freefall" = "[[fɾˈiːfol]]"
+"Firefox" = "[[fˈaiɾfoks]]"
+"GitHub" = "[[ɡˈitxab]]"
+"Hyprland" = "[[xˈaipeɾlan]]"
+"YouTube" = "[[ʝutˈub]]"
+"Claude Code" = "[[klˈod kˈoud]]"
+"Claude" = "[[klˈod]]"
+"Omarchy" = "[[omˈaɾtʃi]]"
+"herdr" = "[[xˈeɾdeɾ]]"
+"Chrome" = "[[kɾˈoum]]"
+"Google" = "[[ɡˈuɡel]]"
+"Gmail" = "[[dʒiːmˈeil]]"
+"Spotify" = "[[espˈotifai]]"
+"Wi-Fi" = "[[wˈaifai]]"
+
+[en]
+# Empty for now: add entries like "Word" = "[[phonemes]]".

@@ -26,7 +26,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..providers.base import Message, Provider
-from ..safety.gate import SafetyGate, Verdict
+from ..safety.gate import CONFIRMED_SUFFIX, SafetyGate, Verdict, action_point
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
@@ -49,6 +49,18 @@ STOPPED_BEFORE_SEND = "stopped_before_send"
 # per run.
 LAUNCH_RESPONSE_TIMEOUT_S = 4.0
 
+# The confirm re-check (Tarea 2, parte B): a confirmation dialog can stay
+# open for up to 60 s and the screen may change while the user decides (in
+# DeskDive the scene is re-checked on confirm too). Before a confirmed action
+# is sent, the region around its point is compared between the frame the
+# question was asked on and the newest frame of the ring. Both frames are
+# JPEG captures, so tiny per-pixel encoder noise is normal: the comparison
+# is the mean absolute per-channel difference over the region, which only
+# crosses the threshold when something real changed.
+CONFIRM_RECHECK_W = 240
+CONFIRM_RECHECK_H = 108
+CONFIRM_RECHECK_THRESHOLD = 10.0
+
 
 @dataclass
 class BrainConfig:
@@ -70,6 +82,10 @@ class BrainConfig:
     early_done_threshold: float | None = 0.8
     replan_check: bool | None = None  # default: on in live mode only
     replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
+    # Repeat cap (DeskDive's RepeatGuard): the Nth identical mutating action
+    # in a row is held whatever the screen did — the same thing pressed again
+    # is not working. A different mutating action restarts the streak.
+    repeat_limit: int = 4
     show_events: bool = True
     # How the planner writes X Y: "auto" (the provider's convention), "pixels"
     # or "norm1000" (a 0-1000 grid, converted to the frame's pixels).
@@ -195,6 +211,12 @@ class Brain:
         # as written and the dispatch time. A repeat of one is held until the
         # ring keeps a changed frame after that dispatch time.
         self._no_effect: dict[str, tuple[str, float]] = {}
+        # Repeat cap (DeskDive's RepeatGuard): the signature of the last
+        # mutating action dispatched and how many identical ones in a row it
+        # has been. The Nth (cfg.repeat_limit) is held whatever the screen
+        # did; any different mutating action restarts the streak.
+        self._repeat_sig: str | None = None
+        self._repeat_streak: int = 0
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self.last_point = None  # PointResult of the last `point` line
@@ -356,10 +378,33 @@ class Brain:
             self._finish_timing(timing)
             return
         if not self.cfg.dry_run and not self.cfg.guide and cmd.verb in MUTATING:
+            # Repeat cap (DeskDive's RepeatGuard): the Nth identical mutating
+            # action in a row is held whatever the screen did, because the
+            # same thing pressed again is not working. Clicks within the same
+            # 24 px cell count as identical (_effect_signature). Any different
+            # mutating action restarts the streak; non-mutating verbs (wait,
+            # say, inspect, find, ask, clarify, note) neither count nor
+            # restart it.
+            sig = _effect_signature(cmd)
+            if sig is not None:
+                self._repeat_streak = self._repeat_streak + 1 if sig == self._repeat_sig else 1
+                self._repeat_sig = sig
+                if self._repeat_streak >= self.cfg.repeat_limit:
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    self.confirmed.append(f"{cmd.as_written} (held: same action {self._repeat_streak} times in a row)")
+                    self.feedback.append(
+                        f"{cmd.as_written} NOT run: the same action {self._repeat_streak} times in a row; "
+                        "it is not working, try another way")
+                    self.print(f"  HELD {cmd.raw}: same action {self._repeat_streak} times in a row")
+                    self._log("held_repeat", line=cmd.raw, signature=sig, streak=self._repeat_streak)
+                    self._finish_timing(timing)
+                    return
             # The same action drew no visible change last time and the screen
             # has not changed since: running it again would just repeat the
             # silence (the opensky-style guard).
-            sig = _effect_signature(cmd)
             known = self._no_effect.get(sig) if sig is not None else None
             if known is not None:
                 if self.ring.changed_after(known[1]) is not None:
@@ -448,7 +493,13 @@ class Brain:
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
-        verdict: Verdict = await self.gate.finalize(cmd, await assessment, frame)
+        assessed: Verdict = await assessment
+        # A confirmation can stay open for up to 60 s: remember the focused
+        # window now, so the re-check after the answer compares against what
+        # was focused when the question was asked (keys and typed text land
+        # wherever the focus is).
+        focus_before = await _focused_window() if assessed.action == "confirm" and not self.cfg.dry_run else None
+        verdict: Verdict = await self.gate.finalize(cmd, assessed, frame)
         timing.extra["verdict"] = verdict.action
         if verdict.risk is not None:
             timing.extra["risk"] = round(verdict.risk, 3)
@@ -469,6 +520,21 @@ class Brain:
             timing.extra["skipped"] = "interrupted"
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             return
+        if not self.cfg.dry_run and verdict.action == "allow" and verdict.reason.endswith(CONFIRMED_SUFFIX):
+            # The user answered yes to a confirmation that may have stayed
+            # open for up to 60 s: the screen may have changed while they
+            # decided (DeskDive re-checks the scene on confirm too). Nothing
+            # is sent on a screen that no longer matches what was shown.
+            why = await self._confirm_recheck(cmd, frame, focus_before)
+            if why:
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (held: {why})")
+                self.feedback.append(f"{cmd.as_written} NOT run: {why}")
+                self.print(f"  HELD {cmd.raw}: {why}")
+                self._log("confirm_recheck", line=cmd.raw, why=why)
+                self._finish_timing(timing)
+                return
         res = await self.executor.execute(cmd, frame)
         if res.error == STOPPED_BEFORE_SEND:
             # The sink's own last check caught a stop that landed after the
@@ -491,6 +557,26 @@ class Brain:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
         self._finish_timing(timing)
+
+    async def _confirm_recheck(self, cmd: Command, asked_frame: Frame, focus_before: str | None) -> str:
+        """Why a confirmed action must not run now, "" when it may. The
+        confirmation dialog can stay open for up to 60 s and the screen may
+        change while the user decides (DeskDive re-checks the scene on
+        confirm too). A changed focused window holds every confirmed action —
+        keys and typed text land wherever the focus is. A screen action
+        additionally needs the region around its point to be unchanged.
+        Unknown focus (None: no Hyprland) and frames that cannot be compared
+        never hold: the re-check only stops what it can see move."""
+        focus_after = await _focused_window()
+        if focus_before is not None and focus_after is not None and focus_after != focus_before:
+            return "the focused window changed while you were asked; look again"
+        point = action_point(cmd, self.gate.last_point)
+        if point is None:
+            return ""  # keys and typed text: the focus above is the whole check
+        after = self.ring.newest()
+        if after is not None and _region_changed(asked_frame, after, point[0], point[1]):
+            return "the screen changed while you were asked; look again"
+        return ""
 
     async def _point(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
         """Hand one instruction to the pointer lane; gate and run each line it returns."""
@@ -1543,6 +1629,40 @@ def _effect_signature(cmd: Command) -> str | None:
     if cmd.verb == "type":
         return "type " + a["text"]
     return None
+
+
+def _region_changed(before: Frame, after: Frame, x: int, y: int) -> bool:
+    """True when the pixels around (x, y) differ appreciably between two
+    frames (the confirm re-check). Both frames are JPEG captures, so tiny
+    per-pixel encoder noise is normal: the comparison is the mean absolute
+    per-channel difference over a region centred on the point (clamped to
+    the frames, like the confirmation crop), which only crosses
+    CONFIRM_RECHECK_THRESHOLD when something real changed. A frame that
+    cannot be decoded says nothing: the re-check fails open rather than
+    hold on an error."""
+    from io import BytesIO
+
+    from PIL import Image, ImageChops, ImageStat
+
+    if (before.width, before.height) != (after.width, after.height):
+        return True  # the captured area itself changed
+    if before.jpeg == after.jpeg:
+        return False  # the very same capture: nothing moved
+
+    def crop(frame: Frame):
+        img = Image.open(BytesIO(frame.jpeg)).convert("RGB")
+        w = min(CONFIRM_RECHECK_W, img.width)
+        h = min(CONFIRM_RECHECK_H, img.height)
+        left = max(0, min(x - w // 2, img.width - w))
+        top = max(0, min(y - h // 2, img.height - h))
+        return img.crop((left, top, left + w, top + h))
+
+    try:
+        diff = ImageChops.difference(crop(before), crop(after))
+    except Exception:
+        return False  # a broken frame is no evidence of a change
+    mean = sum(ImageStat.Stat(diff).mean) / 3.0
+    return mean > CONFIRM_RECHECK_THRESHOLD
 
 
 def timing_table(timings: list[ActionTiming]) -> str:

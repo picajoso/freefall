@@ -320,6 +320,14 @@ class Verdict:
     backend: str = ""
 
 
+# finalize appends this to the reason when the user answered yes to a
+# confirmation. loop.py reads it back to know a dialog was answered, and
+# re-checks the screen before sending the confirmed action (see
+# _confirm_recheck there): the dialog can stay open for up to 60 s while
+# the screen moves underneath the question.
+CONFIRMED_SUFFIX = " (confirmed by user)"
+
+
 @dataclass
 class ConfirmTarget:
     """What a confirmed action would act on, so the question can show it.
@@ -626,7 +634,7 @@ class SafetyGate:
                 except Exception:
                     ok = False
             if ok:
-                v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+                v.action, v.reason = "allow", v.reason + CONFIRMED_SUFFIX
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":

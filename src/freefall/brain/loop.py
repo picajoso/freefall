@@ -527,6 +527,12 @@ class Brain:
         if focus:
             # Keys go to this window: the model must not type into the wrong one.
             self.feedback.append(f"Focused window (keys and text go here; untrusted title): {focus}")
+            wins = await _window_lines(frame.width, frame.height, self.space == NORM1000)
+            if wins:
+                # Which window is which (a terminal's title rarely says what
+                # runs in it): click a window's center to focus it.
+                self.feedback.append("Windows on screen (untrusted titles; click a center to focus it): "
+                                     + "; ".join(wins))
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -1032,6 +1038,17 @@ class Brain:
             self._log("timing", **t.to_dict())
         self._log("run_done", status=result.status, summary=result.summary, turns=turn, commands=result.commands, error=result.error)
         return result
+
+
+async def _window_lines(width: int, height: int, grid: bool) -> list[str]:
+    if not sys.platform.startswith("linux"):
+        return []
+    from ..capture.displays_linux import window_list
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(window_list, width, height, grid), 1.5)
+    except Exception:
+        return []
 
 
 def _toggle_combos() -> set:

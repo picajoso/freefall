@@ -294,3 +294,19 @@ def test_focused_window_asks_hyprctl_for_json(monkeypatch):
     monkeypatch.setattr(d.subprocess, "run", run)
     assert d.focused_window() == 'foot "omarchy: ~"'
     assert seen["cmd"] == ["hyprctl", "activewindow", "-j"]
+
+
+def test_window_list_names_what_runs_in_each_terminal(monkeypatch):
+    from freefall.capture import displays_linux as d
+
+    monitors = [{"x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 1, "activeWorkspace": {"id": 41}}]
+    clients = [
+        {"class": "foot", "title": "javipas@omarchy:~", "pid": 10, "at": [1287, 56], "size": [1261, 1372],
+         "workspace": {"id": 41}, "mapped": True},
+        {"class": "foot", "title": "other", "pid": 20, "at": [0, 0], "size": [100, 100],
+         "workspace": {"id": 7}, "mapped": True},  # not on a visible workspace
+    ]
+    monkeypatch.setattr(d, "_hyprctl_json", lambda args: monitors if args[0] == "monitors" else clients)
+    monkeypatch.setattr(d, "_process_tree", lambda: ({10: [11], 11: [12]}, {11: "bash", 12: "hermes"}))
+    assert d.window_list(1280, 720) == ['foot "javipas@omarchy:~", running hermes, center 959 371']
+    assert d.window_list(1280, 720, grid=True)[0].endswith("center 749 515")

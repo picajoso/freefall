@@ -75,3 +75,79 @@ def focused_window() -> str:
         return ""
     title = " ".join(str(win.get("title", "")).split())[:80]
     return f'{win["class"]} "{title}"'
+
+
+_SHELLS = {"bash", "sh", "zsh", "fish", "dash", "nu", "sudo", "login"}
+
+
+def _process_tree() -> tuple[dict[int, list[int]], dict[int, str]]:
+    children: dict[int, list[int]] = {}
+    names: dict[int, str] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as f:
+                stat = f.read().decode(errors="replace")
+        except OSError:
+            continue
+        # comm is in parentheses and may contain spaces; ppid follows the last ')'
+        name = stat[stat.find("(") + 1:stat.rfind(")")]
+        rest = stat[stat.rfind(")") + 2:].split()
+        if len(rest) < 2:
+            continue
+        pid, ppid = int(entry), int(rest[1])
+        names[pid] = name
+        children.setdefault(ppid, []).append(pid)
+    return children, names
+
+
+def _running_in(pid: int, children: dict[int, list[int]], names: dict[int, str], limit: int = 3) -> list[str]:
+    """Programs started inside a window's process (shells skipped), nearest first."""
+    found: list[str] = []
+    queue = list(children.get(pid, []))
+    while queue and len(found) < limit:
+        p = queue.pop(0)
+        name = names.get(p, "")
+        if name and name not in _SHELLS and name not in found:
+            found.append(name)
+        queue.extend(children.get(p, []))
+    return found
+
+
+def window_list(frame_w: int, frame_h: int, grid: bool = False, max_windows: int = 12) -> list[str]:
+    """One line per window on the monitors' visible workspaces: its class,
+    title, what runs inside it (for terminals: hermes, nvim, ...) and its
+    center in screenshot coordinates (or on the 0-1000 grid). Titles are
+    app text: untrusted. Empty when hyprctl is unavailable."""
+    try:
+        monitors = _hyprctl_json(["monitors", "-j"])
+        clients = _hyprctl_json(["clients", "-j"])
+    except Exception:
+        return []
+    if not monitors:
+        return []
+    # The capture is of the first monitor (display 1): map its logical space.
+    mon = monitors[0]
+    visible = {m.get("activeWorkspace", {}).get("id") for m in monitors}
+    sx = frame_w / max(1, mon.get("width", 1) / mon.get("scale", 1))
+    sy = frame_h / max(1, mon.get("height", 1) / mon.get("scale", 1))
+    children, names = _process_tree()
+    lines = []
+    for c in clients:
+        if not c.get("mapped", True) or c.get("hidden") or c.get("workspace", {}).get("id") not in visible:
+            continue
+        (x, y), (w, h) = c.get("at", (0, 0)), c.get("size", (0, 0))
+        cx, cy = (x + w / 2 - mon.get("x", 0)) * sx, (y + h / 2 - mon.get("y", 0)) * sy
+        if not (0 <= cx < frame_w and 0 <= cy < frame_h):
+            continue
+        if grid:
+            cx, cy = cx * 1000 / frame_w, cy * 1000 / frame_h
+        title = " ".join(str(c.get("title", "")).split())[:60]
+        inside = _running_in(int(c.get("pid", 0) or 0), children, names)
+        run = f", running {' > '.join(inside)}" if inside else ""
+        float_ = ", floating" if c.get("floating") else ""
+        lines.append(f'{c.get("class", "?")} "{title}"{run}{float_}, center {round(cx)} {round(cy)}')
+        if len(lines) >= max_windows:
+            break
+    return lines

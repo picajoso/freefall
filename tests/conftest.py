@@ -14,6 +14,11 @@ def _no_real_hyprland_focus(monkeypatch):
     monkeypatch.setattr(loop, "_focused_window", no_focus)
     monkeypatch.setattr(loop, "_toggle_combos", lambda: set())
 
+    async def no_windows(*a):
+        return []
+
+    monkeypatch.setattr(loop, "_window_lines", no_windows)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_hyprland_binds(monkeypatch):

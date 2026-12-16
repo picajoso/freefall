@@ -991,13 +991,17 @@ def test_dry_run_wait_still_goes_to_the_executor():
     assert "wait_ms" not in timing.extra  # the smart wait never ran
 
 
-def test_clarify_of_a_word_outside_the_task_is_refused():
-    # The live failure: the model used clarify "Downloads" (a word it
-    # understood perfectly) because clicks did not work, and the text window
-    # waited two minutes for nobody. "Downloads" is not in the task, so the
-    # question is refused without ever reaching ask_text.
-    brain, provider, _, _ = make(['clarify "Downloads"\n', 'done "ok"\n'], max_turns=2, dry_run=False,
-                                 early_done_threshold=None)
+def test_clarify_after_an_action_is_refused():
+    # The live failure: the model clicked first and then used clarify
+    # "Downloads" (a word it understood perfectly), and the text window
+    # waited two minutes for nobody. The old word-of-the-request check did
+    # not catch it — "Downloads" WAS a word of the request — so the rule is
+    # positional instead: clarify is only allowed before the run's first
+    # mutating action. The turn-1 click flips that window closed, and the
+    # turn-2 clarify is refused without ask_text ever being called.
+    brain, provider, _, _ = make(['click 10 10\nclarify "Downloads"\n', 'done "ok"\n'],
+                                 max_turns=2, dry_run=False, early_done_threshold=None,
+                                 app_response_timeout_s=0.01)
     asked = []
 
     async def ask_text(q):
@@ -1007,17 +1011,19 @@ def test_clarify_of_a_word_outside_the_task_is_refused():
     brain.ask_text = ask_text
     events = []
     brain._log = lambda type_, **fields: events.append((type_, fields))
-    asyncio.run(brain.run("open the file manager"))
+    asyncio.run(brain.run("entra en la carpeta Downloads"))
     assert asked == []
     # The refusal reaches the model as next-turn feedback (the loop clears
     # brain.feedback once it is folded into the context).
-    assert "clarify is only for a word of the user's request" in provider.calls[1]["messages"][1].content
-    assert any(t == "clarify_refused" for t, _ in events)
+    assert "clarify is only for a misheard word, before acting" in provider.calls[1]["messages"][1].content
+    refusals = [f for t, f in events if t == "clarify_refused"]
+    assert len(refusals) == 1 and refusals[0]["reason"] == "after acting"
 
 
 def test_only_one_clarify_per_run():
-    # The first clarify (a word of the request, 'polis') is asked; the
-    # second is refused with feedback and log, ask_text called exactly once.
+    # The first clarify is asked (no action has run yet, so the window is
+    # still open); the second is refused with feedback and log, ask_text
+    # called exactly once.
     brain, provider, _, _ = make(['clarify "I heard \'el polis\'?"\n', 'clarify "Downloads"\n', 'done "ok"\n'],
                                  max_turns=3, dry_run=False, early_done_threshold=None)
     asked = []

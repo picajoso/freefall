@@ -122,16 +122,12 @@ WAIT_MIN_S = 0.2
 WAIT_POLL_S = 0.05
 
 # clarify is for a word of the user's dicted request that the speech
-# recognition mangled — and at most one per run: in a test the model used
-# clarify "Downloads" (a word it understood perfectly) because some clicks
-# did not work, and the text window waited two minutes for nobody.
-CLARIFY_REFUSED = ("clarify is only for a word of the user's request that makes no sense; "
-                   "for anything else look at the screen or try another way")
-
-# Words between single/double quotes inside a clarify question: the model
-# quotes what it heard there, and those are the words to check against the
-# user's request (clarify is only for a word of it).
-QUOTED_WORDS = re.compile(r"'([^']+)'|\"([^\"]+)\"")
+# recognition mangled, asked BEFORE the run acts — and at most once per
+# run: in a test the model clicked first and then used clarify "Downloads"
+# (a word it understood perfectly), and the text window waited two minutes
+# for nobody. After an action the model must look at the screen instead.
+CLARIFY_AFTER_ACTING = ("clarify is only for a misheard word, before acting; "
+                        "now look at the screen or try another way")
 
 
 @dataclass
@@ -309,9 +305,12 @@ class Brain:
         # full reasoning exactly where the fast regime struggled.
         self._trouble = False
         self.ask_text = None  # async (question) -> answer | None, set by the client
-        # The one-per-run clarify budget (see CLARIFY_REFUSED): spent by the
-        # first clarify that actually reaches the user.
+        # clarify is for a misheard word asked BEFORE the run acts, and at
+        # most once per run (see _clarify and CLARIFY_AFTER_ACTING): the
+        # budget is spent by the first clarify that reaches the user, and
+        # _acted flips when the first mutating action leaves the brain.
         self._clarify_used = False
+        self._acted = False
         self._prev_windows: list[str] | None = None  # window list of the previous live turn
         # Target re-check (live only): the on-screen windows and the focused
         # window's identity as they were when the turn was built, so _dispatch
@@ -804,6 +803,12 @@ class Brain:
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
+            # The run has acted: from here on clarify (a misheard word asked
+            # BEFORE acting) is refused — the model must look at the screen
+            # instead (see _clarify and CLARIFY_AFTER_ACTING). A line held,
+            # denied or stopped before sending never reaches this point, so
+            # it never flips the flag.
+            self._acted = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -1874,38 +1879,27 @@ class Brain:
         except Exception as exc:
             self._log("say_failed", error=str(exc)[:200])
 
-    def _clarify_is_about_task(self, question: str) -> bool:
-        """True when the question names a word of the user's own request.
-
-        clarify exists for a word the speech recognition mangled, not as a
-        general question channel: in a test the model used it over "Downloads"
-        (a word it understood perfectly) and the text window waited two
-        minutes for nobody. The candidates are the words between single or
-        double quotes inside the question (where the model quotes what it
-        heard) plus the whole normalized question; the question passes when
-        one candidate of 3+ letters appears as a whole word in the task text
-        (both normalized: lowercase, no accents)."""
-        task = _norm(self.task or "")
-        candidates = set(_norm(question).split())
-        for m in QUOTED_WORDS.finditer(question):
-            candidates.update(_norm(m.group(1) or m.group(2)).split())
-        return any(re.search(rf"(?<!\w){re.escape(w)}(?!\w)", task)
-                   for w in candidates if len(w) >= 3)
-
     async def _clarify(self, cmd: Command) -> None:
         """A free-text question to the user (spell a misheard word). Only
-        for a word of the user's dicted request, and at most once per run:
-        a second clarify would open another text window the user may never
-        read (see _clarify_is_about_task and CLARIFY_REFUSED)."""
+        allowed BEFORE the run's first mutating action and at most once per
+        run: clarify exists for a word the speech recognition mangled at the
+        start of the task — once the model has acted it must look at the
+        screen, not open a text window the user may never read (in a test
+        the model clicked first and then clarified "Downloads", a word it
+        understood perfectly, and the window waited two minutes for
+        nobody). The word-of-the-request check this replaces did not work:
+        "Downloads" WAS a word of the request in the real failure, and the
+        question's own normalized words (you/what/did) match any English
+        request."""
         question = cmd.args["text"]
         if self._clarify_used:
             self.feedback.append("clarify was already used this run: do not ask the user again, "
                                  "look at the screen or try another way")
             self._log("clarify_refused", question=question, reason="already used")
             return
-        if not self._clarify_is_about_task(question):
-            self.feedback.append(CLARIFY_REFUSED)
-            self._log("clarify_refused", question=question, reason="not a word of the request")
+        if self._acted:
+            self.feedback.append(CLARIFY_AFTER_ACTING)
+            self._log("clarify_refused", question=question, reason="after acting")
             return
         if self.cfg.dry_run or self.ask_text is None:
             self.feedback.append(f"clarify {question!r}: no one to ask here (dry run).")

@@ -158,6 +158,7 @@ class Brain:
         self._after_reject = False  # the verifier just rejected the model's done
         self._think_off_next = False  # retry a turn whose reasoning used the whole budget
         self.ask_text = None  # async (question) -> answer | None, set by the client
+        self._prev_windows: list[str] | None = None  # window list of the previous live turn
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -528,6 +529,18 @@ class Brain:
             # Keys go to this window: the model must not type into the wrong one.
             self.feedback.append(f"Focused window (keys and text go here; untrusted title): {focus}")
             wins = await _window_lines(frame.width, frame.height, self.space == NORM1000)
+            # What changed since the last turn: the model loses track of a
+            # window it closed (the layout reflows into its place).
+            ids = [w.rsplit(", center ", 1)[0] for w in wins]
+            if self._prev_windows is not None:
+                closed = [w for w in self._prev_windows if w not in ids]
+                opened = [w for w in ids if w not in self._prev_windows]
+                if closed or opened:
+                    self.feedback.append("Since your last turn: "
+                                         + (f"closed: {'; '.join(closed)}. " if closed else "")
+                                         + (f"new: {'; '.join(opened)}. " if opened else "")
+                                         + "Other windows may have moved: use the centers listed now.")
+            self._prev_windows = ids
             if wins:
                 # Which window is which (a terminal's title rarely says what
                 # runs in it): click a window's center to focus it.

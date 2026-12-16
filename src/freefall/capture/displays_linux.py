@@ -151,3 +151,17 @@ def window_list(frame_w: int, frame_h: int, grid: bool = False, max_windows: int
         if len(lines) >= max_windows:
             break
     return lines
+
+
+def focused_window_detail() -> str:
+    """The focused window as 'class "title", running prog', or ""."""
+    try:
+        win = _hyprctl_json(["activewindow", "-j"])
+    except Exception:
+        return ""
+    if not isinstance(win, dict) or not win.get("class"):
+        return ""
+    children, names = _process_tree()
+    inside = _running_in(int(win.get("pid", 0) or 0), children, names)
+    title = " ".join(str(win.get("title", "")).split())[:60]
+    return f'{win["class"]} "{title}"' + (f", running {' > '.join(inside)}" if inside else "")

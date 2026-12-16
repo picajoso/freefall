@@ -430,3 +430,24 @@ def test_clarify_asks_for_typed_text_and_feeds_it_back():
     asyncio.run(brain.run("Cierra la terminal donde corre el polis"))
     assert "The user clarified" in provider.calls[1]["messages"][1].content
     assert "'Hermes'" in provider.calls[1]["messages"][1].content
+
+
+def test_live_turns_report_windows_closed_since_the_last_turn(monkeypatch):
+    import freefall.brain.loop as loop
+
+    async def focus():
+        return 'foot "x"'
+
+    lists = iter([['foot "a", running hermes, center 959 371', 'foot "b", running herdr, center 162 198'],
+                  ['foot "b", running herdr, center 959 371']])
+
+    async def windows(*a):
+        return next(lists)
+
+    monkeypatch.setattr(loop, "_focused_window", focus)
+    monkeypatch.setattr(loop, "_window_lines", windows)
+    brain, provider, _, _ = make(['wait 10\n', 'done "ok"\n'], max_turns=2, dry_run=False,
+                                 early_done_threshold=None)
+    asyncio.run(brain.run("close the hermes terminal"))
+    second = provider.calls[1]["messages"][1].content
+    assert 'closed: foot "a", running hermes' in second and "center 959 371" in second

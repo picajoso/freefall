@@ -355,6 +355,21 @@ _DIALOG_TEXT = {
 }
 
 
+async def _closing_target(verdict: Verdict, lang: str) -> str:
+    """For a bind that closes the focused window: which window that is."""
+    if not sys.platform.startswith("linux") or "close" not in verdict.reason.lower():
+        return ""
+    try:
+        from ..capture.displays_linux import focused_window_detail
+
+        win = await asyncio.wait_for(asyncio.to_thread(focused_window_detail), 1.5)
+    except Exception:
+        return ""
+    if not win:
+        return ""
+    return f"\n\n{'Ventana que se cerrará' if lang == 'es' else 'Window to close'}: {win}"
+
+
 async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
     """Ask in a desktop dialog (zenity) when there is no terminal to ask in,
     e.g. a run started from a keyboard shortcut. No is the default button,
@@ -365,6 +380,7 @@ async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
     text, yes, no = _DIALOG_TEXT.get(lang, _DIALOG_TEXT["en"])
     what = cmd.args["text"] if cmd.verb == "ask" else describe_command(cmd)
     what = what if len(what) <= 300 else what[:299] + "…"
+    what += await _closing_target(verdict, lang)
     if cmd.verb == "ask":  # the agent's own question: show it as is
         text, yes = "{what}", ("Sí" if lang == "es" else "Yes")
     try:

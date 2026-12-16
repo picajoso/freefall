@@ -98,14 +98,18 @@ def step_done() -> Question:
     # The whole-task verdict ("stop"): one action having worked is not enough
     # to stop, so this never asks about a single expected effect — the
     # `effect` question below carries that, and the two travel in one call.
+    # Strict wording (MiniSkydive agent/prompts.py): check EVERY part of the
+    # task in the latest capture, and never a done when a requested change is
+    # not visible on the screen.
     return Question(
         name="step_done",
         kind="predicate",
         instructions=(
-            "Looking at the latest screenshot, is the WHOLE task complete — can "
-            "the agent stop working on it now? An individual step having worked "
-            "is not enough: the task is done only when every step the task text "
-            "asked for is visibly finished."
+            "Looking at the latest screenshot, check EVERY part of the task text one by one: "
+            "is each requested change visibly complete in this capture? Only answer true when "
+            "every part of the task can be seen finished on the screen. Never say the task is "
+            "done when a requested change is not visible: an individual step having worked, or "
+            "the agent claiming it worked, is not enough."
         ),
     )
 

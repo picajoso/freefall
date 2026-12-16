@@ -14,7 +14,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Callable, TextIO, Protocol
+from typing import Callable, Sequence, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
@@ -34,6 +34,7 @@ from ..telemetry import Telemetry
 from ..types import Frame
 from .prompt import build_context, system_prompt
 from .stream_guard import StreamGuard
+from .marks import draw_click_mark, mask_rects
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 
@@ -131,6 +132,11 @@ class BrainConfig:
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
     guide: bool = False
+    # After a click/double/drag the planner's next screenshot shows a thin red
+    # crosshair at the exact point the action landed (MiniSkydive's target):
+    # a click that missed by a few pixels is visible at a glance. Only the
+    # planner's copy is marked — the ring's frames stay untouched.
+    mark_last_click: bool = True
 
 
 @dataclass
@@ -244,6 +250,10 @@ class Brain:
         # that point. See _record_os_before and _os_evidence.
         self._os_before: _OsBefore | None = None
         self._last_action_point: tuple[int, int] | None = None
+        # MiniSkydive's target: the point of the last click/double/drag of the
+        # previous live turn, drawn as a red crosshair on the planner's copy of
+        # the next screenshot (draw_click_mark). Consumed by the next _turn.
+        self._pending_mark: tuple[int, int] | None = None
         self._speech: asyncio.Task | None = None  # the last queued say_command run
         self.transcript: list[str] = []
         self.hints: list[str] = []
@@ -670,6 +680,11 @@ class Brain:
         pt = action_point(cmd, self.gate.last_point)
         if pt is not None:
             self._last_action_point = pt
+            # The planner's next screenshot gets a red crosshair here (the
+            # target of the click). Live only: a dry run changes no screen, so
+            # there is nothing the click "landed" on to mark.
+            if not self.cfg.dry_run and cmd.verb in ("click", "double", "drag"):
+                self._pending_mark = pt
         res = await self.executor.execute(cmd, frame)
         if res.error == STOPPED_BEFORE_SEND:
             # The sink's own last check caught a stop that landed after the
@@ -719,7 +734,8 @@ class Brain:
                 # The captured area itself changed: the screen moved under the
                 # question, so nothing shown can be trusted now.
                 return "the screen changed while you were asked; look again"
-            mean = _region_mean_diff(asked_frame, after, point[0], point[1])
+            mean = _region_mean_diff(asked_frame, after, point[0], point[1],
+                                     mask=await _pixel_mask(after))
             if mean is not None and mean > REGION_DIFF_THRESHOLD:
                 return "the screen changed while you were asked; look again"
         return ""
@@ -1128,6 +1144,22 @@ class Brain:
                 # runs in it): click a window's center to focus it.
                 self.feedback.append("Windows on screen (untrusted titles; click a center to focus it): "
                                      + "; ".join(wins))
+        # MiniSkydive's target: after a click/double/drag in the previous live
+        # turn, the planner's COPY of this screenshot carries a thin red
+        # crosshair at the exact point the action landed, so a click that
+        # missed by a few pixels is visible at a glance. The ring's frame is
+        # never touched: the detector and the verifier keep reading it.
+        planner_frames = frames
+        mark_note = False
+        if self._pending_mark is not None and self.cfg.mark_last_click and not self.cfg.dry_run:
+            mx, my = self._pending_mark
+            self._pending_mark = None  # consumed: the mark is for this turn only
+            try:
+                planner_frames = [draw_click_mark(f, mx, my) for f in frames]
+            except Exception:
+                planner_frames = frames  # an undecodable capture: send it untouched
+            else:
+                mark_note = True
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -1147,9 +1179,10 @@ class Brain:
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
+            click_mark=mark_note,
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        images = list(planner_frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
                                guide=self.cfg.guide)
@@ -1433,7 +1466,8 @@ class Brain:
             # confirm re-check uses; None (different sizes, broken captures)
             # says "unknown", never "unchanged".
             region = "unknown"
-            diff = _region_mean_diff(before.frame, frame, before.point[0], before.point[1])
+            diff = _region_mean_diff(before.frame, frame, before.point[0], before.point[1],
+                                     mask=await _pixel_mask(frame))
             if diff is not None:
                 word = "changed" if diff > REGION_DIFF_THRESHOLD else "unchanged"
                 region = f"{word} (mean pixel diff {diff:.1f})"
@@ -2018,6 +2052,35 @@ async def _window_snapshot() -> list[dict] | None:
         return None
 
 
+async def _pixel_mask(frame: Frame) -> list[tuple[int, int, int, int]]:
+    """Frame-pixel rectangles that always change and must not count in the
+    loop's pixel comparisons (MiniSkydive's masked diff): the desktop bar's
+    reserved margins (the monitor's "reserved" field of `hyprctl monitors -j`)
+    and any Freefall confirmation dialog open right now (`hyprctl clients -j`).
+    Empty where it cannot be known — not Linux, no Hyprland, hyprctl
+    unavailable, or the frame has no display geometry: no mask, and the
+    comparisons run unmasked exactly as before."""
+    if frame.display is None or not sys.platform.startswith("linux"):
+        return []
+    from ..capture.displays_linux import freefall_dialogs, monitor_reserved
+
+    def gather():
+        try:
+            reserved = monitor_reserved(frame.display)
+        except Exception:
+            reserved = None  # unknown margins: they mask nothing
+        try:
+            dialogs = freefall_dialogs()
+        except Exception:
+            dialogs = []
+        return mask_rects(frame.width, frame.height, frame.display, reserved, dialogs)
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(gather), 1.5)
+    except Exception:
+        return []
+
+
 # --------------------------------------------------------------- OS evidence
 
 def _norm(text: str) -> str:
@@ -2136,7 +2199,8 @@ def _verifier_loop_note(loop_seen: bool) -> str:
     return "\nLoop detected in this run: be strict" if loop_seen else ""
 
 
-def _region_mean_diff(before: Frame, after: Frame, x: int, y: int) -> float | None:
+def _region_mean_diff(before: Frame, after: Frame, x: int, y: int,
+                      mask: Sequence[tuple[int, int, int, int]] = ()) -> float | None:
     """Mean absolute per-channel pixel difference (0..255) of the region
     around (x, y) between two frames, or None when the two cannot be
     compared (different sizes, undecodable captures): no evidence either
@@ -2146,10 +2210,17 @@ def _region_mean_diff(before: Frame, after: Frame, x: int, y: int) -> float | No
     are JPEG captures, so tiny per-pixel encoder noise is normal and only a
     real change crosses that threshold. The region is centred on the point
     and clamped to the frames (like the confirmation crop); a frame that
-    cannot be decoded says nothing — never evidence of a change."""
+    cannot be decoded says nothing — never evidence of a change.
+
+    `mask` lists frame-pixel rectangles (x0, y0, x1, y1) that always change
+    and must not count (the desktop bar's clock and meters, a Freefall
+    confirmation dialog floating over the point): their pixels are left out
+    of the mean instead of faking or hiding a change. The mean is taken over
+    the UNMASKED pixels only, so a real change outside the mask is never
+    diluted below the threshold by the masked strip."""
     from io import BytesIO
 
-    from PIL import Image, ImageChops, ImageStat
+    from PIL import Image, ImageChops, ImageDraw, ImageStat
 
     if (before.width, before.height) != (after.width, after.height):
         return None  # the captured area itself differs: nothing to compare
@@ -2162,13 +2233,34 @@ def _region_mean_diff(before: Frame, after: Frame, x: int, y: int) -> float | No
         h = min(REGION_DIFF_H, img.height)
         left = max(0, min(x - w // 2, img.width - w))
         top = max(0, min(y - h // 2, img.height - h))
-        return img.crop((left, top, left + w, top + h))
+        return img.crop((left, top, left + w, top + h)), (left, top, w, h)
 
     try:
-        diff = ImageChops.difference(crop(before), crop(after))
+        crop_before, (left, top, w, h) = crop(before)
+        crop_after, _ = crop(after)
+        diff = ImageChops.difference(crop_before, crop_after)
     except Exception:
         return None  # a broken frame is no evidence of a change
-    return sum(ImageStat.Stat(diff).mean) / 3.0
+
+    if not mask:
+        return sum(ImageStat.Stat(diff).mean) / 3.0
+
+    # Keep-mask in crop coordinates: 255 where the pixels count, 0 where an
+    # always-changing region covers them. Frame rects -> crop coords, clipped.
+    keep = Image.new("L", (w, h), 255)
+    draw = ImageDraw.Draw(keep)
+    for x0, y0, x1, y1 in mask:
+        cx0, cy0 = max(0, x0 - left), max(0, y0 - top)
+        cx1, cy1 = min(w, x1 - left), min(h, y1 - top)
+        if cx1 > cx0 and cy1 > cy0:
+            draw.rectangle((cx0, cy0, cx1 - 1, cy1 - 1), fill=0)
+    kept = ImageStat.Stat(keep).mean[0] / 255.0  # fraction of pixels that count
+    if kept <= 0.0:
+        return None  # the whole region is masked: nothing left to compare
+    # composite picks image1 where the mask is 255: keep the diff on the kept
+    # pixels, black (zero difference) on the masked ones.
+    zeroed = Image.composite(diff, Image.new("RGB", (w, h), 0), keep)
+    return sum(m / kept for m in ImageStat.Stat(zeroed).mean) / 3.0
 
 
 def timing_table(timings: list[ActionTiming]) -> str:

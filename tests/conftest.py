@@ -29,6 +29,11 @@ def _no_real_hyprland_focus(monkeypatch):
 
     monkeypatch.setattr(loop, "_window_addresses", no_addresses)
 
+    async def no_pixel_mask(frame):
+        return []  # no bar/dialog mask: the loop's pixel comparisons run unmasked
+
+    monkeypatch.setattr(loop, "_pixel_mask", no_pixel_mask)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_hyprland_binds(monkeypatch):

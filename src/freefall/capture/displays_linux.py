@@ -232,6 +232,54 @@ def _running_in(pid: int, children: dict[int, list[int]], names: dict[int, str],
     return found
 
 
+# AI agents and agent multiplexers whose terminal is the user's own console:
+# keys typed into such a window reach the agent as user messages, never a
+# shell (the live failure brain/loop.py's agent_console guard exists for: the
+# model typed mkdir into the foot terminal where herdr and Claude Code run,
+# and Claude received it as a chat message). A window whose process tree
+# contains one of these is protected — Freefall opens a NEW terminal instead.
+PROTECTED_PROGRAMS = {"claude", "herdr", "opencode", "codex", "hermes", "aider"}
+
+# is_agent_console's walk limits. A terminal's tree is shallow (window ->
+# shell -> agent -> tool), and the caps keep a runaway descendant tree from
+# stalling the live loop, which asks this on every type/return line.
+_AGENT_CONSOLE_DEPTH = 8
+_AGENT_CONSOLE_PROCS = 200
+
+
+def is_agent_console(pid: int) -> bool:
+    """Whether the process of a window (the "pid" of hyprctl clients /
+    activewindow) has an AI agent or agent multiplexer among its DESCENDANTS:
+    the window is then the user's agent console and typing into it reaches
+    the agent, not a shell. Only descendants count — the window process
+    itself (foot, alacritty, ...) is the terminal; the agent runs inside it.
+    Reuses _process_tree() (the same /proc walk window_list's "running prog"
+    uses); any read error answers False, because the guard must never hold
+    typing just because /proc could not be read."""
+    if pid <= 0:
+        return False
+    try:
+        children, names = _process_tree()
+    except Exception:
+        return False  # /proc unreadable: unknown is never "protected"
+    frontier = [pid]
+    seen = 0
+    for _ in range(_AGENT_CONSOLE_DEPTH):
+        nxt: list[int] = []
+        for p in frontier:
+            for child in children.get(p, ()):
+                seen += 1
+                if seen > _AGENT_CONSOLE_PROCS:
+                    return False  # too big a tree: stop looking, never block
+                if names.get(child) in PROTECTED_PROGRAMS:
+                    return True
+                nxt.append(child)
+        if not nxt:
+            return False
+        frontier = nxt
+    return False
+
+
 def window_list(frame_w: int, frame_h: int, grid: bool = False, max_windows: int = 12) -> list[str]:
     """One line per window on the monitors' visible workspaces: its class,
     title, what runs inside it (for terminals: hermes, nvim, ...) and its

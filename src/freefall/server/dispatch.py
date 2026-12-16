@@ -248,8 +248,8 @@ class SessionBrain(Brain):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
-    async def _turn(self, turn):
-        result = await super()._turn(turn)
+    async def _turn(self, turn, early=None):
+        result = await super()._turn(turn, early)
         await self.report_updates()
         return result
 

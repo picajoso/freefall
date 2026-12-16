@@ -780,3 +780,105 @@ def test_a_slow_launcher_press_is_not_held_on_the_repeat(monkeypatch):
     assert not any("held: no visible effect" in c for c in brain.confirmed)
     # The key went down on both turns: the second press was not held.
     assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "return") == 2
+
+
+# --------------------------------------------------------------- expect/effect (TAREA 1)
+#
+# The planner declares what its mutating actions should make visible with an
+# `expect "..."` line. The loop then checks that claim two ways: as information
+# at the start of the next turn (live only), and as a gate on a done that the
+# same turn wrote. These tests drive both with the scripted FakeDecider.
+
+def test_expect_is_not_an_action_and_survives_dry_run():
+    # `expect` mutates nothing and is allowed in dry-run: it is a claim about
+    # the turn's actions, not a command to the machine. The gate does not risk
+    # check it (it is not a CHECK_VERB) and the executor posts nothing for it.
+    from freefall.commands import MUTATING, parse_line
+
+    cmd = parse_line('expect "a terminal window is open and focused"')
+    assert cmd.verb == "expect" and cmd.args["text"] == "a terminal window is open and focused"
+    assert "expect" not in MUTATING
+    # Dry-run accepts it and the run still completes.
+    brain, provider, backend, _ = make(['expect "the button turns blue"\n', 'done "x"\n'])
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "done"
+    # It is never an OS action: the dry-run backend posted no mouse/key events.
+    assert not any(e.kind in ("mouse_down", "key_down", "unicode") for e in backend.posted)
+
+
+def test_expect_feedback_observed_and_not_observed_next_turn():
+    # Live mode only: the start of the turn after an `expect` asks the decider
+    # whether the effect is on the current capture and reports it as info. The
+    # verdict travels in the next turn's context (feedback is consumed there).
+    scripts = ['click 10 10\nexpect "the button is highlighted"\n', 'done "x"\n']
+
+    decider = FakeDecider({"risk": 0, "step_done": 0.9, "effect": 0.9})
+    brain, provider, backend, _ = make(scripts, decider=decider, early_done_threshold=None)
+    brain.cfg.dry_run = False
+    asyncio.run(brain.run("t"))
+    ctx2 = provider.calls[1]["messages"][1].content
+    assert 'Expected effect "the button is highlighted": observed (p=0.90)' in ctx2
+
+    decider = FakeDecider({"risk": 0, "step_done": 0.9, "effect": 0.1})
+    brain, provider, backend, _ = make(scripts, decider=decider, early_done_threshold=None)
+    brain.cfg.dry_run = False
+    asyncio.run(brain.run("t"))
+    ctx2 = provider.calls[1]["messages"][1].content
+    assert (
+        'Expected effect "the button is highlighted": NOT observed (p=0.10): look again before going on'
+        in ctx2
+    )
+
+
+def test_done_rejected_by_low_stop_even_when_the_effect_is_observed():
+    # stop below the threshold fails the done even though the effect is visible;
+    # the rejection names the check that failed.
+    scripts = ['click 10 10\nexpect "the button is highlighted"\ndone "x"\n']
+    decider = FakeDecider({"risk": 0, "step_done": 0.1, "effect": 0.9})
+    brain, provider, backend, _ = make(scripts, decider=decider, max_turns=1, early_done_threshold=None)
+    brain.cfg.dry_run = False
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "unverified"
+    assert "step_done p=0.10" in result.error
+    assert "effect p=" not in result.error  # only the stop check failed
+
+
+def test_done_rejected_by_low_effect_even_when_the_task_is_complete():
+    # The whole task looks finished but the expected effect is not visible: the
+    # done is refused and the rejection names the effect check.
+    scripts = ['click 10 10\nexpect "the button is highlighted"\ndone "x"\n']
+    decider = FakeDecider({"risk": 0, "step_done": 0.9, "effect": 0.1})
+    brain, provider, backend, _ = make(scripts, decider=decider, max_turns=1, early_done_threshold=None)
+    brain.cfg.dry_run = False
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "unverified"
+    assert "effect p=0.10" in result.error
+    assert "step_done p=" not in result.error  # only the effect check failed
+
+
+def test_done_without_expect_is_verified_by_stop_alone():
+    # No expect line: step_done alone decides, exactly as before this feature.
+    scripts = ['click 10 10\ndone "x"\n']
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    brain, provider, backend, _ = make(scripts, decider=decider, early_done_threshold=None)
+    brain.cfg.dry_run = False
+    result = asyncio.run(brain.run("t"))
+    assert result.status == "done" and result.summary == "x"
+    # The effect question still travels with step_done in one call (asked about
+    # the done summary), but with no expect there is nothing to enforce and no
+    # next-turn check ever runs.
+    done_calls = [c for c in decider.calls if "step_done" in c["questions"] and "effect" in c["questions"]]
+    assert done_calls, "done verification must ask step_done and effect in ONE call"
+    assert not any("Expected effect" in c["messages"][1].content for c in provider.calls), (
+        "no expect line: no effect feedback may reach the planner"
+    )
+
+
+def test_prompt_tells_the_planner_to_write_expect_after_acting():
+    # The planner is instructed to declare the observable effect of its
+    # screen-changing commands, and that a done without it is rejected.
+    from freefall.brain.prompt import system_prompt
+
+    text = system_prompt()
+    assert 'expect "observable effect"' in text
+    assert "never write done after actions you did not describe with expect" in text

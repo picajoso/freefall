@@ -24,6 +24,7 @@ __all__ = [
     "addressed_to_agent",
     "target",
     "step_done",
+    "effect",
     "risk",
     "needs_replan",
 ]
@@ -65,7 +66,7 @@ class Decider(Protocol):
     ) -> list[Answer]: ...
 
 
-# The five standard questions. Builders keep wording in one place
+# The standard questions. Builders keep wording in one place
 # so every backend sees identical instructions.
 
 
@@ -94,12 +95,32 @@ def target(options: list[str]) -> Question:
 
 
 def step_done() -> Question:
+    # The whole-task verdict ("stop"): one action having worked is not enough
+    # to stop, so this never asks about a single expected effect — the
+    # `effect` question below carries that, and the two travel in one call.
     return Question(
         name="step_done",
         kind="predicate",
         instructions=(
-            "Looking at the latest screenshot, has the expected effect described in the "
-            "text happened?"
+            "Looking at the latest screenshot, is the WHOLE task complete — can "
+            "the agent stop working on it now? An individual step having worked "
+            "is not enough: the task is done only when every step the task text "
+            "asked for is visibly finished."
+        ),
+    )
+
+
+def effect(expected: str) -> Question:
+    # The effect of the agent's last mutating actions, declared by the planner
+    # itself with an `expect "..."` line (DeskDive's expected_effect): asked
+    # together with step_done in one call, because an action can succeed while
+    # the larger task still needs more steps.
+    return Question(
+        name="effect",
+        kind="predicate",
+        instructions=(
+            "Looking at the latest screenshot, is the expected observable effect "
+            f"visible? Expected effect: {expected!r}"
         ),
     )
 

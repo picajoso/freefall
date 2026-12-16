@@ -63,7 +63,9 @@ class BrainConfig:
     app_launch_timeout_s: float = LAUNCH_RESPONSE_TIMEOUT_S
     dry_run: bool = True
     verify_done: bool = True
-    done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
+    # stop (and, with an expect line, effect) verdict below this: keep going,
+    # or report unverified.
+    done_threshold: float = 0.5
     # After a turn that acted but did not say done, ask step_done about the
     # whole task while the next planner turn starts; at or above this the task
     # ends verified and that turn's commands never run. None disables it.
@@ -92,7 +94,7 @@ class RunResult:
     commands: int = 0
     timings: list[ActionTiming] = field(default_factory=list)
     error: str | None = None
-    verified_p: float | None = None  # step_done probability when the model said done
+    verified_p: float | None = None  # step_done (stop) probability when the model said done
 
 
 class Printer:
@@ -197,6 +199,13 @@ class Brain:
         self._no_effect: dict[str, tuple[str, float]] = {}
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        # The planner's `expect "..."` claim about its mutating actions: the
+        # one written in the turn being dispatched (_turn_expect), and the one
+        # of the last completed turn (_expect). The latter is checked against
+        # the live capture at the next turn's start, and gates a done written
+        # in that same turn (step_done alone judges the whole task).
+        self._turn_expect: str | None = None
+        self._expect: str | None = None
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -444,6 +453,11 @@ class Brain:
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
             self._done_summary = cmd.args["text"] or "done"
+        elif cmd.verb == "expect":
+            # Not an action and not gated: the model's claim about what the
+            # mutating commands above this line should have made visible. The
+            # last expect of a turn wins; it is checked next turn and at done.
+            self._turn_expect = cmd.args["text"]
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
@@ -750,19 +764,61 @@ class Brain:
             )
             self._log("no_visible_effect", lines=lines)
 
+    async def _check_expect_effect(self, frame: Frame, early: asyncio.Task | None = None) -> None:
+        """Live, at the start of a turn: ask the decider whether the previous
+        turn's expected effect (its `expect "..."` line) is observable on the
+        current capture, and feed the verdict back as information — it never
+        holds a command, it only tells the planner to look again before going
+        on. When the overlapped early step_done is already running it asked
+        this same question on this same frame, so its answer is reused instead
+        of a second decide call (any other question asked at this point of the
+        loop would join the same call). A missing verdict (decider down, or no
+        answer for `effect`) says nothing rather than guessing."""
+        if self.cfg.dry_run or self.cfg.guide or not self._expect:
+            return
+        p: float | None = None
+        if early is not None:
+            try:
+                answers = await early
+            except Exception:
+                answers = None
+            if answers:
+                by_name = {a.name: a for a in answers}
+                p = by_name["effect"].probability if "effect" in by_name else None
+        else:
+            answers = await self._decide([dq.effect(self._expect)], text=f"Task: {self.task}", images=[frame])
+            if answers:
+                p = answers[0].probability
+        if p is None:
+            return
+        if p >= 0.5:
+            self.feedback.append(f'Expected effect "{self._expect}": observed (p={p:.2f})')
+        else:
+            self.feedback.append(
+                f'Expected effect "{self._expect}": NOT observed (p={p:.2f}): look again before going on'
+            )
+        self._log("effect_check", expected=self._expect, p=round(p, 3), observed=p >= 0.5)
+
     # ------------------------------------------------------------------- turn
-    async def _turn(self, turn: int) -> tuple[int, bool]:
-        """Run one planner turn. Returns (#commands, stopped_early)."""
+    async def _turn(self, turn: int, early: asyncio.Task | None = None) -> tuple[int, bool]:
+        """Run one planner turn. `early` is the overlapped early step_done task
+        (live mode, previous turn mutated), which _run may still use to end the
+        task; this turn reuses its effect verdict if it asked one.
+        Returns (#commands, stopped_early)."""
         # Before the context is built: last turn's actions with no visible
         # effect are reported and remembered (live mode only).
         await self._resolve_no_effect()
         frames = self.ring.latest(self.cfg.frames_per_turn)
         frame = frames[-1]
+        # Last turn's expect vs this capture (live only, informational): the
+        # decide call starts here so the element-table wait overlaps it.
+        expect_task = asyncio.ensure_future(self._check_expect_effect(frame, early))
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
         table = self.table
+        await expect_task
         request_t = self.clock.now()
         obs_t = max(frame.t, frame.meta.get("verified_t", frame.t))
         # feedback clock: this request includes the frames that showed earlier effects
@@ -1177,36 +1233,67 @@ class Brain:
             return "\nFocused window now: none (no window has the keyboard focus)"
         return f"\nFocused window now (untrusted title): {focus}"
 
-    async def _early_done(self) -> float | None:
-        """step_done about the whole task on the settled frame."""
+    async def _early_done(self) -> tuple[float | None, float | None]:
+        """step_done about the whole task on the settled frame, plus (when the
+        last turn wrote one) whether its expected effect is observable: one
+        decide call, two questions. Returns (stop_p, effect_p); either is None
+        when the decider gave no verdict for it."""
         frame = self.ring.newest()
         if frame is None:
-            return None
+            return None, None
+        # The effect question needs a claim to check: the last turn's expect.
+        # With none there is nothing to verify beyond the whole task, so the
+        # call stays the single step_done question it always was.
+        questions = [dq.step_done()]
+        if self._expect:
+            questions.append(dq.effect(self._expect))
         answers = await self._decide(
-            [dq.step_done()],
+            questions,
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
             + await self._app_state(frame) + await self._focus_state(),
             images=[frame],
         )
-        if not answers or answers[0].probability is None:
-            return None
-        self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
-        return answers[0].probability
+        if not answers:
+            return None, None
+        by_name = {a.name: a for a in answers}
+        stop_p = by_name["step_done"].probability if "step_done" in by_name else None
+        effect_p = by_name["effect"].probability if "effect" in by_name else None
+        if stop_p is not None:
+            self.print(
+                f"early step_done p={stop_p:.2f}"
+                + (f", effect p={effect_p:.2f}" if effect_p is not None else "")
+                + f" ({answers[0].latency_ms:.0f} ms)"
+            )
+        return stop_p, effect_p
 
-    async def _verify_done(self, summary: str) -> float | None:
+    async def _verify_done(self, summary: str) -> tuple[float | None, float | None]:
+        """One decide call, two questions: whether the WHOLE task is complete
+        (step_done) and whether the last turn's expected effect is observable
+        (effect — the model's `expect` line when it wrote one, otherwise the
+        done summary, which is only reported, never enforced). Returns
+        (stop_p, effect_p); a decider that answers fewer questions leaves the
+        missing one None and that part is not enforced."""
         await self._settle()  # the done turn may have acted: judge the frame that shows it
         frame = self.ring.newest()
         if frame is None:
-            return None
+            return None, None
         answers = await self._decide(
-            [dq.step_done()], text=f"Task: {self.task}\nExpected effect: {summary}" + await self._app_state(frame) + await self._focus_state(),
+            [dq.step_done(), dq.effect(self._expect or summary)],
+            text=f"Task: {self.task}" + await self._app_state(frame) + await self._focus_state(),
             images=[frame],
         )
-        if not answers or answers[0].probability is None:
-            return None
-        p = answers[0].probability
-        self.print(f"step_done p={p:.2f} ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)")
-        return p
+        if not answers:
+            return None, None
+        by_name = {a.name: a for a in answers}
+        stop_p = by_name["step_done"].probability if "step_done" in by_name else None
+        effect_p = by_name["effect"].probability if "effect" in by_name else None
+        if stop_p is not None:
+            self.print(
+                f"step_done p={stop_p:.2f}"
+                + (f", effect p={effect_p:.2f}" if effect_p is not None else "")
+                + f" ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)"
+            )
+        return stop_p, effect_p
 
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
@@ -1325,21 +1412,30 @@ class Brain:
                 early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
             self._inspected = self._showed = False
-            turn_task = asyncio.create_task(self._turn(turn))
+            turn_task = asyncio.create_task(self._turn(turn, early))
             if early is not None:
                 try:
-                    p = await early
+                    stop_p, effect_p = await early
                 except BaseException:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                # The early done must pass both checks when the last turn
+                # claimed an effect: the whole task complete AND that effect
+                # visible on the frame. A missing effect verdict is no reason
+                # to doubt the stop one (use the answer that came back).
+                effect_ok = effect_p is None or effect_p >= self.cfg.early_done_threshold
+                if (
+                    stop_p is not None
+                    and stop_p >= self.cfg.early_done_threshold
+                    and (not self._expect or effect_ok)
+                ):
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
-                    self._log("early_done", turn=turn, p=p)
-                    result.status, result.verified_p = "done", p
-                    result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
+                    self._log("early_done", turn=turn, p=stop_p, effect_p=effect_p)
+                    result.status, result.verified_p = "done", stop_p
+                    result.summary = f"verified complete by step_done (p={stop_p:.2f}) without another planner turn"
                     turn -= 1  # that planner turn was abandoned before it acted
                     break
                 self._hold.set()
@@ -1347,6 +1443,10 @@ class Brain:
             try:
                 n, stopped = await turn_task
                 self._after_reject = False  # only the turn right after a rejected done
+                # The turn's expect line becomes "the last turn's expect": the
+                # next turn's start checks it against the live capture, and a
+                # done written in this same turn is verified against it.
+                self._expect, self._turn_expect = self._turn_expect, None
             except Exception as exc:
                 if "max_tokens budget" in str(exc) and not self._think_off_next and turn < self.cfg.max_turns:
                     # The model reasoned until the budget ran out and wrote no
@@ -1374,18 +1474,32 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
-                p = await self._verify_done(summary) if self.cfg.verify_done else None
-                result.verified_p = p
-                if self.cfg.verify_done and not self.cfg.dry_run and p is None:
+                expected = self._expect  # this turn's expect line, if it wrote one
+                thr = self.cfg.done_threshold
+                stop_p, effect_p = await self._verify_done(summary) if self.cfg.verify_done else (None, None)
+                result.verified_p = stop_p
+                stop_bad = stop_p is not None and stop_p < thr
+                # The effect gates the done only when the model claimed one
+                # with an expect line; without it, step_done alone decides,
+                # as before. A missing effect verdict is not enforced either.
+                effect_bad = expected is not None and effect_p is not None and effect_p < thr
+                if self.cfg.verify_done and not self.cfg.dry_run and stop_p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but step_done returned no verdict"
                     break
-                if p is not None and p < self.cfg.done_threshold:
+                if stop_bad or effect_bad:
+                    # Name the check that failed, so the model knows what to fix.
+                    reasons = []
+                    if stop_bad:
+                        reasons.append(f"step_done p={stop_p:.2f} < {thr} (the whole task does not look complete)")
+                    if effect_bad:
+                        reasons.append(f'effect p={effect_p:.2f} < {thr} (the expected effect "{expected}" is not visible)')
+                    joined = "; ".join(reasons)
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
-                        self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
+                        self.print(f"not done yet: {joined}, continuing")
                         self.feedback.append(
-                            f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."
+                            f"Verifier thinks the task is not done yet: {joined}. Check the screen and continue."
                             + (f" Toggles you already pressed (pressing again undoes them): "
                                f"{', '.join(dict.fromkeys(self._toggles_pressed))}." if self._toggles_pressed else "")
                         )
@@ -1395,10 +1509,7 @@ class Brain:
                     why = "dry-run: the screen never changes" if self.cfg.dry_run else "no turns left"
                     result.status = "unverified"
                     result.summary = summary
-                    result.error = (
-                        f"model said done but step_done p={p:.2f} < {self.cfg.done_threshold} "
-                        f"(the latest screenshot does not show the claimed effect; {why})"
-                    )
+                    result.error = f"model said done but {joined}; {why}"
                     break
                 result.status, result.summary = "done", summary
                 break

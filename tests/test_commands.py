@@ -44,6 +44,19 @@ def test_basic_verbs():
     assert cmd("task done 3").args == {"op": "done", "id": 3}
 
 
+def test_expect_requires_a_non_empty_effect_string():
+    # `expect` is the planner's claim about what its actions should make
+    # visible; an empty or missing effect says nothing, so it is rejected.
+    assert cmd('expect "a terminal window is open and focused"').args == {
+        "text": "a terminal window is open and focused"
+    }
+    for line in ("expect", 'expect ""', "expect ''", "expect   "):
+        p = parse_line(line)
+        assert isinstance(p, Rejected) and "expect" in p.reason, line
+    # The cap keeps the claim short like the other string verbs.
+    assert isinstance(parse_line('expect "' + "x" * 5000 + '"'), Rejected)
+
+
 def test_lenient_forms():
     assert cmd("- click 10, 20").args["x"] == 10
     assert cmd("1. click(10, 20)").args["y"] == 20

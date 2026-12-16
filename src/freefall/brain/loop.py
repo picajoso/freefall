@@ -932,6 +932,63 @@ class Brain:
                 self.print(f"released held input: {' '.join(e.describe() for e in released)}")
             raise
 
+    async def raw(self, lines: list[str], task: str | None = None) -> RunResult:
+        """Run already-written command lines with no model call (instant
+        commands, src/freefall/instant.py): the same safety gate, executor and
+        dry-run/live mode as lines the model wrote. Held keys and buttons are
+        released however it ends, including a cancel or an unexpected error."""
+        try:
+            return await self._raw(lines, task)
+        except BaseException:
+            for w in self._watchers:
+                w.cancel()
+            self._watchers = []
+            released = self.executor.release_all()
+            if released:
+                self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+            raise
+
+    async def _raw(self, lines: list[str], task: str | None = None) -> RunResult:
+        self.task = task or "Direct commands"
+        frame = self.ring.newest() or await self.ring.wait_first(timeout=5.0)
+        if frame is None:
+            return RunResult("error", error="no frames captured (Screen Recording permission?)")
+        commands = [parse_line(line, width=frame.width, height=frame.height) for line in lines]
+        if any(not isinstance(c, Command) or "\n" in line or "\r" in line for c, line in zip(commands, lines)):
+            return RunResult("error", error="invalid command batch")
+        start = self.clock.now()
+        result = RunResult("done", turns=1)
+        for i, (line, cmd) in enumerate(zip(lines, commands), 1):
+            if self.killswitch.stopped or self.interrupted.is_set():
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            now = self.clock.now()
+            timing = ActionTiming(turn=1, index=i, command=cmd.raw, frame_t=frame.t,
+                                  request_t=start, headers_t=now, line_start_t=now, line_done_t=now)
+            self.print(f"cmd instant.{i}  {cmd.raw}")
+            await self._dispatch(cmd, timing, frame)
+            result.commands += 1
+            if not any(t is timing for t in self.timings):
+                # _dispatch skips a line once interrupted or stopped: nothing ran.
+                result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+                break
+            if timing.extra.get("verdict") == "deny":
+                result.status, result.error = "stopped", "denied by the safety gate"
+                break
+            error = timing.extra.get("error")
+            if error:
+                result.status, result.error = "error", str(error)
+                break
+        result.timings = self.timings
+        for t in self.timings:
+            self._log("timing", **t.to_dict())
+        self._log("run_done", status=result.status, summary=result.summary, turns=result.turns,
+                  commands=result.commands, error=result.error)
+        released = self.executor.release_all()
+        if released:
+            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+        return result
+
     async def _run(self, task: str) -> RunResult:
         self.task = task
         start = self.clock.now()

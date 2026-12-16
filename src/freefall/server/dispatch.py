@@ -2,11 +2,12 @@
 
 import uuid
 from io import BytesIO
+from typing import Callable
 
 from PIL import Image
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import Brain
+from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..safety.gate import SafetyGate
@@ -123,6 +124,12 @@ def scripted(spec: str | None) -> bool:
 
 
 class WireSink(Executor):
+    # The session wires this to the brain's stop check (``sink.stopping =
+    # brain._stopping``) so the sink re-checks the brake right before a line
+    # leaves. Defaults to never stopping: a sink built without a brain (tests,
+    # a scripted dry-run) behaves exactly as before.
+    stopping: Callable[[], bool] = staticmethod(lambda: False)
+
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
         self.s = session
@@ -167,6 +174,12 @@ class WireSink(Executor):
             # The client resolves #N in this table and re-reads the element.
             item["element"] = dict(table=cmd.args["table"], n=cmd.args["el"])
         await s.label("Working")
+        if self.stopping():
+            # The brain re-checked the brake before calling the sink, but this
+            # label round-trip is the sink's last await before the line leaves:
+            # a stop that landed here must not send. Marked stopped-before-send
+            # (not a failure) so the brain records a skip, not a denied line.
+            return ExecResult(cmd, error=STOPPED_BEFORE_SEND)
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
         if not reply or reply.get("ok") is not True:
             return ExecResult(
@@ -189,7 +202,7 @@ class SessionBrain(Brain):
             # command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment)
         s = self.executor.s
-        if self.interrupted.is_set() or self.killswitch.stopped:
+        if self._stopping():
             if assessment:
                 assessment.cancel()
             return

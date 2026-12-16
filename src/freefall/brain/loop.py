@@ -377,7 +377,25 @@ class Brain:
                     self._finish_timing(timing)
                     return
         if not self.cfg.dry_run and _types_or_submits(cmd):
-            wrong = await self._wrong_focus()
+            focus = await _focused_window()
+            if focus is not None and not focus:
+                # Hyprland is up and no window has the keyboard focus (an
+                # empty workspace): typed text and a bare Enter would go
+                # nowhere. Hold the line and say so; "unknown" (None) never
+                # blocks, or every line would be held where Hyprland is absent.
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (held: no window has the focus)")
+                self.feedback.append(
+                    f"{cmd.as_written} NOT run: no window has the keyboard focus (the workspace is empty "
+                    "or nothing is focused). Open or focus the app first, then type.")
+                self.print(f"  HELD {cmd.raw}: no window has the focus")
+                self._log("no_focus", line=cmd.raw)
+                self._finish_timing(timing)
+                return
+            wrong = self._wrong_focus(focus)
             if wrong:
                 if assessment is not None:
                     assessment.cancel()
@@ -752,7 +770,16 @@ class Brain:
             if t.app_response_t is not None and t.feedback_t is None and t.extra.get("app_frame_seq", 1 << 30) <= frame.seq:
                 t.feedback_t = request_t
         cursor_px = self._cursor_px(frame)
-        focus = "" if self.cfg.dry_run else await _focused_window()
+        # None = the focus is unknown (dry run, not Linux, hyprctl failed):
+        # say nothing. "" = Hyprland answered and no window has the keyboard
+        # focus: the model must know before it acts, or typed text and Enter
+        # would go nowhere (the live failure this guards).
+        focus = None if self.cfg.dry_run else await _focused_window()
+        if focus is not None and not focus:
+            self.feedback.append(
+                "Focused window: none. No window has the keyboard focus (the workspace is empty or "
+                "nothing is focused): typed text and Enter would go nowhere. Open or focus an app first."
+            )
         if focus:
             # Keys go to this window: the model must not type into the wrong one.
             self.feedback.append(f"Focused window (keys and text go here; untrusted title): {focus}")
@@ -1117,11 +1144,12 @@ class Brain:
         self.confirmed.append(f"clarify {question!r} -> {answer!r}")
         self._log("clarify", question=question, answer=answer)
 
-    async def _wrong_focus(self) -> str:
+    def _wrong_focus(self, focus: str | None) -> str:
         """Linux: if the task names one app and another window has the focus,
-        why typing now would go astray; "" when it looks fine or is unknown."""
+        why typing now would go astray. "" when it looks fine, the focus is
+        unknown (None — never block on a guess), or no window has the focus
+        ("": _dispatch holds that case as no_focus before calling this)."""
         want = _task_app(self.task)
-        focus = await _focused_window()
         if not focus:
             return ""
         cls = focus.split(" ", 1)[0].lower()
@@ -1138,8 +1166,16 @@ class Brain:
                 f"(click inside its window or open it from the launcher), then type.")
 
     async def _focus_state(self) -> str:
-        focus = "" if self.cfg.dry_run else await _focused_window()
-        return f"\nFocused window now (untrusted title): {focus}" if focus else ""
+        """The focused window for a step_done question. None (unknown, or dry
+        run) says nothing; "" (Hyprland answered, nothing focused) says so
+        explicitly, so the verifier does not judge a screen the keys never
+        reached."""
+        focus = None if self.cfg.dry_run else await _focused_window()
+        if focus is None:
+            return ""
+        if not focus:
+            return "\nFocused window now: none (no window has the keyboard focus)"
+        return f"\nFocused window now (untrusted title): {focus}"
 
     async def _early_done(self) -> float | None:
         """step_done about the whole task on the settled frame."""
@@ -1435,16 +1471,20 @@ async def _window_addresses() -> frozenset[str] | None:
         return None
 
 
-async def _focused_window() -> str:
-    """Linux/Hyprland: the focused window, from hyprctl; "" elsewhere."""
+async def _focused_window() -> str | None:
+    """Linux/Hyprland: the focused window ('class "title"'), "" when Hyprland
+    answers and no window has the keyboard focus (an empty workspace), None
+    when the focus cannot be known (not Linux, hyprctl unavailable or failed).
+    Callers must tell the three apart: blocking typing on "unknown" would hold
+    every line on a machine without Hyprland."""
     if not sys.platform.startswith("linux"):
-        return ""
+        return None
     from ..capture.displays_linux import focused_window
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(focused_window), 1.0)
     except Exception:
-        return ""
+        return None
 
 
 _TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")

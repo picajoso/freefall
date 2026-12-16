@@ -8,10 +8,10 @@ def _no_real_hyprland_focus(monkeypatch):
     developer's desktop. Tests that need them patch these themselves."""
     import freefall.brain.loop as loop
 
-    async def no_focus():
-        return ""
+    async def unknown_focus():
+        return None  # focus unknown (the API's "no lo sé"): never blocks typing
 
-    monkeypatch.setattr(loop, "_focused_window", no_focus)
+    monkeypatch.setattr(loop, "_focused_window", unknown_focus)
     monkeypatch.setattr(loop, "_toggle_combos", lambda: set())
 
     async def no_windows(*a):

@@ -216,6 +216,7 @@ def build_context(
     elements: list[str] | None = None,
     elements_truncated: bool = False,
     guide: bool = False,
+    click_mark: bool = False,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -234,6 +235,11 @@ def build_context(
     if grid:
         screen += "; write every X Y on the 0-1000 grid"
     lines.append(screen)
+    if click_mark:
+        # The planner's screenshot carries a red crosshair at the last click's
+        # point (brain/loop.py draws it on its own copy); say what it is so the
+        # model reads it as the previous action's landing spot, not a target.
+        lines.append("The red crosshair marks where your last click landed.")
     if cursor_px is not None:
         cx, cy = cursor_px
         if grid:

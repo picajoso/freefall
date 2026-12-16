@@ -196,6 +196,54 @@ def window_list(frame_w: int, frame_h: int, grid: bool = False, max_windows: int
     return lines
 
 
+def monitor_reserved(display: DisplayGeometry) -> tuple[int, int, int, int] | None:
+    """The monitor's reserved margins [left, top, right, bottom] in logical px
+    (the "reserved" field of `hyprctl monitors -j`): the strips the desktop
+    bar keeps for itself, which tiled windows never cover. The loop's pixel
+    comparisons mask them out (brain/marks.py mask_rects): the bar's clock
+    ticks every second and is never the action's effect. None when hyprctl is
+    unavailable or the monitor is not listed; callers treat that as "unknown",
+    never as "no bar"."""
+    monitors = _hyprctl_json(["monitors", "-j"])
+    for m in monitors:
+        if not isinstance(m, dict) or int(m.get("id", -2)) + 1 != display.display_id:
+            continue
+        reserved = m.get("reserved")
+        if not isinstance(reserved, list) or len(reserved) != 4:
+            return None
+        return tuple(int(v) for v in reserved)
+    return None
+
+
+def freefall_dialogs() -> list[dict]:
+    """Freefall's own confirmation dialogs open right now, as rows with at/size
+    in logical px: the GTK script (class org.freefall.confirm) or zenity asked
+    with the exact title "Freefall" (the same convention as
+    brain/loop.py _is_confirm_dialog, narrowed to the dialog's own windows).
+    They float over the screen while the agent waits for an answer, so the
+    loop's pixel comparisons mask them out. Raises when hyprctl is
+    unavailable; callers guard and treat the failure as "unknown"."""
+    clients = _hyprctl_json(["clients", "-j"])
+    found = []
+    for c in clients:
+        if not isinstance(c, dict) or not c.get("address"):
+            continue
+        # Same visibility rule as window_snapshot(): hidden clients are not on
+        # screen, so they mask nothing.
+        if not c.get("mapped", True) or c.get("hidden"):
+            continue
+        cls = str(c.get("class", "")).lower()
+        title = " ".join(str(c.get("title", "")).split())
+        if cls != "org.freefall.confirm" and not (cls == "zenity" and title == "Freefall"):
+            continue
+        at, size = c.get("at"), c.get("size")
+        if not isinstance(at, list) or len(at) != 2 or not isinstance(size, list) or len(size) != 2:
+            continue
+        found.append({"class": cls, "title": title,
+                      "at": (float(at[0]), float(at[1])), "size": (float(size[0]), float(size[1]))})
+    return found
+
+
 def focused_window_detail() -> str | None:
     """The focused window as 'class "title", running prog'. "" when Hyprland
     answers and no window has the keyboard focus; None when it cannot be known

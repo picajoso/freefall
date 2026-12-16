@@ -1,8 +1,9 @@
 """This machine's Hyprland key binds (Linux), read once from `hyprctl binds -j`.
 
 Used to tell the planner the real shortcuts, to spot toggles (pressing one
-twice undoes it) and to make the gate ask before binds that close windows,
-lock or power off. Empty when hyprctl or a Hyprland session is unavailable.
+twice undoes it), to spot launch combos (their app needs a longer wait) and
+to make the gate ask before binds that close windows, lock or power off.
+Empty when hyprctl or a Hyprland session is unavailable.
 """
 from __future__ import annotations
 
@@ -16,6 +17,11 @@ MOD_NAMES = ((64, "cmd"), (4, "control"), (8, "option"), (1, "shift"))
 TOGGLE_WORDS = ("toggle", "cycle", "full screen", "fullscreen", "pop window out")
 DESTRUCTIVE_WORDS = ("close", "kill", "power", "lock system", "log out", "logout", "shut down", "shutdown",
                      "reboot", "suspend")
+# Descriptions of the binds that start an app or open the menu. The brain
+# gives a launch combo a longer app-response wait: apps take seconds to
+# appear and the short wait called a still loading terminal "no effect".
+LAUNCH_WORDS = ("launch", "open", "terminal", "browser", "file manager", "launcher",
+                "menu", "editor", "music", "email")
 
 _binds: list[dict] | None = None
 
@@ -61,3 +67,15 @@ def describe(keys: frozenset[str]) -> str:
         if combo_keys(b) == keys:
             return str(b.get("description") or "")
     return ""
+
+
+def is_launch_combo(keys: frozenset[str]) -> bool:
+    """True when the bind with these keys starts an app or opens the menu.
+
+    Toggles and destructive binds never count even when their description
+    contains a launch word ("Toggle menu", "Power menu"): they change or
+    close something rather than open it. "Close window" has no launch word
+    to begin with, so it stays out by the word list itself."""
+    if keys in combos_matching(TOGGLE_WORDS) or keys in combos_matching(DESTRUCTIVE_WORDS):
+        return False
+    return keys in combos_matching(LAUNCH_WORDS)

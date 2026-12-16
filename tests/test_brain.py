@@ -1,10 +1,12 @@
 import asyncio
+import sys
 
+import pytest
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig, timing_table
 from freefall.capture.ring import FrameRing
-from freefall.clock import SessionClock
+from freefall.clock import ActionTiming, SessionClock
 from freefall.decide.fake import FakeDecider
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
@@ -584,3 +586,131 @@ def test_effect_signature_normalizes_the_action():
     assert sig("scroll 100 100 0 -3") is not None
     # Verbs that never change the screen are not guarded.
     assert sig("wait 10") is None and sig("done \"x\"") is None and sig("note \"hi\"") is None
+
+
+# ------------------------------------------------- launch combos wait longer
+
+
+def test_a_launch_watch_catches_a_late_frame_a_normal_watch_misses():
+    # The live false positive, at the watcher level: super+return opens a
+    # terminal whose frame arrives at 0.2 s — after the normal wait (0.05 s)
+    # would give up, inside the launch wait (0.5 s). The launch watch catches
+    # it; the normal watch does not.
+    brain, _, _, _ = make(["press super+return\n"], dry_run=False, app_response_timeout_s=0.05,
+                          app_launch_timeout_s=0.5, early_done_threshold=None)
+
+    async def watch(launch):
+        timing = ActionTiming(turn=1, index=1, command="press super+return")
+        timing.dispatched_t = brain.clock.now()
+
+        async def late_terminal():
+            await asyncio.sleep(0.2)
+            brain.ring.push(Frame(b"\xff\xd8terminal", 1280, 831, brain.clock.now()))
+
+        pusher = asyncio.create_task(late_terminal())
+        await brain._watch_app_response(timing, launch=launch)
+        await pusher
+        return timing
+
+    launch_timing = asyncio.run(watch(True))
+    normal_timing = asyncio.run(watch(False))
+    assert launch_timing.app_response_t is not None  # the late frame is the reaction
+    assert launch_timing.extra.get("app_frame_seq") is not None
+    assert normal_timing.app_response_t is None  # the normal wait gave up before it
+
+
+def test_a_new_window_without_frame_change_counts_as_the_reaction(monkeypatch):
+    # A launched app can have its window before the frame changes: the watch
+    # must end on the new Hyprland window, not wait out the frame timeout.
+    import freefall.brain.loop as loop
+
+    brain, _, _, _ = make(["press super+return\n"], dry_run=False, app_response_timeout_s=0.01,
+                          app_launch_timeout_s=0.5, early_done_threshold=None)
+    calls = {"n": 0}
+
+    async def windows():
+        calls["n"] += 1
+        # First call: the baseline. Every later poll: a terminal appeared.
+        return frozenset({"0x1a00003"}) if calls["n"] == 1 else frozenset({"0x1a00003", "0x1a00004"})
+
+    monkeypatch.setattr(loop, "_window_addresses", windows)
+
+    async def watch():
+        timing = ActionTiming(turn=1, index=1, command="press super+return")
+        timing.dispatched_t = brain.clock.now()
+        started = brain.clock.now()
+        await brain._watch_app_response(timing, launch=True)
+        return timing, brain.clock.now() - started
+
+    timing, elapsed = asyncio.run(watch())
+    assert timing.app_response_t is not None
+    assert timing.extra.get("new_window") is True
+    assert timing.extra.get("app_frame_seq") is None  # the frame never changed
+    assert elapsed < 0.4  # ended on the window, before the frame timeout
+
+
+def test_resolve_waits_for_the_launch_watch_but_still_marks_a_normal_action():
+    # A launch press whose terminal appears late, and a normal press that
+    # changes nothing: the resolve waits for the launch watch (the longer
+    # timeout) — the late frame then counts as its effect — while the normal
+    # action is still marked no-effect and held on a repeat.
+    from freefall.brain.loop import _effect_signature
+    from freefall.commands import parse_line
+
+    brain, _, _, _ = make(["press super+return\n", "press super+shift+t\n"], dry_run=False,
+                          app_response_timeout_s=0.05, app_launch_timeout_s=0.5,
+                          early_done_threshold=None)
+    cmd_launch = parse_line("press super+return", width=1280, height=831)
+    cmd_normal = parse_line("press super+shift+t", width=1280, height=831)
+    t_launch = ActionTiming(turn=1, index=1, command=cmd_launch.raw)
+    t_normal = ActionTiming(turn=1, index=2, command=cmd_normal.raw)
+
+    async def go():
+        t_launch.dispatched_t = brain.clock.now()
+        w_launch = asyncio.create_task(brain._watch_app_response(t_launch, launch=True))
+        await asyncio.sleep(0.2)
+        brain.ring.push(Frame(b"\xff\xd8terminal", 1280, 831, brain.clock.now()))
+        # The normal press goes after that frame: nothing ever changes for it.
+        t_normal.dispatched_t = brain.clock.now()
+        w_normal = asyncio.create_task(brain._watch_app_response(t_normal, launch=False))
+        brain._pending_effects = [(_effect_signature(cmd_launch), t_launch, w_launch, True),
+                                  (_effect_signature(cmd_normal), t_normal, w_normal, False)]
+        await brain._resolve_no_effect()
+        await asyncio.gather(w_launch, w_normal)
+
+    asyncio.run(go())
+    assert _effect_signature(cmd_launch) not in brain._no_effect  # the terminal appeared
+    assert _effect_signature(cmd_normal) in brain._no_effect  # nothing changed for it
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Hyprland launch combos are a Linux thing")
+def test_a_slow_launcher_press_is_not_held_on_the_repeat(monkeypatch):
+    # The live failure end to end: super+return ("Terminal") opens a terminal
+    # that shows up 0.2 s into the run — after the normal wait (0.01 s) would
+    # give up, inside the launch wait (0.4 s). The model presses it again next
+    # turn: the brake must not hold the repeat.
+    from freefall import hyprbinds
+
+    monkeypatch.setattr(hyprbinds, "_binds", [
+        {"modmask": 64, "key": "Return", "description": "Terminal"},
+    ])
+    scripts = ["press super+return\n", 'press super+return\ndone "x"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, dry_run=False, early_done_threshold=None,
+                                       app_response_timeout_s=0.01, app_launch_timeout_s=0.4)
+
+    async def go():
+        async def late_terminal():
+            await asyncio.sleep(0.2)
+            brain.ring.push(Frame(b"\xff\xd8terminal", 1280, 831, brain.clock.now()))
+
+        pusher = asyncio.create_task(late_terminal())
+        result = await brain.run("open the terminal")
+        await pusher
+        return result
+
+    result = asyncio.run(go())
+    assert result.status == "done"
+    assert not brain._no_effect
+    assert not any("held: no visible effect" in c for c in brain.confirmed)
+    # The key went down on both turns: the second press was not held.
+    assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "return") == 2

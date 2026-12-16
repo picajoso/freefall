@@ -18,15 +18,17 @@ import os
 import subprocess
 import tempfile
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 
 # Each tesseract call is bounded: a hung OCR must not stall the planner.
-# 8 s leaves margin over a measured ~2.4 s single-language full-screen OCR.
+# 8 s leaves margin over a measured ~4.3 s for the x2-upscaled 1280x720 frame.
 TSV_TIMEOUT_S = 8.0
 # A query must be at least this similar (difflib ratio) to count as a hit
-# when nothing matches exactly.
-FUZZY_MIN_RATIO = 0.75
+# when nothing matches exactly. 0.82 keeps spurious pairs out ('confirmación'
+# vs 'confirm-crop' scored 0.78 on a real screen) while OCR typos (~0.95)
+# still match.
+FUZZY_MIN_RATIO = 0.82
 # At most this many approximate hits stand in for exact ones.
 FUZZY_MAX_HITS = 3
 # At most this many candidates in total (the feedback lists them numbered).
@@ -200,7 +202,28 @@ def run_tesseract(jpeg: bytes, timeout: float = TSV_TIMEOUT_S) -> str:
     return proc.stdout.decode(errors="replace")
 
 
+def _upscale(jpeg: bytes) -> bytes:
+    """The frame at double size (LANCZOS): tesseract at 1x missed small text
+    that is clearly visible on a real screen; at 2x it reads it (~4.3 s for a
+    1280x720 frame). Pillow is already a hard dependency of the capture path."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    with Image.open(BytesIO(jpeg)) as im:
+        big = im.resize((2 * im.width, 2 * im.height), Image.LANCZOS)
+        buf = BytesIO()
+        big.save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+
+
 def ocr_frame(jpeg: bytes) -> list[Word]:
     """The words on one frame (jpeg bytes), in frame-pixel boxes. This is
-    the function the brain loop runs in a thread; tests monkeypatch it."""
-    return parse_tsv(run_tesseract(jpeg))
+    the function the brain loop runs in a thread; tests monkeypatch it.
+
+    The image is magnified x2 before tesseract (small text needs it) and the
+    boxes come back divided by 2, so they stay in the frame's pixels.
+    """
+    words = parse_tsv(run_tesseract(_upscale(jpeg)))
+    return [replace(w, left=w.left // 2, top=w.top // 2, width=w.width // 2, height=w.height // 2)
+            for w in words]

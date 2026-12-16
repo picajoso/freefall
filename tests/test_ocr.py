@@ -106,6 +106,42 @@ def test_tesseract_gets_one_thread_and_a_single_language(monkeypatch):
     assert seen["timeout"] == ocr.TSV_TIMEOUT_S == 8.0
 
 
+def test_ocr_frame_scales_x2_and_returns_frame_coordinates(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    small = BytesIO()
+    Image.new("RGB", (320, 200), "white").save(small, "JPEG")
+    seen = {}
+
+    def fake_run_tesseract(jpeg, timeout=None):
+        seen["jpeg"] = jpeg
+        with Image.open(BytesIO(jpeg)) as up:
+            seen["size"] = up.size
+        return SAMPLE_TSV  # boxes in the magnified image's pixels
+
+    monkeypatch.setattr(ocr, "run_tesseract", fake_run_tesseract)
+    words = ocr.ocr_frame(small.getvalue())
+    assert seen["size"] == (640, 400)  # x2 before tesseract
+    # SAMPLE_TSV's first box (120 40 310 42) comes back halved: frame pixels.
+    w = words[0]
+    assert w.text == "Descargar"
+    assert (w.left, w.top, w.width, w.height) == (60, 20, 155, 21)
+    assert w.box == (60, 20, 215, 41)
+
+
+def test_fuzzy_threshold_keeps_spurious_pairs_out():
+    words = [ocr.Word(text="confirm-crop", left=10, top=10, width=120, height=20, conf=90.0, line=(1, 1, 1))]
+    assert ocr.FUZZY_MIN_RATIO == 0.82
+    # 'confirmación' vs 'confirm-crop' scores 0.78: a hit at the old 0.75
+    # threshold (a spurious candidate on a real screen), out at the new one.
+    assert ocr.find_text(words, "confirmación") == []
+    # An OCR-style typo still matches (0.96 >= 0.82).
+    typed = [ocr.Word(text="confirmación", left=10, top=60, width=140, height=20, conf=90.0, line=(1, 1, 2))]
+    assert ocr.find_text(typed, "confirmacin") == [("confirmación", (10, 60, 150, 80))]
+
+
 def make(script, space="pixels", **cfg):
     clock = SessionClock()
     ring = FrameRing()

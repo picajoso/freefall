@@ -106,6 +106,29 @@ TARGET_CHANGED = "the window under the target changed since your screenshot; loo
 # burst); with fast_mode off neither cap runs in code, as before.
 THINK_BURST = 6
 
+# Smart wait (live `wait MS`, MiniSkydive's idea): the model writes a fixed
+# sleep after opening an app or loading a page and the screen is usually
+# ready in 0.3-1 s, so the blind sleep is the largest remaining time cost.
+# A live wait is waited in the brain on the frame ring instead: it ends once
+# a changed frame has appeared since the wait started AND the screen has
+# been quiet for WAIT_SETTLE_S after the last change (it has settled), with
+# the requested MS as the hard cap. WAIT_MIN_S is the floor: a wait never
+# returns before it. No change at all runs the full MS — the app may just be
+# slow, and cutting the wait short would end it mid-load.
+WAIT_SETTLE_S = 0.5
+WAIT_MIN_S = 0.2
+# The brake is checked every WAIT_POLL_S (the executor chunks its sleep for
+# the same reason), so Esc x2 or a takeover ends the wait at once.
+WAIT_POLL_S = 0.05
+
+# clarify is for a word of the user's dicted request that the speech
+# recognition mangled, asked BEFORE the run acts — and at most once per
+# run: in a test the model clicked first and then used clarify "Downloads"
+# (a word it understood perfectly), and the text window waited two minutes
+# for nobody. After an action the model must look at the screen instead.
+CLARIFY_AFTER_ACTING = ("clarify is only for a misheard word, before acting; "
+                        "now look at the screen or try another way")
+
 
 @dataclass
 class BrainConfig:
@@ -282,6 +305,12 @@ class Brain:
         # full reasoning exactly where the fast regime struggled.
         self._trouble = False
         self.ask_text = None  # async (question) -> answer | None, set by the client
+        # clarify is for a misheard word asked BEFORE the run acts, and at
+        # most once per run (see _clarify and CLARIFY_AFTER_ACTING): the
+        # budget is spent by the first clarify that reaches the user, and
+        # _acted flips when the first mutating action leaves the brain.
+        self._clarify_used = False
+        self._acted = False
         self._prev_windows: list[str] | None = None  # window list of the previous live turn
         # Target re-check (live only): the on-screen windows and the focused
         # window's identity as they were when the turn was built, so _dispatch
@@ -505,6 +534,14 @@ class Brain:
             return
         if self.refuses(cmd):
             self._refuse(cmd, timing, assessment)
+            return
+        if cmd.verb == "wait" and not self.cfg.dry_run:
+            # Smart wait (live only): the brain waits on the frame ring and
+            # the screen decides when the wait ends; a dry run keeps posting
+            # the sleep to the executor, exactly as before.
+            if assessment is not None:
+                assessment.cancel()
+            await self._smart_wait(cmd, timing)
             return
         if self._after_reject and cmd.verb == "press" and cmd.as_written in self._toggles_pressed:
             # After a rejected done the model tends to press the same toggle
@@ -766,6 +803,12 @@ class Brain:
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
+            # The run has acted: from here on clarify (a misheard word asked
+            # BEFORE acting) is refused — the model must look at the screen
+            # instead (see _clarify and CLARIFY_AFTER_ACTING). A line held,
+            # denied or stopped before sending never reaches this point, so
+            # it never flips the flag.
+            self._acted = True
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -781,6 +824,57 @@ class Brain:
             # thinks (fast mode). Marked here, where the feedback is generated,
             # instead of re-detecting the error kind in the loop.
             self._trouble = True
+        self._finish_timing(timing)
+
+    async def _smart_wait(self, cmd: Command, timing: ActionTiming) -> None:
+        """The live `wait MS`, waited in the brain on the frame ring.
+
+        A fixed sleep is the model's way of saying "give the app a moment",
+        but the screen is usually ready well before the MS ends. The wait
+        ends as soon as the screen has settled: at least one changed frame
+        since the wait started (frames carry .changed and .t on the session
+        clock) AND none for WAIT_SETTLE_S after the last one. The requested
+        MS is the hard cap; with no change at all the full MS runs — the app
+        may just be slow. The brake is checked every WAIT_POLL_S so a stop
+        ends the wait at once. How much was saved is logged and kept in
+        timing.extra["wait_ms"] (the real milliseconds waited)."""
+        requested_ms = cmd.args["ms"]
+        start = self.clock.now()
+        deadline = start + requested_ms / 1000.0
+        min_end = start + WAIT_MIN_S
+        last_changed: float | None = None
+        reason = "timeout"
+        while True:
+            now = self.clock.now()
+            if self._stopping():
+                reason = "stopped"
+                break
+            if now >= deadline:
+                break  # the requested MS ran out: reason stays "timeout"
+            # The latest changed frame since the wait started resets the
+            # settle clock. changed_after finds one even when newer unchanged
+            # frames have since filled the ring; newest() catches the frame
+            # that is still there.
+            f = self.ring.changed_after(start)
+            if f is not None and (last_changed is None or f.t > last_changed):
+                last_changed = f.t
+            newest = self.ring.newest()
+            if (newest is not None and newest.changed and newest.t > start
+                    and (last_changed is None or newest.t > last_changed)):
+                last_changed = newest.t
+            if (now >= min_end and last_changed is not None
+                    and now - last_changed >= WAIT_SETTLE_S):
+                reason = "settled"
+                break
+            await asyncio.sleep(WAIT_POLL_S)
+        end = self.clock.now()
+        elapsed_ms = int(round((end - start) * 1000))
+        timing.dispatched_t = end
+        timing.extra["wait_ms"] = elapsed_ms
+        timing.extra["wait_reason"] = reason
+        self.confirmed.append(f"{cmd.as_written} (waited {elapsed_ms} ms of {requested_ms}, {reason})")
+        self.print(f"  wait {requested_ms} -> {elapsed_ms} ms ({reason})")
+        self._log("wait", ms_requested=requested_ms, ms_actual=elapsed_ms, reason=reason)
         self._finish_timing(timing)
 
     async def _target_changed(self, cmd: Command, frame: Frame) -> str | None:
@@ -1786,13 +1880,35 @@ class Brain:
             self._log("say_failed", error=str(exc)[:200])
 
     async def _clarify(self, cmd: Command) -> None:
-        """A free-text question to the user (spell a misheard word)."""
+        """A free-text question to the user (spell a misheard word). Only
+        allowed BEFORE the run's first mutating action and at most once per
+        run: clarify exists for a word the speech recognition mangled at the
+        start of the task — once the model has acted it must look at the
+        screen, not open a text window the user may never read (in a test
+        the model clicked first and then clarified "Downloads", a word it
+        understood perfectly, and the window waited two minutes for
+        nobody). The word-of-the-request check this replaces did not work:
+        "Downloads" WAS a word of the request in the real failure, and the
+        question's own normalized words (you/what/did) match any English
+        request."""
         question = cmd.args["text"]
+        if self._clarify_used:
+            self.feedback.append("clarify was already used this run: do not ask the user again, "
+                                 "look at the screen or try another way")
+            self._log("clarify_refused", question=question, reason="already used")
+            return
+        if self._acted:
+            self.feedback.append(CLARIFY_AFTER_ACTING)
+            self._log("clarify_refused", question=question, reason="after acting")
+            return
         if self.cfg.dry_run or self.ask_text is None:
             self.feedback.append(f"clarify {question!r}: no one to ask here (dry run).")
             self.print(f"clarify (not asked, dry run): {question}")
             return
         self.print(f"clarify: {question}")
+        # Counted here, before the ask: the question reached the user, so
+        # however it comes back the one-per-run budget is spent.
+        self._clarify_used = True
         try:
             answer = await self.ask_text(question)
         except Exception:

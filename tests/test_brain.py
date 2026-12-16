@@ -882,3 +882,161 @@ def test_prompt_tells_the_planner_to_write_expect_after_acting():
     text = system_prompt()
     assert 'expect "observable effect"' in text
     assert "never write done after actions you did not describe with expect" in text
+
+
+# ------------------------------------------------------------ smart wait (live) and clarify caps
+
+
+def test_live_wait_ends_when_the_screen_settles():
+    # The live win: `wait 3000` with a change at 0.3 s and a quiet screen
+    # after ends at ~0.8 s (0.3 + the settle window), not at the full 3 s.
+    from freefall.commands import parse_line
+
+    brain, _, _, _ = make(['done "ok"\n'], dry_run=False, early_done_threshold=None)
+    events = []
+    brain._log = lambda type_, **fields: events.append((type_, fields))
+    cmd = parse_line("wait 3000", width=1280, height=831)
+
+    async def go():
+        timing = ActionTiming(turn=1, index=1, command="wait 3000")
+
+        async def change_at_03():
+            await asyncio.sleep(0.3)
+            brain.ring.push(Frame(b"\xff\xd8app", 1280, 831, brain.clock.now()))
+
+        pusher = asyncio.create_task(change_at_03())
+        start = brain.clock.now()
+        await brain._dispatch(cmd, timing, brain.ring.newest())
+        elapsed = brain.clock.now() - start
+        await pusher
+        return timing, elapsed
+
+    timing, elapsed = asyncio.run(go())
+    assert 0.7 <= elapsed <= 1.2  # 0.3 change + 0.5 settle, nowhere near 3 s
+    assert timing.extra["wait_reason"] == "settled"
+    assert timing.extra["wait_ms"] == pytest.approx(elapsed * 1000, abs=60)
+    assert any(t == "wait" and f["reason"] == "settled" and f["ms_requested"] == 3000
+               and f["ms_actual"] == timing.extra["wait_ms"] for t, f in events)
+
+
+def test_live_wait_without_any_change_runs_the_full_ms():
+    # No change at all: the app may just be slow, so the wait is NOT cut
+    # short — it runs the requested MS and reports "timeout".
+    from freefall.commands import parse_line
+
+    brain, _, _, _ = make(['done "ok"\n'], dry_run=False, early_done_threshold=None)
+    events = []
+    brain._log = lambda type_, **fields: events.append((type_, fields))
+    cmd = parse_line("wait 1000", width=1280, height=831)
+
+    async def go():
+        timing = ActionTiming(turn=1, index=1, command="wait 1000")
+        start = brain.clock.now()
+        await brain._dispatch(cmd, timing, brain.ring.newest())
+        return timing, brain.clock.now() - start
+
+    timing, elapsed = asyncio.run(go())
+    assert 0.95 <= elapsed <= 1.3
+    assert timing.extra["wait_reason"] == "timeout"
+    assert any(t == "wait" and f["reason"] == "timeout" and f["ms_requested"] == 1000 for t, f in events)
+
+
+def test_live_wait_is_cut_by_the_brake():
+    # Esc x2 (kill switch) during a long wait ends it at once.
+    from freefall.commands import parse_line
+
+    brain, _, _, _ = make(['done "ok"\n'], dry_run=False, early_done_threshold=None)
+    events = []
+    brain._log = lambda type_, **fields: events.append((type_, fields))
+    cmd = parse_line("wait 5000", width=1280, height=831)
+
+    async def go():
+        timing = ActionTiming(turn=1, index=1, command="wait 5000")
+
+        async def brake():
+            await asyncio.sleep(0.2)
+            brain.killswitch.trigger("test")
+
+        killer = asyncio.create_task(brake())
+        start = brain.clock.now()
+        await brain._dispatch(cmd, timing, brain.ring.newest())
+        elapsed = brain.clock.now() - start
+        await killer
+        return timing, elapsed
+
+    timing, elapsed = asyncio.run(go())
+    assert elapsed < 1.0  # cut near 0.2 s, never the full 5 s
+    assert timing.extra["wait_reason"] == "stopped"
+    assert any(t == "wait" and f["reason"] == "stopped" for t, f in events)
+
+
+def test_dry_run_wait_still_goes_to_the_executor():
+    # Dry run is untouched: the line goes to the executor like before (it
+    # sleeps the MS itself), the brain never smart-waits there.
+    from freefall.commands import parse_line
+
+    brain, _, backend, _ = make(['done "ok"\n'])
+    brain.task = "t"  # run() would set it; the dry-run path reaches the gate, which reads it
+    cmd = parse_line("wait 300", width=1280, height=831)
+
+    async def go():
+        timing = ActionTiming(turn=1, index=1, command="wait 300")
+        start = brain.clock.now()
+        await brain._dispatch(cmd, timing, brain.ring.newest())
+        return timing, brain.clock.now() - start
+
+    timing, elapsed = asyncio.run(go())
+    assert timing.extra.get("verdict") == "allow"  # gate and executor ran as before
+    assert elapsed >= 0.25  # the executor slept the requested MS
+    assert "wait_ms" not in timing.extra  # the smart wait never ran
+
+
+def test_clarify_after_an_action_is_refused():
+    # The live failure: the model clicked first and then used clarify
+    # "Downloads" (a word it understood perfectly), and the text window
+    # waited two minutes for nobody. The old word-of-the-request check did
+    # not catch it — "Downloads" WAS a word of the request — so the rule is
+    # positional instead: clarify is only allowed before the run's first
+    # mutating action. The turn-1 click flips that window closed, and the
+    # turn-2 clarify is refused without ask_text ever being called.
+    brain, provider, _, _ = make(['click 10 10\nclarify "Downloads"\n', 'done "ok"\n'],
+                                 max_turns=2, dry_run=False, early_done_threshold=None,
+                                 app_response_timeout_s=0.01)
+    asked = []
+
+    async def ask_text(q):
+        asked.append(q)
+        return "whatever"
+
+    brain.ask_text = ask_text
+    events = []
+    brain._log = lambda type_, **fields: events.append((type_, fields))
+    asyncio.run(brain.run("entra en la carpeta Downloads"))
+    assert asked == []
+    # The refusal reaches the model as next-turn feedback (the loop clears
+    # brain.feedback once it is folded into the context).
+    assert "clarify is only for a misheard word, before acting" in provider.calls[1]["messages"][1].content
+    refusals = [f for t, f in events if t == "clarify_refused"]
+    assert len(refusals) == 1 and refusals[0]["reason"] == "after acting"
+
+
+def test_only_one_clarify_per_run():
+    # The first clarify is asked (no action has run yet, so the window is
+    # still open); the second is refused with feedback and log, ask_text
+    # called exactly once.
+    brain, provider, _, _ = make(['clarify "I heard \'el polis\'?"\n', 'clarify "Downloads"\n', 'done "ok"\n'],
+                                 max_turns=3, dry_run=False, early_done_threshold=None)
+    asked = []
+
+    async def ask_text(q):
+        asked.append(q)
+        return "Hermes"
+
+    brain.ask_text = ask_text
+    events = []
+    brain._log = lambda type_, **fields: events.append((type_, fields))
+    asyncio.run(brain.run("Cierra la terminal donde corre el polis"))
+    assert asked == ["I heard 'el polis'?"]
+    refusals = [f for t, f in events if t == "clarify_refused"]
+    assert len(refusals) == 1 and refusals[0]["reason"] == "already used"
+    assert "already used" in provider.calls[2]["messages"][1].content

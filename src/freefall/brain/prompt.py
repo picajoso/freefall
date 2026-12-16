@@ -34,7 +34,7 @@ hold mouse [left|right|middle] | release mouse   (press or release a button at t
 wait MS                   (max 10000)
 inspect X Y W H           (zoom into a region; you get it next turn)
 say "short reply"         (spoken/printed to the user, keep it brief; the user cannot answer it)
-clarify "question"        (asks the user to type or spell a word; the answer comes next turn. The task comes from speech recognition: when a word makes no sense, e.g. a name that matches nothing on screen, clarify it before acting, quoting what you heard: clarify "I heard 'el polis'. What did you mean?")
+clarify "question"        (ONLY before your first action, for a word of the spoken request that makes no sense: ask the user to spell it, quoting what you heard; at most once, the answer comes next turn: clarify "I heard 'el polis'. What did you mean?")
 ask "yes/no question?"    (shows the user a Yes/No dialog and waits; the answer comes next turn. Use it when the user asked to be asked first, or before something irreversible. Ask once, then act on the answer. Not needed for closing windows, deleting or sending: Freefall asks the user about those itself when you do them)
 note "text"               (remember something for later turns)
 task add "..." | task activate ID | task done ID

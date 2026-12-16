@@ -263,11 +263,18 @@ def test_where_do_i_search_points_at_the_search_field(monkeypatch):
 
 
 @pytest.mark.parametrize("target", ["FixtureApp", None])
-def test_instant_commands_are_refused_in_guide(target):
+def test_instant_commands_are_refused_in_guide(monkeypatch, target):
     """Instant commands skip the model but not Guide: "scroll down" and "open
     Safari" become scroll/open lines that the brain refuses, so no
     computer.commands reaches the client (`until` asserts that) and the user
     gets a plain error."""
+    import sys
+
+    # "open X" is instant only where the client can open apps (macOS); on
+    # Linux the phrase goes to the model. Pin darwin so both phrases stay
+    # instant on every host.
+    monkeypatch.setattr(sys, "platform", "darwin")
+
     async def run():
         async with client(mode="guide", target=target) as (ws, s):
             for text, verb in (("scroll down", "scroll"), ("open Safari", "open")):

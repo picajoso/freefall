@@ -11,6 +11,7 @@ from contextlib import aclosing
 from pathlib import Path
 
 from . import __version__
+from . import instant
 from .config import Config, ConfigError, load_config, split_spec
 from .platform import is_linux, is_mac, is_windows
 
@@ -508,6 +509,32 @@ def cmd_doctor(args) -> int:
 
 
 # ------------------------------------------------------------------------- run
+async def _run_instant(brain, intent, task_text: str, out) -> "RunResult":
+    """Run an instant command (src/freefall/instant.py) with no model call.
+
+    The planned lines go through the same safety gate, executor and dry-run/
+    live mode as lines the model wrote. Each line is printed as
+    `instant: <line>` first, so the user sees exactly what will happen.
+    """
+    from .brain import RunResult
+
+    frame = brain.ring.newest() or await brain.ring.wait_first(timeout=5.0)
+    if frame is None:
+        out("instant: no screen frame yet; nothing to act on")
+        return RunResult("error", error="no frames captured")
+    try:
+        lines = instant.plan(intent, frame.width, frame.height, brain._cursor_px(frame))
+    except instant.InstantError as exc:
+        out(f"instant: {exc}")
+        return RunResult("error", error=str(exc))
+    for line in lines:
+        out(f"instant: {line}")
+    result = await brain.raw(lines, task=task_text)
+    if result.status == "done":
+        result.summary = "; ".join(lines)
+    return result
+
+
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
@@ -629,7 +656,15 @@ async def _run_async(args, cfg: Config) -> int:
         # earlier run would otherwise stay in the context and hijack this one.
         store_task = tasks.add(task_text, activate=True)
         try:
-            result = await brain.run(task_text)
+            # Instant commands (instant.py) never call the model: the phrase
+            # is planned against the newest frame and its lines run through
+            # the same safe path the server uses. --text and voice share this
+            # point, so both get the instant path.
+            intent = instant.match(task_text, now=clock.now())
+            if intent is not None:
+                result = await _run_instant(brain, intent, task_text, out)
+            else:
+                result = await brain.run(task_text)
         finally:
             # A --text/voice order is one-shot: never leave it queued, or every
             # later run carries the whole backlog of old orders in its context.

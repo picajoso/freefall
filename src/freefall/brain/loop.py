@@ -393,7 +393,7 @@ class Brain:
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
-        verdict: Verdict = await self.gate.finalize(cmd, await assessment)
+        verdict: Verdict = await self.gate.finalize(cmd, await assessment, frame)
         timing.extra["verdict"] = verdict.action
         if verdict.risk is not None:
             timing.extra["risk"] = round(verdict.risk, 3)

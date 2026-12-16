@@ -233,7 +233,7 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
         assert gate.mode == "mutating" and gate.live
         asked = []
 
-        async def confirm(cmd, verdict):
+        async def confirm(cmd, verdict, target=None):
             asked.append(cmd.raw)
             return False
 

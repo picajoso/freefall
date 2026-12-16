@@ -32,6 +32,30 @@ def test_failed_chord_releases_only_posted_keys():
     assert not executor.held.keys
 
 
+def test_cursor_landing_error_fails_the_command_without_pressing():
+    # The backend refused the press because the pointer never arrived: the
+    # error becomes the command's failure (the brain feeds it back to the
+    # model), the press and the release never go out, and nothing is held.
+    import pytest
+
+    from freefall.act.errors import CursorLandingError
+
+    class Missing(DryRunBackend):
+        def post(self, event):
+            if event.kind == "mouse_down":
+                raise CursorLandingError("cursor did not reach the target; observe before retrying (target 100, 200)")
+            super().post(event)
+
+    backend = Missing()
+    executor = Executor(backend, SessionClock(), live=True)
+    frame = Frame(b"", 1280, 831, 0.0, display=DisplayGeometry(1, 0, 0, 1512, 982))
+    result = asyncio.run(executor.execute(parse_line("click 100 200"), frame))
+    assert result.error == "cursor did not reach the target; observe before retrying (target 100, 200)"
+    assert not result.injected
+    assert [e.kind for e in backend.posted] == ["mouse_move"]  # the move only
+    assert not executor.held.button  # no press was posted, nothing to release
+
+
 def test_layout_key_up_uses_original_code():
     from types import SimpleNamespace
     from freefall.act.quartz import QuartzBackend

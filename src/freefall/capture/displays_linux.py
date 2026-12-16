@@ -123,6 +123,80 @@ def window_snapshot() -> list[dict]:
 _SHELLS = {"bash", "sh", "zsh", "fish", "dash", "nu", "sudo", "login"}
 
 
+def _identity(c: dict) -> dict:
+    """What makes a window 'the same window': address, pid, class and geometry.
+
+    Deliberately excludes the title (apps retitle themselves — a page load
+    would look like a different window) and focusHistoryID (it changes with
+    every focus change, which is not the target changing)."""
+    at, size = c.get("at", (0, 0)), c.get("size", (0, 0))
+    return {
+        "address": str(c.get("address")),
+        "pid": int(c.get("pid", 0) or 0),
+        "class": str(c.get("class", "?")),
+        "at": (int(at[0]), int(at[1])),
+        "size": (int(size[0]), int(size[1])),
+    }
+
+
+def _on_screen(c: dict) -> bool:
+    """Mapped and not hidden: the same visibility rule window_snapshot uses."""
+    return bool(c.get("address")) and c.get("mapped", True) and not c.get("hidden")
+
+
+def identity_at(clients: list, x: int, y: int) -> dict | None:
+    """The identity of the topmost client covering (x, y), or None if none does.
+
+    clients is the raw `hyprctl clients -j` list (or any list of client dicts).
+    On overlap the topmost window wins: the highest focusHistoryID is on top,
+    and when that field is absent (older Hyprland) hyprctl's list order is the
+    fallback — later entries are more recently raised."""
+    best: dict | None = None
+    best_key: tuple[int, int] | None = None
+    for index, c in enumerate(clients):
+        if not isinstance(c, dict) or not _on_screen(c):
+            continue
+        at, size = c.get("at", (0, 0)), c.get("size", (0, 0))
+        try:
+            ax, ay = int(at[0]), int(at[1])
+            w, h = int(size[0]), int(size[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not (ax <= x < ax + w and ay <= y < ay + h):
+            continue
+        fh = c.get("focusHistoryID")
+        key = (int(fh) if isinstance(fh, int) else -1, index)
+        if best_key is None or key > best_key:
+            best_key, best = key, _identity(c)
+    return best
+
+
+def visible_clients() -> list:
+    """The on-screen clients from `hyprctl clients -j`, raw dicts.
+
+    Raises when hyprctl is unavailable; callers must treat that as 'unknown',
+    never as 'no windows'."""
+    clients = _hyprctl_json(["clients", "-j"])
+    return [c for c in clients if isinstance(c, dict) and _on_screen(c)]
+
+
+def window_at(x: int, y: int) -> dict | None:
+    """The identity of the window covering (x, y) right now, None when no
+    window covers it (desktop). Raises when hyprctl is unavailable; callers
+    treat the failure as 'unknown' and skip the check, never as 'changed'."""
+    return identity_at(_hyprctl_json(["clients", "-j"]), x, y)
+
+
+def focused_identity() -> dict | None:
+    """The identity of the focused window via `activewindow -j`; None when the
+    focus is unknown or nothing is focused (an empty workspace answers with {}
+    or a class-less object). Raises when hyprctl is unavailable."""
+    win = _hyprctl_json(["activewindow", "-j"])
+    if not isinstance(win, dict) or not win.get("address"):
+        return None
+    return _identity(win)
+
+
 def _process_tree() -> tuple[dict[int, list[int]], dict[int, str]]:
     children: dict[int, list[int]] = {}
     names: dict[int, str] = {}

@@ -33,6 +33,20 @@ def _no_real_hyprland_focus(monkeypatch):
         return []  # no bar/dialog mask: the loop's pixel comparisons run unmasked
 
     monkeypatch.setattr(loop, "_pixel_mask", no_pixel_mask)
+    async def no_clients():
+        return None  # client list unknown: the target re-check has no "before"
+
+    monkeypatch.setattr(loop, "_visible_clients", no_clients)
+
+    async def no_window_at(*a):
+        return None  # window under a point unknown: the re-check cannot run
+
+    monkeypatch.setattr(loop, "_window_at", no_window_at)
+
+    async def no_focus_identity():
+        return None  # focused identity unknown: keys are never held
+
+    monkeypatch.setattr(loop, "_focused_identity", no_focus_identity)
 
 
 @pytest.fixture(autouse=True)

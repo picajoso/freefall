@@ -10,6 +10,7 @@ from ..clock import SessionClock
 from ..commands import ELEMENT_VERBS, Command
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
+from .errors import CursorLandingError
 from .events import HeldState, OSEvent, plan_events, release_all
 from .mapping import Mapping
 
@@ -83,7 +84,15 @@ class Executor:
             if self.killswitch.stopped:
                 res.error = "stopped by kill switch"
                 break
-            self.backend.post(ev)
+            try:
+                self.backend.post(ev)
+            except CursorLandingError as exc:
+                # The pointer never reached the target, so the press (and
+                # everything after it in this command) must not run. The rest
+                # of the events — the release included — are skipped; held
+                # state was never touched because the press itself failed.
+                res.error = str(exc)
+                break
             if ev.kind == "key_down" and ev.key not in self.held.keys:
                 self.held.keys.append(ev.key)
             elif ev.kind == "key_up" and ev.key in self.held.keys:

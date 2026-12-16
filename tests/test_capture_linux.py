@@ -115,6 +115,85 @@ def test_window_snapshot_reports_address_class_title(monkeypatch):
     ]
 
 
+# Client fixtures for the target re-check's identity functions: foot fills
+# the top-left, firefox floats over it (and is the topmost window there),
+# ghost is hidden and the address-less entry is not a window at all.
+FOOT = {"address": "0xaaa", "class": "foot", "pid": 100, "at": [0, 0], "size": [500, 400], "focusHistoryID": 1}
+FIREFOX = {"address": "0xbbb", "class": "firefox", "pid": 200, "at": [100, 100], "size": [300, 200], "focusHistoryID": 2}
+GHOST = {"address": "0xccc", "class": "ghost", "pid": 300, "at": [0, 0], "size": [900, 900], "hidden": True,
+         "focusHistoryID": 3}
+NOADDR = {"address": "", "class": "noaddr", "pid": 400, "at": [0, 0], "size": [900, 900]}
+
+
+def test_identity_at_picks_the_topmost_window_covering_the_point():
+    clients = [FOOT, FIREFOX]
+    ident = displays_linux.identity_at(clients, 150, 150)  # both cover; firefox is on top
+    assert ident == {"address": "0xbbb", "pid": 200, "class": "firefox", "at": (100, 100), "size": (300, 200)}
+    # The identity is address/pid/class/geometry only: a retitling app must
+    # not look like a different window, and focus order is not the target.
+    assert "title" not in ident and "focusHistoryID" not in ident
+    assert displays_linux.identity_at(clients, 450, 50)["address"] == "0xaaa"  # only foot there
+    assert displays_linux.identity_at(clients, 900, 900) is None  # the desktop
+
+
+def test_identity_at_falls_back_to_list_order_without_focus_history():
+    # Older Hyprland has no focusHistoryID: hyprctl's order is the fallback,
+    # later entries are more recently raised.
+    clients = [{k: v for k, v in FOOT.items() if k != "focusHistoryID"},
+               {k: v for k, v in FIREFOX.items() if k != "focusHistoryID"}]
+    assert displays_linux.identity_at(clients, 150, 150)["address"] == "0xbbb"
+
+
+def test_identity_at_skips_hidden_and_addressless_clients():
+    clients = [FOOT, GHOST, NOADDR]
+    # Only the hidden and the address-less entries cover (800, 800): neither
+    # is on screen, so nothing covers the point.
+    assert displays_linux.identity_at(clients, 800, 800) is None
+
+
+def test_visible_clients_filters_what_is_not_on_screen(monkeypatch):
+    def run(cmd, **kwargs):
+        assert cmd[0] == "hyprctl" and cmd[1:] == ["clients", "-j"], f"unexpected {cmd}"
+        return _Proc(json.dumps([FOOT, GHOST, NOADDR, FIREFOX]).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert [c["address"] for c in displays_linux.visible_clients()] == ["0xaaa", "0xbbb"]
+
+
+def test_window_at_reports_the_window_there_and_raises_when_hyprctl_fails(monkeypatch):
+    def run_ok(cmd, **kwargs):
+        assert cmd[0] == "hyprctl" and cmd[1:] == ["clients", "-j"], f"unexpected {cmd}"
+        return _Proc(json.dumps([FOOT, FIREFOX]).encode())
+
+    monkeypatch.setattr(subprocess, "run", run_ok)
+    ident = displays_linux.window_at(150, 150)
+    assert ident == {"address": "0xbbb", "pid": 200, "class": "firefox", "at": (100, 100), "size": (300, 200)}
+    assert displays_linux.window_at(900, 900) is None  # the desktop
+
+    def run_bad(cmd, **kwargs):
+        return _Proc(b"", b"bad request", 1)
+
+    monkeypatch.setattr(subprocess, "run", run_bad)
+    with pytest.raises(OSError, match="bad request"):
+        displays_linux.window_at(10, 10)  # a failed query is unknown, never "changed"
+
+
+def test_focused_identity_reports_the_focused_window_or_none(monkeypatch):
+    # The answer is scripted per test through a mutable holder.
+    holder = {"win": dict(FOOT, title="foot")}
+
+    def run(cmd, **kwargs):
+        assert cmd[0] == "hyprctl" and cmd[1:] == ["activewindow", "-j"], f"unexpected {cmd}"
+        return _Proc(json.dumps(holder["win"]).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    ident = displays_linux.focused_identity()
+    assert ident == {"address": "0xaaa", "pid": 100, "class": "foot", "at": (0, 0), "size": (500, 400)}
+    assert "title" not in ident  # the identity ignores what the app titles itself
+    holder["win"] = {}  # Hyprland answers, nothing has the focus
+    assert displays_linux.focused_identity() is None
+
+
 def test_missing_hyprctl_raises_helpful_oserror(monkeypatch):
     def run(cmd, **kwargs):
         raise FileNotFoundError(2, "No such file or directory")

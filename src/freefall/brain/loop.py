@@ -93,6 +93,13 @@ PLAN_B_HINT = (
 CYCLE_PERIODS = (2, 3)
 CYCLE_WINDOW = 2 * max(CYCLE_PERIODS)
 
+# The target re-check (live only): right before a line leaves, the window
+# under its target is compared with the one that was there when the model
+# saw the frame. A change means the click or the keystroke would act on
+# whatever took the target's place — something the model never saw — so
+# the line is held and this exact sentence goes back as feedback.
+TARGET_CHANGED = "the window under the target changed since your screenshot; look again"
+
 
 @dataclass
 class BrainConfig:
@@ -245,6 +252,12 @@ class Brain:
         self._think_off_next = False  # retry a turn whose reasoning used the whole budget
         self.ask_text = None  # async (question) -> answer | None, set by the client
         self._prev_windows: list[str] | None = None  # window list of the previous live turn
+        # Target re-check (live only): the on-screen windows and the focused
+        # window's identity as they were when the turn was built, so _dispatch
+        # can compare them right before sending. None = unknown (record failed
+        # or not live): the check then skips, never blocks.
+        self._turn_windows: list | None = None
+        self._turn_focus: dict | None = None
         # OS evidence (live only): the cheap "before" of the last acting turn
         # (focus, window list, last action's point) and the running tracker of
         # that point. See _record_os_before and _os_evidence.
@@ -655,6 +668,21 @@ class Brain:
             timing.extra["skipped"] = "interrupted"
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             return
+        # The target re-check: between this frame and the send, a window can
+        # close, move or appear under the target (the user clicked away, an
+        # app popped a dialog). Pressing or typing into what replaced it is
+        # an action the model never saw: hold, and say what happened.
+        if not self.cfg.dry_run and not self.cfg.guide and cmd.verb in MUTATING:
+            why = await self._target_changed(cmd, frame)
+            if why:
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (held: target changed)")
+                self.feedback.append(f"{cmd.as_written} NOT run: {why}")
+                self.print(f"  HELD {cmd.raw}: target changed")
+                self._log("target_changed", line=cmd.raw, why=why)
+                self._finish_timing(timing)
+                return
         if not self.cfg.dry_run and verdict.action == "allow" and verdict.reason.endswith(CONFIRMED_SUFFIX):
             # The user answered yes to a confirmation that may have stayed
             # open for up to 60 s: the screen may have changed while they
@@ -707,6 +735,49 @@ class Brain:
             timing.extra["error"] = res.error
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
         self._finish_timing(timing)
+
+    async def _target_changed(self, cmd: Command, frame: Frame) -> str | None:
+        """Why cmd's target changed since the model saw it, None when it did
+        not or cannot be checked (live turns only; the caller gates dry run
+        and guide). The click point (or the focus, for keys and text) is
+        compared between the turn-time snapshot and right now: a press or a
+        keystroke aimed at a window that is no longer there would act on
+        whatever took its place, which the model never saw and cannot have
+        aimed at."""
+        pt = action_point(cmd, self.gate.last_point)
+        if pt is not None:
+            # Click, double, drag, scroll, held mouse: the window under the
+            # point. No turn-time list means no "before": never block.
+            if self._turn_windows is None:
+                return None
+            from ..capture.displays_linux import identity_at
+
+            gx, gy = Mapping.for_frame(frame).to_global(pt[0], pt[1])
+            gx, gy = int(round(gx)), int(round(gy))
+            try:
+                now = await _window_at(gx, gy)
+            except Exception:
+                return None  # the query failed: unknown, not "changed"
+            then = identity_at(self._turn_windows, gx, gy)
+            # None == None (the desktop both times) passes; a known-vs-
+            # unknown mismatch (a window closed or appeared under the point)
+            # is a change: the model aimed at what it saw, not at its
+            # replacement.
+            if now != then:
+                return TARGET_CHANGED
+            return None
+        if cmd.verb not in ("type", "press"):
+            # Element verbs act through the client's element table, and other
+            # mutating verbs (open) are not aimed at a window at all.
+            return None
+        if cmd.verb == "press" and _is_launch_combo(frozenset(cmd.args["keys"])):
+            return None  # a global Hyprland bind: it fires whatever has the focus
+        if self._turn_focus is None:
+            return None  # no "before" (or nothing was focused): never block
+        now = await _focused_identity()
+        if now is None or now == self._turn_focus:
+            return None  # unknown now, or the same window still has the focus
+        return TARGET_CHANGED
 
     async def _confirm_recheck(self, cmd: Command, asked_frame: Frame, focus_before: str | None,
                                dialog_end_t: float) -> str:
@@ -1160,6 +1231,16 @@ class Brain:
                 planner_frames = frames  # an undecodable capture: send it untouched
             else:
                 mark_note = True
+        # The target re-check's "before" (live turns only): what was on screen
+        # while this turn's context was built, so _dispatch can ask whether
+        # the target still is. A separate clients query, not window_list():
+        # that one is skipped when nothing is focused and its lines cannot
+        # carry window identity. Both queries failing (None) simply disables
+        # the check for the turn.
+        if not self.cfg.dry_run and not self.cfg.guide:
+            self._turn_windows, self._turn_focus = await asyncio.gather(_visible_clients(), _focused_identity())
+        else:
+            self._turn_windows, self._turn_focus = None, None
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -2079,6 +2160,44 @@ async def _pixel_mask(frame: Frame) -> list[tuple[int, int, int, int]]:
         return await asyncio.wait_for(asyncio.to_thread(gather), 1.5)
     except Exception:
         return []
+
+async def _visible_clients() -> list | None:
+    """Linux/Hyprland only: the on-screen windows (raw client dicts) as they
+    are now. None where they cannot be known (not Linux, hyprctl unavailable):
+    the target re-check then skips, never guesses."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import visible_clients
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(visible_clients), 1.0)
+    except Exception:
+        return None
+
+
+async def _window_at(gx: int, gy: int) -> dict | None:
+    """The identity of the window covering the global point (gx, gy) right
+    now, None when no window covers it (the desktop). Raises when hyprctl is
+    unavailable or fails: the target re-check skips on a failed query rather
+    than treating "could not ask" as "changed"."""
+    from ..capture.displays_linux import window_at
+
+    return await asyncio.wait_for(asyncio.to_thread(window_at, gx, gy), 1.0)
+
+
+async def _focused_identity() -> dict | None:
+    """Linux/Hyprland: the focused window's identity (address, pid, class,
+    geometry — no title, which apps rewrite). None when the focus is unknown
+    (not Linux, hyprctl failed) or nothing is focused: the target re-check
+    holds only on two known, different identities."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import focused_identity
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(focused_identity), 1.0)
+    except Exception:
+        return None
 
 
 # --------------------------------------------------------------- OS evidence

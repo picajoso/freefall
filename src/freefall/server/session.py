@@ -434,6 +434,7 @@ class Session:
                 planner_extra_body=cfg.planner_extra_body,
                 early_done_threshold=cfg.early_done or None,
                 guide=guide,
+                fast_mode=cfg.fast_mode,
             ),
         )
         # The sink re-checks the brake right before a line leaves the process

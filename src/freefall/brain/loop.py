@@ -70,6 +70,28 @@ REGION_DIFF_THRESHOLD = 10.0
 CONFIRM_SETTLE_TIMEOUT_S = 0.8
 CONFIRM_SETTLE_POLL_S = 0.1
 
+# Plan B hint (icode-dive's noChangeRecoveryHint, sidecar/internal/agent/
+# prompt.go and loop.go): when this many consecutive turns end with actions
+# that drew no visible effect or with a guard hold, the brain stops relying
+# on holds alone and adds this prescriptive feedback once, then restarts the
+# counter (the guards themselves keep holding).
+NO_EFFECT_HINT_TURNS = 3
+
+PLAN_B_HINT = (
+    "Several actions in a row had no visible effect. Do not repeat them. "
+    'Re-observe the screen, scroll to reveal hidden targets, use find "text" '
+    "to locate the target, try a keyboard shortcut instead, or if the task "
+    'is blocked, finish with done "could not ...: <reason>".'
+)
+
+# Cycle guard (MiniSkydive runtime.py's _detect_cycle): a period-2 or
+# period-3 pattern of mutating-action signatures repeated twice in a row
+# holds the action that would complete the third round. Period 1 is the
+# repeat cap's business, so it is not detected here. The signature window
+# keeps two full periods of the largest cycle.
+CYCLE_PERIODS = (2, 3)
+CYCLE_WINDOW = 2 * max(CYCLE_PERIODS)
+
 
 @dataclass
 class BrainConfig:
@@ -246,6 +268,20 @@ class Brain:
         # did; any different mutating action restarts the streak.
         self._repeat_sig: str | None = None
         self._repeat_streak: int = 0
+        # Cycle guard (MiniSkydive): the signatures of the mutating actions
+        # that passed the guards, newest last. A period-2/3 pattern repeated
+        # twice in the tail means the next action would complete a third
+        # round: it is held. A held action never acted, so it never enters
+        # the window.
+        self._cycle_sigs: list[str] = []
+        # Plan B hint (icode-dive): consecutive stuck turns (a turn whose
+        # actions drew no visible effect, or whose dispatches a guard held),
+        # and the turn of the last stuck one so only consecutive turns count.
+        self._stuck_streak: int = 0
+        self._last_stuck_turn: int | None = None
+        # A loop was detected in this run (the plan-B hint fired or a cycle
+        # was held): the verifier is told to be strict about the done.
+        self._loop_seen: bool = False
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         # The planner's `expect "..."` claim about its mutating actions: the
@@ -278,6 +314,24 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self.task = text
+
+    def _note_stuck(self, turn: int) -> None:
+        """One stuck turn for the plan-B hint (icode-dive's
+        noChangeRecoveryHint): a turn whose actions drew no visible effect, or
+        whose dispatches a guard held. Three consecutive stuck turns add the
+        prescriptive hint once and restart the counter — the guards keep
+        holding, but the planner also gets a concrete plan B instead of holds
+        alone. Several marks inside one turn count once; a turn without one
+        breaks the streak."""
+        if self._last_stuck_turn == turn:
+            return
+        self._stuck_streak = self._stuck_streak + 1 if self._last_stuck_turn == turn - 1 else 1
+        self._last_stuck_turn = turn
+        if self._stuck_streak >= NO_EFFECT_HINT_TURNS:
+            self._stuck_streak = 0
+            self._loop_seen = True
+            self.feedback.append(PLAN_B_HINT)
+            self._log("plan_b_hint", turn=turn)
 
     def _cursor_px(self, frame: Frame) -> tuple[int, int] | None:
         if not self.cursor or frame.display is None:
@@ -436,8 +490,33 @@ class Brain:
                         "it is not working, try another way")
                     self.print(f"  HELD {cmd.raw}: same action {self._repeat_streak} times in a row")
                     self._log("held_repeat", line=cmd.raw, signature=sig, streak=self._repeat_streak)
+                    self._note_stuck(timing.turn)
                     self._finish_timing(timing)
                     return
+                # Cycle guard (MiniSkydive runtime.py): when the recent
+                # signatures end with a period-2 or period-3 pattern repeated
+                # twice in a row (A, B, A, B / A, B, C, A, B, C), this action
+                # would complete the third round: hold it and say the loop.
+                # The held action never completed a round, so it never enters
+                # the window: trying it again is held again.
+                period = _cycle_period(self._cycle_sigs)
+                if period and sig == self._cycle_sigs[-period]:
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    loop = ", ".join(self._cycle_sigs[-2 * period:])
+                    self.confirmed.append(f"{cmd.as_written} (held: going round in a loop)")
+                    self.feedback.append(
+                        f"{cmd.as_written} NOT run: you are going round in a loop ({loop}); change strategy")
+                    self.print(f"  HELD {cmd.raw}: going round in a loop ({loop})")
+                    self._log("held_cycle", line=cmd.raw, signature=sig, period=period)
+                    self._loop_seen = True
+                    self._note_stuck(timing.turn)
+                    self._finish_timing(timing)
+                    return
+                self._cycle_sigs.append(sig)
+                del self._cycle_sigs[:-CYCLE_WINDOW]
             # The same action drew no visible change last time and the screen
             # has not changed since: running it again would just repeat the
             # silence (the opensky-style guard).
@@ -455,6 +534,7 @@ class Brain:
                         f"{cmd.as_written} NOT run: it had no visible effect last time; try something else")
                     self.print(f"  HELD {cmd.raw}: no visible effect last time")
                     self._log("held_no_effect", line=cmd.raw, signature=sig)
+                    self._note_stuck(timing.turn)
                     self._finish_timing(timing)
                     return
         if not self.cfg.dry_run and _types_or_submits(cmd):
@@ -918,6 +998,7 @@ class Brain:
         for sig in [s for s, (_, since) in self._no_effect.items() if self.ring.changed_after(since) is not None]:
             del self._no_effect[sig]
         lines = []
+        stuck_turn = None  # the acting turn the marked lines belong to (pending effects are one turn's)
         for sig, timing, watcher, _ in pending:
             if not watcher.done() or timing.dispatched_t is None or timing.app_response_t is not None:
                 continue  # still deciding, or the screen reacted to it
@@ -925,12 +1006,17 @@ class Brain:
                 continue  # the reaction arrived just after the watcher gave up
             self._no_effect[sig] = (timing.command, timing.dispatched_t)
             lines.append(timing.command)
+            stuck_turn = timing.turn
         if lines:
             self.feedback.append(
                 f"No visible change after: {'; '.join(lines)}. Look at the new screenshot; "
                 "do not repeat these or assume they worked."
             )
             self._log("no_visible_effect", lines=lines)
+            # The acting turn ended without a visible effect: one stuck turn
+            # for the plan-B hint counter (icode-dive).
+            if stuck_turn is not None:
+                self._note_stuck(stuck_turn)
 
     async def _check_expect_effect(self, frame: Frame, early: asyncio.Task | None = None) -> None:
         """Live, at the start of a turn: check the previous turn's expected
@@ -1538,7 +1624,7 @@ class Brain:
         answers = await self._decide(
             questions,
             text=f"Task: {self.task}\nExpected effect: everything the task asks for is complete."
-            + await self._app_state(frame) + await self._focus_state(),
+            + await self._app_state(frame) + await self._focus_state() + _verifier_loop_note(self._loop_seen),
             images=[frame],
         )
         if not answers:
@@ -1581,7 +1667,8 @@ class Brain:
             questions.append(dq.effect(checked))
         answers = await self._decide(
             questions,
-            text=f"Task: {self.task}" + evidence + await self._app_state(frame) + await self._focus_state(),
+            text=f"Task: {self.task}" + evidence + await self._app_state(frame) + await self._focus_state()
+            + _verifier_loop_note(self._loop_seen),
             images=[frame],
         )
         if not answers:
@@ -2030,6 +2117,23 @@ def _effect_signature(cmd: Command) -> str | None:
     if cmd.verb == "type":
         return "type " + a["text"]
     return None
+
+
+def _cycle_period(sigs: list[str]) -> int:
+    """2 or 3 when the tail of `sigs` shows the same period repeated twice in
+    a row (A, B, A, B or A, B, C, A, B, C), else 0 — MiniSkydive's
+    _detect_cycle, minus period 1: the repeat cap owns that one."""
+    for k in CYCLE_PERIODS:
+        if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k:-k]:
+            return k
+    return 0
+
+
+def _verifier_loop_note(loop_seen: bool) -> str:
+    """The note the verifier gets when a loop was detected in this run
+    (MiniSkydive's loop_note): a run that went round in a loop is exactly the
+    one whose done must not be rubber-stamped."""
+    return "\nLoop detected in this run: be strict" if loop_seen else ""
 
 
 def _region_mean_diff(before: Frame, after: Frame, x: int, y: int) -> float | None:

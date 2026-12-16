@@ -32,4 +32,6 @@ systemctl --user daemon-reload
   then `freefall run --voice` (the mic is read with PipeWire's `pw-record`).
 - Dictation in a terminal: `python3 freefall_dictate.py` prints the order on stdout
   (Enter = done, Tab = type instead, Esc = cancel). It switches a Bluetooth headset to
-  its mic profile while listening and restores it after.
+  its mic profile while listening and restores it after. On a cold start the precise
+  model is still loading: the live text shows first and the precise one replaces it as
+  soon as it lands (at most `FREEFALL_DICTATE_FINAL_MAX_S`, 25 s by default).

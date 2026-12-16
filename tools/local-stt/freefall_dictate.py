@@ -4,7 +4,9 @@
 Listens on the microphone with PipeWire (`pw-record`) and shows the live
 transcript from the local freefall-stt server (Nemotron streaming). When you
 pause, the whole recording is transcribed again with the more accurate model
-(Cohere Nano) and shown; it is accepted after a short countdown.
+(Cohere Nano). On a cold start that model is still loading, so the quick live
+text takes the screen first and the precise one replaces it the moment it
+lands; the text is accepted after a short countdown.
 
 Keys while listening:  Enter = done  ·  Tab = type instead  ·  Esc = cancel
 Keys on the result:    Enter = accept now  ·  e = edit  ·  Esc = cancel
@@ -17,7 +19,8 @@ A Bluetooth headset in music mode (A2DP) has no microphone: the script switches
 it to headset mode while listening and restores the previous profile after.
 
 Env: FREEFALL_STT_URL (http://127.0.0.1:8085/v1), FREEFALL_STT_SOCKET,
-FREEFALL_DICTATE_SOURCE (PipeWire source), FREEFALL_DICTATE_ACCEPT_S (2).
+FREEFALL_DICTATE_SOURCE (PipeWire source), FREEFALL_DICTATE_ACCEPT_S (2),
+FREEFALL_DICTATE_FINAL_WAIT_S (6), FREEFALL_DICTATE_FINAL_MAX_S (25).
 """
 from __future__ import annotations
 
@@ -60,6 +63,8 @@ _MSG = {
         "loading": "Habla · (el texto saldrá al cargar el reconocimiento)", "listening": "Te escucho, habla",
         "transcribing": "Transcribiendo…", "loading_final": "aún está cargando", "failed": "falló",
         "fallback": "El modelo preciso {why}; uso el texto en directo (edítalo con e si hace falta).",
+        "silent": "no entendió nada",
+        "corrected": "✓ texto corregido por el modelo preciso",
         "nothing": "No he entendido nada.", "hint": "({n} s · Enter = ya · e = editar · Esc = cancelar)",
         "cancelled": "Cancelado.",
     },
@@ -70,6 +75,8 @@ _MSG = {
         "loading": "Speak · (text shows up once recognition has loaded)", "listening": "Listening, go ahead",
         "transcribing": "Transcribing…", "loading_final": "is still loading", "failed": "failed",
         "fallback": "The precise model {why}; using the live text (press e to edit it).",
+        "silent": "heard nothing",
+        "corrected": "✓ text corrected by the precise model",
         "nothing": "I did not catch anything.", "hint": "({n} s · Enter = now · e = edit · Esc = cancel)",
         "cancelled": "Cancelled.",
     },
@@ -77,6 +84,18 @@ _MSG = {
 M = _MSG.get(LANG, _MSG["en"])
 NO_SPEECH_S = 12.0
 FINAL_WAIT_S = float(os.environ.get("FREEFALL_DICTATE_FINAL_WAIT_S", "6"))
+# Total patience for the precise transcript. On a cold start the model is
+# still loading and may answer long after FINAL_WAIT_S; the quick text is
+# shown meanwhile and the precise one replaces it whenever it lands.
+FINAL_MAX_S = float(os.environ.get("FREEFALL_DICTATE_FINAL_MAX_S", "25"))
+# While the precise transcript is still pending the countdown may not accept
+# by itself before FINAL_WAIT_S + GRACE_S have passed since the user stopped
+# speaking: a late correction needs time to land.
+GRACE_S = 4.0
+# A Bluetooth mic emits ~1.5 s of exact zeros while the link wakes up; the
+# precise transcription keeps only a short margin before the first real
+# sample, which saves the model time without changing the result.
+TRIM_KEEP_S = 0.2
 # The server marks an endpoint after 0.8 s of silence; we wait this much more
 # before closing, so a pause between two sentences does not cut the order.
 PAUSE_S = float(os.environ.get("FREEFALL_DICTATE_PAUSE_S", "1.0"))
@@ -196,6 +215,24 @@ def wav_bytes(pcm: bytes) -> bytes:
     return buf.getvalue()
 
 
+def trim_leading_zeros(pcm: bytes, rate: int, keep_s: float) -> bytes:
+    """Cut the digital silence at the start of `pcm` (mono s16le): a Bluetooth
+    mic emits exact zeros while the link wakes up and they only slow the
+    precise model down. Keep `keep_s` of silence before the first non-zero
+    sample so the onset of the first word is never cut. Returns b"" when the
+    recording is all silence."""
+    step = 2  # one s16le sample
+    first = -1
+    for i in range(0, len(pcm) - len(pcm) % step, step):
+        if pcm[i] or pcm[i + 1]:
+            first = i
+            break
+    if first < 0:
+        return b""
+    margin = int(keep_s * rate) * step
+    return pcm[max(0, first - margin):]
+
+
 # --- server -----------------------------------------------------------------------
 
 def start_server() -> None:
@@ -259,6 +296,93 @@ def typed(prefill: str = "") -> str:
         return ""
     finally:
         readline.set_startup_hook()
+
+
+# --- final choice -----------------------------------------------------------------
+
+class FinalChoice:
+    """Which text the accept step shows and when the countdown may accept it
+    on its own. A cold start makes the precise model answer late: the quick
+    live text is shown first and the precise one replaces it when it lands,
+    restarting the countdown. Once the user accepts or edits, the text is
+    final. All times are monotonic values the caller passes in, so this is
+    pure decision logic that can be tested without a terminal.
+
+    `earliest_auto_s` is how long after the user stopped speaking the countdown
+    may accept without the user pressing anything; 0 means "no guard", as when
+    the precise text is already in hand.
+    """
+
+    def __init__(self, accept_s: float, earliest_auto_s: float = 0.0):
+        self.accept_s = accept_s
+        self.earliest_auto_s = earliest_auto_s
+        self.shown = ""
+        self.corrected = False  # the precise text replaced the quick one
+        self.locked = False     # the user accepted or edited: no more replacement
+        self._deadline = 0.0
+        self._stop_at = 0.0
+
+    def on_quick(self, text: str, now: float) -> None:
+        """Show `text` (the quick live transcript) and start the countdown.
+        `now` is when the user stopped speaking; the countdown may not accept
+        by itself before now + earliest_auto_s, so a late correction still
+        gets a chance."""
+        self._stop_at = now
+        self.shown = text
+        self._deadline = max(now + self.accept_s, now + self.earliest_auto_s)
+
+    def on_precise(self, text: str, now: float) -> bool:
+        """The precise transcript arrived. When it differs from the shown text
+        and the user has not accepted or edited yet, replace it and restart
+        the countdown; returns True so the caller announces the correction."""
+        if self.locked or not text or text == self.shown:
+            return False
+        self.shown = text
+        self.corrected = True
+        self._deadline = max(now + self.accept_s, self._stop_at + self.earliest_auto_s)
+        return True
+
+    def on_user_accept(self) -> None:
+        """The user pressed Enter or chose to edit: the shown text is final."""
+        self.locked = True
+
+    def should_accept(self, now: float) -> bool:
+        """True when the countdown may accept the shown text by itself."""
+        return now >= self._deadline
+
+    @property
+    def deadline(self) -> float:
+        """Monotonic time at which the countdown may accept on its own."""
+        return self._deadline
+
+
+class PreciseResult:
+    """One slot for the background precise transcription: the countdown waits
+    on `done` while the quick text is shown, then reads `.text` ("" when the
+    model timed out, errored or heard nothing) and `.error`."""
+
+    def __init__(self):
+        self._done = threading.Event()
+        self.text = ""
+        self.error: Exception | None = None
+
+    def run(self, pcm: bytes) -> None:
+        """Thread body: transcribe `pcm`, capturing the outcome either way so
+        a cold-start load never crashes the dictation."""
+        try:
+            self.text = transcribe(pcm, timeout=FINAL_MAX_S)
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self._done.set()
+
+    @property
+    def done(self) -> bool:
+        return self._done.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        """True when the transcription finished within `timeout` seconds."""
+        return self._done.wait(timeout)
 
 
 # --- main -------------------------------------------------------------------------
@@ -339,6 +463,9 @@ def listen() -> tuple[str, bytes]:
             paused = (state["segments"] and not state["partial"]
                       and time.monotonic() - state["last"] > PAUSE_S)
             if k == "enter" or paused:
+                # When the user stopped speaking; the precise-transcript guard
+                # in main() is measured from here.
+                listen.last_stop = time.monotonic()  # type: ignore[attr-defined]
                 if k == "enter":
                     time.sleep(0.3)  # keep the last syllable
                 listen.last_partial = spoken()  # type: ignore[attr-defined]
@@ -394,39 +521,77 @@ def main() -> int:
             line("")
             return 1
         if kind == "audio":
-            pcm = value
-            line(f"{D}{M['transcribing']}{R}")
+            # Cut the Bluetooth wake-up zeros before the precise model: same
+            # result, less audio to process.
+            pcm = trim_leading_zeros(value, SR, TRIM_KEEP_S)
             quick = getattr(listen, "last_partial", "")
-            try:
-                # With live text in hand, do not wait long for the precise
-                # model: on a cold start it may still be loading.
-                text = transcribe(pcm, timeout=FINAL_WAIT_S if quick else 60)
-            except Exception as exc:
-                text = quick
+            t_stop = getattr(listen, "last_stop", time.monotonic())
+            line(f"{D}{M['transcribing']}{R}")
+            # The precise model may still be loading on a cold start, so the
+            # transcription runs in its own thread: the countdown runs on the
+            # quick text meanwhile and the precise one replaces it the moment
+            # it lands.
+            precise = PreciseResult()
+            threading.Thread(target=precise.run, args=(pcm,), daemon=True).start()
+            arrived = precise.wait(FINAL_WAIT_S)
+            if not arrived and not quick:
+                # Nothing to show yet: keep waiting for the precise transcript.
+                arrived = precise.wait(FINAL_MAX_S + 1.0)
+            if arrived and precise.text:
+                # The precise model answered within the wait: show its text.
+                fc = FinalChoice(ACCEPT_S)
+                fc.on_quick(precise.text, time.monotonic())
+            elif quick:
+                # The precise model has not answered (or heard nothing): show
+                # the quick text and keep watching for the precise one.
                 line("")
-                why = M["loading_final"] if "timed out" in str(exc) else f"{M['failed']}: {exc}"
+                if precise.error is not None:
+                    why = f"{M['failed']}: {precise.error}"
+                elif not arrived:
+                    why = M["loading_final"]
+                else:
+                    why = M["silent"]
                 say(f"{D}{M['fallback'].format(why=why)}{R}")
-            if not text:
-                line(f"{D}{M['nothing']}{R}")
-                say()
+                if precise.done:
+                    # The model already answered (or failed): no correction is
+                    # coming anymore, so a plain countdown suffices.
+                    fc = FinalChoice(ACCEPT_S)
+                    fc.on_quick(quick, time.monotonic())
+                else:
+                    # The precise transcript may still land: hold the countdown
+                    # until FINAL_WAIT_S + GRACE_S after the user stopped
+                    # speaking, so a late correction gets time to arrive.
+                    fc = FinalChoice(ACCEPT_S, FINAL_WAIT_S + GRACE_S)
+                    fc.on_quick(quick, t_stop)
+            else:
+                # Neither the precise nor the quick text: nothing to accept.
+                line("")
+                say(f"{D}{M['nothing']}{R}")
                 return 1
-            deadline = time.monotonic() + ACCEPT_S
             while True:
-                left = deadline - time.monotonic()
-                hint = M["hint"].format(n=f"{max(0, left):.0f}")
-                line(f"{GREEN}→{R} {B}{fit(text, len(hint) + 4)}{R}  {D}{hint}{R}")
-                if left <= 0:
+                now = time.monotonic()
+                if precise.done and fc.on_precise(precise.text, now):
+                    # A late precise transcript replaced the quick one: one
+                    # line of notice, and the countdown below restarts.
+                    line("")
+                    say(f"{GREEN}{M['corrected']}{R}")
+                hint = M["hint"].format(n=f"{max(0.0, fc.deadline - now):.0f}")
+                line(f"{GREEN}→{R} {B}{fit(fc.shown, len(hint) + 4)}{R}  {D}{hint}{R}")
+                if fc.should_accept(now):
                     break
-                k = key(min(0.2, left))
+                k = key(min(0.2, max(0.0, fc.deadline - time.monotonic())))
                 if k == "enter":
+                    fc.on_user_accept()
                     break
                 if k == "esc":
                     line("")
                     say(f"{D}{M['cancelled']}{R}")
                     return 1
                 if k in ("e", "E", "tab"):
+                    fc.on_user_accept()
                     kind = "edit"
                     break
+            text = fc.shown
             say()
         if kind in ("text", "edit"):
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)

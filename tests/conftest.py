@@ -54,6 +54,14 @@ def _no_real_hyprland_focus(monkeypatch):
 
     monkeypatch.setattr(loop, "_agent_console_focused", not_an_agent_console)
 
+    async def no_dialog_at(*a):
+        return None  # Freefall dialogs unknown: the click guard never blocks
+    monkeypatch.setattr(loop, "_freefall_dialog_at", no_dialog_at)
+
+    async def no_dialog_open():
+        return None  # dialog state unknown: the planner context says nothing
+    monkeypatch.setattr(loop, "_freefall_dialog_open", no_dialog_open)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_hyprland_binds(monkeypatch):

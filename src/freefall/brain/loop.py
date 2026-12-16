@@ -100,6 +100,16 @@ CYCLE_WINDOW = 2 * max(CYCLE_PERIODS)
 # the line is held and this exact sentence goes back as feedback.
 TARGET_CHANGED = "the window under the target changed since your screenshot; look again"
 
+# The Freefall-dialog guard (live, and dry-run too when the query works):
+# the window is Freefall's own question to the USER (confirmation, ask,
+# clarify), so a pointer action landing on it would answer the question
+# itself — the model answering its own dialog "yes" is the real failure
+# this guards. The typed-text twin holds type/press while a dialog has the
+# focus: there the answer is the user's too.
+FREEFALL_DIALOG_CLICK = (
+    "that window is Freefall's own question to the user: never click it; wait for the user's answer"
+)
+
 # The burst cap of a think turn in fast mode: the "at most 6" the planner
 # prompt has always said, now enforced in code. A fast turn may chain up to
 # BrainConfig.fast_burst_max lines instead (one capture at the end of the
@@ -324,6 +334,11 @@ class Brain:
         self.user_idle = user_idle
         self.confirmed: list[str] = []
         self.feedback: list[str] = []
+        # Questions the user answered YES to through `ask` this run. The risk
+        # judge sees them in the context of every later line (see
+        # _gate_context): a repeat of an action the user already approved is
+        # weighed by the judge, never confirmed or skipped by code.
+        self._ask_approvals: list[str] = []
         self._seen_clicks: list[tuple[int, int]] = []  # live pixel clicks of earlier turns
         self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
         self._after_reject = False  # the verifier just rejected the model's done
@@ -601,6 +616,18 @@ class Brain:
         held key or button."""
         return self.killswitch.stopped or self.interrupted.is_set()
 
+    def _gate_context(self) -> str:
+        """The context the risk judge reads for this line: the task and the
+        recent commands, plus the questions the user already answered YES to
+        through `ask` this run. Information only: the code never skips or
+        overrides a confirmation because of it (the judge decides — the real
+        failure had the judge asking to confirm on every click even right
+        after the user had approved exactly that action with an ask YES)."""
+        context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+        if self._ask_approvals:
+            context += "\n" + "\n".join(f"The user already approved: {q}" for q in self._ask_approvals[-3:])
+        return context
+
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
         if self._stopping():
             timing.extra["skipped"] = "interrupted"
@@ -635,6 +662,33 @@ class Brain:
             self._trouble = True
             self._finish_timing(timing)
             return
+        # Freefall's own dialogs ask the USER, not the model: a pointer action
+        # whose point lands on one would answer the question itself (the real
+        # failure: the model saw the confirm dialog in the capture and clicked
+        # its buttons). The point goes to global coordinates like
+        # _target_changed's and is compared with the dialog windows; dry-run
+        # is checked too when the query works (the dialog floats over the real
+        # screen either way). A failed query is "unknown": never blocks.
+        if cmd.verb in ("click", "double", "drag", "scroll", "move") or (
+                cmd.verb == "hold" and cmd.args.get("key") == "mouse"):
+            pt = action_point(cmd, self.gate.last_point)
+            if pt is None and cmd.verb == "move":
+                pt = cmd.args["x"], cmd.args["y"]
+            if pt is not None:
+                gx, gy = Mapping.for_frame(frame).to_global(pt[0], pt[1])
+                if await _freefall_dialog_at(int(round(gx)), int(round(gy))):
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    self.confirmed.append(f"{cmd.as_written} (held: Freefall's own dialog)")
+                    self.feedback.append(f"{cmd.as_written} NOT run: {FREEFALL_DIALOG_CLICK}")
+                    self.print(f"  HELD {cmd.raw}: Freefall dialog under the point")
+                    self._log("freefall_dialog_click", line=cmd.raw)
+                    self._trouble = True
+                    self._note_stuck(timing.turn)
+                    self._finish_timing(timing)
+                    return
         if not self.cfg.dry_run and not self.cfg.guide and cmd.verb in MUTATING:
             # Repeat cap (DeskDive's RepeatGuard): the Nth identical mutating
             # action in a row is held whatever the screen did, because the
@@ -728,6 +782,25 @@ class Brain:
                 self._trouble = True
                 self._finish_timing(timing)
                 return
+            if focus and _is_confirm_dialog(focus):
+                # The focused window is Freefall's own question to the user
+                # (confirm, ask or clarify): typed text or a bare Enter would
+                # answer it — the answer is the user's, never the model's.
+                # Unknown focus (None: hyprctl failed) never blocks.
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (held: Freefall's dialog has the focus)")
+                self.feedback.append(
+                    f"{cmd.as_written} NOT run: the focused window is Freefall's own question to the user: "
+                    "never type into it or press keys there; the answer is the user's. Wait.")
+                self.print(f"  HELD {cmd.raw}: Freefall dialog has the focus")
+                self._log("freefall_dialog_focus", line=cmd.raw, focus=focus)
+                self._trouble = True
+                self._note_stuck(timing.turn)
+                self._finish_timing(timing)
+                return
             if not _mentions_agent_console(self.task) and await _agent_console_focused():
                 # The user's own console: the focused window's process runs
                 # an AI agent (Claude Code, herdr, ...), so typed text and a
@@ -813,7 +886,7 @@ class Brain:
             self._turn_expect = cmd.args["text"]
 
         if assessment is None:
-            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            context = self._gate_context()
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
         assessed: Verdict = await assessment
         # A confirmation can stay open for up to 60 s: remember the focused
@@ -1529,6 +1602,11 @@ class Brain:
             self._turn_windows, self._turn_focus = await asyncio.gather(_visible_clients(), _focused_identity())
         else:
             self._turn_windows, self._turn_focus = None, None
+        # A Freefall dialog on screen is the user's question, not a problem
+        # for the planner to solve: a short query (a failure says nothing,
+        # never blocks the turn) adds one line telling it to wait the dialog
+        # out instead of acting on it.
+        dialog_open = await _freefall_dialog_open()
         a = self.tasks.active()
         context = build_context(
             task=self.task,
@@ -1549,6 +1627,7 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             click_mark=mark_note,
+            freefall_dialog=bool(dialog_open),
         )
         self.feedback = []
         images = list(planner_frames) + self.extra_images
@@ -1694,7 +1773,7 @@ class Brain:
                     line_done_t=now,
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+                context = self._gate_context()
                 assessment = asyncio.create_task(self.gate.assess(p, frame, context))
                 assessments.append(assessment)
                 queue.put_nowait((p, t, assessment))
@@ -1982,6 +2061,11 @@ class Brain:
         except Exception:
             yes = False
         answer = "YES" if yes else "NO"
+        if yes:
+            # The risk judge sees this in the context of every later line
+            # (_gate_context): a repeat of an action the user already approved
+            # is weighed by the judge, never confirmed or skipped by code.
+            self._ask_approvals.append(question)
         self.feedback.append(f"The user answered {answer} to: {question}")
         self.confirmed.append(f"ask {question!r} -> {answer}")
         self._log("ask", question=question, answer=answer)
@@ -2476,6 +2560,36 @@ def _is_confirm_dialog(focus: str | None) -> bool:
         return False
     cls, _, title = focus.partition('"')
     return "freefall" in cls.lower() or title.rstrip('"').strip() == "Freefall"
+
+
+async def _freefall_dialog_at(gx: int, gy: int) -> dict | None:
+    """Linux/Hyprland: the Freefall dialog window (confirmation, ask or
+    clarify) covering the global point (gx, gy) right now, None when no
+    dialog covers it or it cannot be known (not Linux, hyprctl unavailable
+    or failed): the dispatch guard holds only on a dialog it can see, never
+    on a guess."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import freefall_dialog_at
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(freefall_dialog_at, gx, gy), 1.0)
+    except Exception:
+        return None  # the query failed: unknown, never "a dialog is there"
+
+
+async def _freefall_dialog_open() -> bool | None:
+    """True when a Freefall dialog is open right now, False when none is,
+    None when it cannot be known (not Linux, hyprctl unavailable or failed):
+    the planner context mentions a dialog only when one is seen."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import freefall_dialogs
+
+    try:
+        return bool(await asyncio.wait_for(asyncio.to_thread(freefall_dialogs), 1.0))
+    except Exception:
+        return None  # unknown: the context says nothing rather than guessing
 
 
 async def _window_snapshot() -> list[dict] | None:

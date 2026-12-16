@@ -338,13 +338,19 @@ def monitor_reserved(display: DisplayGeometry) -> tuple[int, int, int, int] | No
 
 
 def freefall_dialogs() -> list[dict]:
-    """Freefall's own confirmation dialogs open right now, as rows with at/size
-    in logical px: the GTK script (class org.freefall.confirm) or zenity asked
-    with the exact title "Freefall" (the same convention as
-    brain/loop.py _is_confirm_dialog, narrowed to the dialog's own windows).
-    They float over the screen while the agent waits for an answer, so the
-    loop's pixel comparisons mask them out. Raises when hyprctl is
-    unavailable; callers guard and treat the failure as "unknown"."""
+    """Every window Freefall has open right now asking the USER something —
+    confirmation, ask and clarify all travel in these same windows — as rows
+    with at/size in logical px, the global space Mapping.for_frame(frame)
+    .to_global produces, so a frame point can be tested against them: the GTK
+    script (class org.freefall.confirm, tools/confirm-dialog) or zenity asked
+    with the exact title "Freefall" (gate.desktop_confirm for confirmations
+    and asks, gate.desktop_ask_text's zenity --entry for clarify; the same
+    convention as brain/loop.py _is_confirm_dialog, narrowed to the dialog's
+    own windows). They float over the screen while the agent waits for an
+    answer: the loop masks them out of its pixel comparisons and never lets
+    the model act on them (the model answering its own question is the real
+    failure). Raises when hyprctl is unavailable; callers guard and treat the
+    failure as "unknown"."""
     clients = _hyprctl_json(["clients", "-j"])
     found = []
     for c in clients:
@@ -364,6 +370,21 @@ def freefall_dialogs() -> list[dict]:
         found.append({"class": cls, "title": title,
                       "at": (float(at[0]), float(at[1])), "size": (float(size[0]), float(size[1]))})
     return found
+
+
+def freefall_dialog_at(x: float, y: float) -> dict | None:
+    """The dialog row from freefall_dialogs() covering the global point
+    (x, y), None when no dialog covers it. brain/loop.py holds a pointer
+    action whose point lands on one: the window is Freefall's own question
+    to the user, and the answer is theirs alone. Raises when hyprctl is
+    unavailable; callers guard and treat the failure as "unknown", never
+    as "no dialog"."""
+    for d in freefall_dialogs():
+        ax, ay = d["at"]
+        w, h = d["size"]
+        if ax <= x < ax + w and ay <= y < ay + h:
+            return d
+    return None
 
 
 def focused_window_detail() -> str | None:

@@ -29,6 +29,7 @@ import subprocess
 import time
 
 from . import selfinput
+from .errors import CursorLandingError
 from .events import OSEvent
 
 # evdev / uinput constants (linux/input-event-codes.h, linux/uinput.h).
@@ -92,6 +93,32 @@ LINUX_KEYCODES.update(
 )
 
 BUTTON_CODES = {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}
+
+# The pointer move is a request to the compositor, not a promise: hyprctl
+# says "ok" when the dispatch ran, but a monitor switch or a compositor hiccup
+# can leave the cursor elsewhere. A press lands wherever the cursor actually
+# is, so we verify it arrived and only press when it did. Two pixels of slack
+# cover the rounding Hyprland does on both sides; anything beyond that is a
+# real miss and the press would hit the wrong window.
+_LANDING_TOLERANCE_PX = 2
+
+
+def _read_cursor() -> tuple[int, int] | None:
+    """The real cursor position in Hyprland logical coordinates, or None.
+
+    None means "no evidence": hyprctl missing, session gone, anything unread.
+    Callers must treat it as unverifiable rather than as a miss."""
+    try:
+        from ..capture.displays_linux import cursor_position
+        pos = cursor_position()
+    except Exception:
+        return None
+    if pos is None:
+        return None
+    try:
+        return int(pos[0]), int(pos[1])
+    except (TypeError, ValueError):
+        return None
 
 
 class LinuxBackend:
@@ -207,6 +234,27 @@ class LinuxBackend:
                 detail = proc.stderr.strip() or f"exit {proc.returncode}"
                 raise OSError(f"wtype failed: {detail}")
 
+    def _verify_landing(self, x: float, y: float) -> None:
+        """Confirm the pointer actually sits at (x, y) before a press.
+
+        Move, read the real position, and retry the move once if it missed by
+        more than the tolerance. A second miss (or no reading at all) raises
+        CursorLandingError: pressing without evidence would act on whatever
+        is under the cursor, which is exactly the failure the model cannot
+        see. An unread cursor is treated as a miss — we cannot prove the
+        press is safe, so we do not make it."""
+        tx, ty = int(round(x)), int(round(y))
+        pos = _read_cursor()
+        if pos is None or abs(pos[0] - tx) > _LANDING_TOLERANCE_PX or abs(pos[1] - ty) > _LANDING_TOLERANCE_PX:
+            self._move(x, y)
+            pos = _read_cursor()
+            if pos is None or abs(pos[0] - tx) > _LANDING_TOLERANCE_PX or abs(pos[1] - ty) > _LANDING_TOLERANCE_PX:
+                detail = "position unreadable" if pos is None else f"cursor at {pos[0]}, {pos[1]}"
+                raise CursorLandingError(
+                    f"cursor did not reach the target; observe before retrying "
+                    f"(target {tx}, {ty}; {detail})"
+                )
+
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
@@ -216,6 +264,13 @@ class LinuxBackend:
             # first when the event carries coordinates, like WindowsBackend.
             if e.x is not None and e.y is not None:
                 self._move(e.x, e.y)
+                if e.kind == "mouse_down":
+                    # Only the press is verified: it is the event that commits
+                    # to a target. A move or a release that misses just acts
+                    # on whatever is under the cursor, and refusing a release
+                    # would leave the button stuck — worse than the miss it
+                    # guards.
+                    self._verify_landing(e.x, e.y)
             if e.kind in {"mouse_down", "mouse_up"}:
                 button = BUTTON_CODES.get(e.button)
                 if button is None:

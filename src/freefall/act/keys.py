@@ -34,9 +34,11 @@ ALIASES: dict[str, str] = {
     "alt": "option", "opt": "option", "⌥": "option",
     "ctrl": "control", "ctl": "control", "⌃": "control",
     "⇧": "shift",
-    "enter": "return", "ret": "return", "↩": "return",
+    "enter": "return", "ret": "return", "intro": "return", "↩": "return",
     "esc": "escape",
     "backspace": "delete", "bksp": "delete", "del": "forwarddelete",
+    # Spanish key names ("pulsa suprimir"): delete is forward delete here.
+    "suprimir": "forwarddelete", "supr": "forwarddelete",
     "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup", "page_down": "pagedown",
     "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
     "spacebar": "space", "minus": "-", "equal": "=", "equals": "=", "comma": ",",

@@ -18,6 +18,7 @@ from websockets.asyncio.server import unix_serve
 from freefall import instant
 from freefall.commands import Command, Rejected, parse_line
 from freefall.config import Config
+from freefall.platform import primary_modifier
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
 from freefall.server.session import HEADER
@@ -35,8 +36,9 @@ from freefall.server.session import HEADER
         ("please scroll down.", "scroll", dict(dy=360)),
         ("next tab", "press", dict(keys=("control", "tab"))),
         ("go to the previous tab", "press", dict(keys=("control", "shift", "tab"))),
-        ("zoom in", "press", dict(keys=("cmd", "="))),
-        ("zoom out", "press", dict(keys=("cmd", "-"))),
+        # The zoom modifier is the platform's own: cmd on macOS, ctrl elsewhere.
+        ("zoom in", "press", dict(keys=(primary_modifier(), "="))),
+        ("zoom out", "press", dict(keys=(primary_modifier(), "-"))),
         ("press cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
         ("press return", "press", dict(keys=("return",))),
@@ -45,10 +47,6 @@ from freefall.server.session import HEADER
         ("right-click here", "click", dict(button="right")),
         ("type hello world", "type", dict(text="hello world")),
         ('type "see you at 5, ok"', "type", dict(text="see you at 5, ok")),
-        ("open Safari", "open", dict(text="Safari")),
-        ("open the Downloads folder", "open", dict(text="Downloads")),
-        ("open System Settings", "open", dict(text="System Settings")),
-        ("open ~/Projects", "open", dict(text="~/Projects")),
     ],
 )
 def test_grammar_matches(text, kind, extra):
@@ -56,6 +54,26 @@ def test_grammar_matches(text, kind, extra):
     assert m is not None and m.kind == kind
     for k, v in extra.items():
         assert getattr(m, k) == v
+
+
+@pytest.mark.parametrize(
+    "text, name",
+    [
+        ("open Safari", "Safari"),
+        ("open the Downloads folder", "Downloads"),
+        ("open System Settings", "System Settings"),
+        ("open ~/Projects", "~/Projects"),
+    ],
+)
+def test_open_matches_where_the_client_can_open(monkeypatch, text, name):
+    # "open X" is instant only where the client can open apps (macOS); on
+    # Linux it goes to the model (tested in test_instant_es.py). Pin darwin so
+    # the assertion reads the same on every host.
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    m = instant.match(text)
+    assert m is not None and m.kind == "open" and m.text == name
 
 
 @pytest.mark.parametrize(
@@ -97,7 +115,12 @@ def test_again_and_a_little_more_only_within_15_s_of_a_scroll():
     assert instant.plan(instant.match("a bit more", last_scroll=(0, 0, -40), now=1), 10, 10) == ["scroll 5 5 0 -40"]
 
 
-def test_plan_lines_parse_and_pass_through_the_gate():
+def test_plan_lines_parse_and_pass_through_the_gate(monkeypatch):
+    import sys
+
+    # Pin darwin: the "open" line below is instant only where the client can
+    # open apps, and the zoom line then reads the macOS shortcut (cmd).
+    monkeypatch.setattr(sys, "platform", "darwin")
     lines = []
     for text in ["scroll down", "next tab", "zoom in", "press cmd+t", "type hi", "open Safari"]:
         lines += instant.plan(instant.match(text), 640, 400)
@@ -122,9 +145,10 @@ def test_plan_lines_parse_and_pass_through_the_gate():
 def test_open_is_a_gated_command(monkeypatch):
     import sys
 
-    # instant.plan emits mac-convention combos (cmd+= to zoom) whatever the
-    # host is, and only the macOS safe list carries them; pin darwin so the
-    # navigation assertions below read the same everywhere.
+    # instant.plan emits the platform's own zoom shortcut (primary_modifier),
+    # so pin darwin and the navigation assertions below read cmd+= and the
+    # macOS safe list everywhere; on Linux the same lines would be ctrl+= and
+    # the Linux safe list (test_instant_es.py covers that).
     monkeypatch.setattr(sys, "platform", "darwin")
     cmd = parse_line('open "Safari"')
     assert isinstance(cmd, Command) and cmd.verb == "open" and cmd.args["text"] == "Safari"
@@ -296,6 +320,12 @@ def test_instant_runs_through_gate_and_mode(monkeypatch):
 
 def test_again_repeats_the_last_scroll_and_click_uses_the_pointer(monkeypatch):
     NoNetwork(monkeypatch)
+    import sys
+
+    # The last step asserts the client's open refusal is mapped to plain
+    # words: "open X" is instant only where the client can open apps, so pin
+    # darwin and the whole flow reads the same on every host.
+    monkeypatch.setattr(sys, "platform", "darwin")
 
     async def run():
         async with client("drive") as (ws, s):

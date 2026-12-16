@@ -315,12 +315,15 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 |---|---|
 | scroll up / down [N], scroll down a bit | `scroll` at the pointer (push to talk) or the screen centre |
 | next tab, previous tab | `press control+tab`, `press control+shift+tab` |
-| zoom in, zoom out | `press cmd+=`, `press cmd+-` |
+| zoom in, zoom out | `press cmd+=`, `press cmd+-` (the platform's modifier: ctrl on Windows and Linux) |
 | press cmd+t, press return | `press ...` |
 | click, double click, right click | at the pointer when you release ⌃Space |
 | type hello, type "see you at 5, ok" | `type "..."` (quote text that reads like a task) |
-| open Safari, open the Downloads folder | `open "..."`: Background opens without taking focus, Drive brings it forward, Dry-run only checks the name |
+| open Safari, open the Downloads folder | `open "..."`: Background opens without taking focus, Drive brings it forward, Dry-run only checks the name. macOS only: on Linux the Linux client cannot open apps, so the phrase goes to the model |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
+| Spanish: baja / sube, desplázate hacia abajo, pestaña siguiente / anterior, nueva pestaña, cierra la pestaña, recarga la página, amplía / reduce el zoom, pulsa intro, escribe hola, otra vez | the same lines as the English equivalents (accents, case and final punctuation are ignored) |
+
+The CLI tries them too: `freefall run --text "nueva pestaña"` prints `instant: press control+t` and runs it through the same safety gate and mode, with no model call.
 
 Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
 

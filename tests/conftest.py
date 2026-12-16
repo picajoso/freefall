@@ -3,9 +3,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _no_real_hyprland_focus(monkeypatch):
-    """Tests never ask the real compositor which window is focused or which
-    binds toggle: results would depend on the developer's desktop. Tests that
-    need them patch these themselves."""
+    """Tests never ask the real compositor which window is focused, which
+    binds toggle or which windows are open: results would depend on the
+    developer's desktop. Tests that need them patch these themselves."""
     import freefall.brain.loop as loop
 
     async def no_focus():
@@ -18,6 +18,11 @@ def _no_real_hyprland_focus(monkeypatch):
         return []
 
     monkeypatch.setattr(loop, "_window_lines", no_windows)
+
+    async def no_addresses():
+        return None  # window list unknown: a launch watch relies on frames only
+
+    monkeypatch.setattr(loop, "_window_addresses", no_addresses)
 
 
 @pytest.fixture(autouse=True)

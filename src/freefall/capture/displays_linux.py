@@ -77,6 +77,18 @@ def focused_window() -> str:
     return f'{win["class"]} "{title}"'
 
 
+def window_addresses() -> list[str]:
+    """The address of every Hyprland client window, in hyprctl order.
+
+    A launched app can open its window before the screenshot shows a change
+    (the terminal of super+return takes seconds to appear), so the brain
+    compares this list before and after a launch press: an address that was
+    not there is the reaction. Raises when hyprctl is unavailable; callers
+    guard."""
+    clients = _hyprctl_json(["clients", "-j"])
+    return [str(c["address"]) for c in clients if isinstance(c, dict) and c.get("address")]
+
+
 _SHELLS = {"bash", "sh", "zsh", "fish", "dash", "nu", "sudo", "login"}
 
 

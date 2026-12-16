@@ -42,6 +42,13 @@ DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 # denied or failed command.
 STOPPED_BEFORE_SEND = "stopped_before_send"
 
+# How long the app-response watcher waits for a launch combo (a press whose
+# Hyprland bind starts an app or opens the menu, hyprbinds.LAUNCH_WORDS):
+# apps take seconds to appear, and the normal short wait called a still
+# loading terminal "no effect". BrainConfig.app_launch_timeout_s overrides it
+# per run.
+LAUNCH_RESPONSE_TIMEOUT_S = 4.0
+
 
 @dataclass
 class BrainConfig:
@@ -51,6 +58,9 @@ class BrainConfig:
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
+    # A launch press waits this long instead of app_response_timeout_s: the
+    # app it opens may take seconds to appear on screen.
+    app_launch_timeout_s: float = LAUNCH_RESPONSE_TIMEOUT_S
     dry_run: bool = True
     verify_done: bool = True
     done_threshold: float = 0.5  # step_done below this: keep going, or report unverified
@@ -178,8 +188,9 @@ class Brain:
         self._last_dispatch_t: float | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         # Mutating actions still waiting for their app-response watcher:
-        # (signature, timing, watcher task). Resolved at the next turn start.
-        self._pending_effects: list[tuple[str, ActionTiming, asyncio.Task]] = []
+        # (signature, timing, watcher task, launch flag). Resolved at the
+        # next turn start.
+        self._pending_effects: list[tuple[str, ActionTiming, asyncio.Task, bool]] = []
         # Signatures of live actions that drew no visible change -> the line
         # as written and the dispatch time. A repeat of one is held until the
         # ring keeps a changed frame after that dispatch time.
@@ -622,19 +633,77 @@ class Brain:
                 self.feedback.append("AX at inspect center: " + " < ".join(e.label() for e in chain[:3]))
 
     # -------------------------------------------------------------- app watch
-    async def _watch_app_response(self, timing: ActionTiming) -> None:
+    async def _watch_app_response(self, timing: ActionTiming, launch: bool = False) -> None:
+        """Wait (bounded) for the screen to react to a mutating action.
+
+        A launch combo waits up to app_launch_timeout_s instead of
+        app_response_timeout_s: apps take seconds to appear, and the short
+        wait is what once marked a still loading terminal as no-effect. A
+        launch press also counts a brand new Hyprland window as the
+        reaction even while the frame has not changed yet: the app's window
+        exists before the screenshot shows it.
+        """
         if timing.dispatched_t is None:
             return
-        f = await self.ring.wait_change_after(timing.dispatched_t, self.cfg.app_response_timeout_s)
-        if f is not None:
-            timing.app_response_t = f.t
-            timing.extra["app_frame_seq"] = f.seq
+        timeout = self.cfg.app_launch_timeout_s if launch else self.cfg.app_response_timeout_s
+        frame_wait = asyncio.ensure_future(self.ring.wait_change_after(timing.dispatched_t, timeout))
+        win_wait = None
+        if launch:
+            # The windows open right now are the baseline; a launched app
+            # needs longer than this query to create its window. None when
+            # hyprctl is unavailable: then only the frame can react.
+            base = await _window_addresses()
+            if base is not None:
+                deadline = asyncio.get_running_loop().time() + timeout
+                win_wait = asyncio.ensure_future(self._wait_new_window(base, deadline))
+        try:
+            if win_wait is None:
+                f = await frame_wait
+                if f is not None:
+                    timing.app_response_t = f.t
+                    timing.extra["app_frame_seq"] = f.seq
+                return
+            done, _ = await asyncio.wait({frame_wait, win_wait}, return_when=asyncio.FIRST_COMPLETED)
+            f = frame_wait.result() if frame_wait.done() else None
+            if f is not None:
+                timing.app_response_t = f.t
+                timing.extra["app_frame_seq"] = f.seq
+                return
+            # No changed frame yet: the window watch still runs to the
+            # deadline, a slow app's window can appear right after the frame
+            # watch gave up and before the frame changes.
+            if not win_wait.done():
+                await win_wait
+            if win_wait.result():
+                timing.app_response_t = self.clock.now()
+                timing.extra["new_window"] = True
+        finally:
+            frame_wait.cancel()
+            if win_wait is not None:
+                win_wait.cancel()
+
+    async def _wait_new_window(self, base: frozenset[str], deadline: float) -> bool:
+        """Poll Hyprland until a window address beyond `base` shows up
+        (True) or the deadline passes (False). hyprctl clients is the ground
+        truth in the gap where a launched app has its window but the frame
+        has not changed yet."""
+        loop = asyncio.get_running_loop()
+        while True:
+            cur = await _window_addresses()
+            if cur is not None and any(a not in base for a in cur):
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.25, remaining))
 
     async def _resolve_no_effect(self) -> None:
         """Live turns only, before the context is built. Wait (bounded) for
-        the previous turn's app-response watchers, then tell the model once
-        which mutating actions drew no visible change and remember their
-        signatures: a repeat of one is held until the screen changes again.
+        the previous turn's app-response watchers — up to the launch timeout
+        when one of them watches a launch combo, or a still loading app
+        would be called no-effect — then tell the model once which mutating
+        actions drew no visible change and remember their signatures: a
+        repeat of one is held until the screen changes again.
         The ring keeps only changed frames, so a timed-out watcher means
         nothing visibly reacted within the timeout, not that the app ignored
         the input; the feedback says exactly that."""
@@ -642,12 +711,14 @@ class Brain:
             return
         pending = self._pending_effects
         self._pending_effects = []
-        await asyncio.wait([w for _, _, w in pending], timeout=self.cfg.app_response_timeout_s + 0.5)
+        cap = max(self.cfg.app_launch_timeout_s if launch else self.cfg.app_response_timeout_s
+                  for _, _, _, launch in pending)
+        await asyncio.wait([w for _, _, w, _ in pending], timeout=cap + 0.5)
         # A changed frame since the verdict means repeating may make sense now.
         for sig in [s for s, (_, since) in self._no_effect.items() if self.ring.changed_after(since) is not None]:
             del self._no_effect[sig]
         lines = []
-        for sig, timing, watcher in pending:
+        for sig, timing, watcher, _ in pending:
             if not watcher.done() or timing.dispatched_t is None or timing.app_response_t is not None:
                 continue  # still deciding, or the screen reacted to it
             if self.ring.changed_after(timing.dispatched_t) is not None:
@@ -753,13 +824,17 @@ class Brain:
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
-                    w = asyncio.create_task(self._watch_app_response(timing))
+                    # A launch combo's app may take seconds to appear: its
+                    # watcher waits the launch timeout and counts a new
+                    # Hyprland window as the reaction (see _watch_app_response).
+                    launch = cmd.verb == "press" and _is_launch_combo(frozenset(cmd.args["keys"]))
+                    w = asyncio.create_task(self._watch_app_response(timing, launch=launch))
                     watchers.append(w)
                     self._watchers.append(w)
                     if timing.extra.get("verdict") != "deny":
                         sig = _effect_signature(cmd)
                         if sig is not None:
-                            self._pending_effects.append((sig, timing, w))
+                            self._pending_effects.append((sig, timing, w, launch))
 
         assessments = []
         disp_task = asyncio.create_task(dispatcher())
@@ -1332,6 +1407,32 @@ def _toggle_combos() -> set:
     from .prompt import hypr_toggle_combos
 
     return hypr_toggle_combos()
+
+
+def _is_launch_combo(keys: frozenset[str]) -> bool:
+    """Linux/Hyprland: True when a bind with these keys starts an app or
+    opens the menu (hyprbinds.is_launch_combo). Elsewhere there is no bind
+    table, so nothing counts as a launch combo."""
+    if not sys.platform.startswith("linux"):
+        return False
+    from ..hyprbinds import is_launch_combo
+
+    return is_launch_combo(keys)
+
+
+async def _window_addresses() -> frozenset[str] | None:
+    """Linux/Hyprland only: the address of every open window. A press that
+    launches an app can open its window before the frame changes; a new
+    address is then the reaction. None where it cannot be known (not Linux,
+    hyprctl unavailable): the watcher then relies on the frame alone."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import window_addresses
+
+    try:
+        return frozenset(await asyncio.wait_for(asyncio.to_thread(window_addresses), 1.0))
+    except Exception:
+        return None
 
 
 async def _focused_window() -> str:

@@ -38,6 +38,7 @@ DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
 
 @dataclass
 class BrainConfig:
+    say_command: str = ""  # speaks say lines (text on stdin); "" = print only
     max_turns: int = 6
     max_seconds: float = 120.0
     max_tokens: int = 600
@@ -159,6 +160,7 @@ class Brain:
         self._think_off_next = False  # retry a turn whose reasoning used the whole budget
         self.ask_text = None  # async (question) -> answer | None, set by the client
         self._prev_windows: list[str] | None = None  # window list of the previous live turn
+        self._speech: asyncio.Task | None = None  # the last queued say_command run
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -348,6 +350,9 @@ class Brain:
         elif cmd.verb == "say":
             self.print(f'say: "{cmd.args["text"]}"')
             self.said.append(cmd.args["text"])
+            if self.cfg.say_command and not self.cfg.dry_run:
+                prev = self._speech
+                self._speech = asyncio.create_task(self._speak(cmd.args["text"], prev))
         elif cmd.verb == "ask":
             await self._ask(cmd)
         elif cmd.verb == "clarify":
@@ -823,6 +828,20 @@ class Brain:
         self.confirmed.append(f"ask {question!r} -> {answer}")
         self._log("ask", question=question, answer=answer)
 
+    async def _speak(self, text: str, prev: asyncio.Task | None) -> None:
+        """Run say_command with the text on stdin, after the previous line."""
+        import shlex
+
+        if prev is not None:
+            await asyncio.gather(prev, return_exceptions=True)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *shlex.split(self.cfg.say_command), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await proc.communicate(text.encode())
+        except Exception as exc:
+            self._log("say_failed", error=str(exc)[:200])
+
     async def _clarify(self, cmd: Command) -> None:
         """A free-text question to the user (spell a misheard word)."""
         question = cmd.args["text"]
@@ -1046,6 +1065,12 @@ class Brain:
         released = self.executor.release_all()
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+        if self._speech is not None:
+            # Let the last spoken lines finish (bounded) before the run ends.
+            try:
+                await asyncio.wait_for(asyncio.shield(self._speech), 30)
+            except Exception:
+                pass
         result.timings = self.timings
         for t in self.timings:
             self._log("timing", **t.to_dict())

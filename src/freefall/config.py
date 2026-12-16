@@ -70,7 +70,7 @@ CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
     "confirmations", "exclude_bundle_ids", "provider", "stt", "live_provider", "grounder",
-    "data_dir", "runs_dir", "log_sessions", "planner_extra_body", "decider_extra_body",
+    "data_dir", "runs_dir", "log_sessions", "planner_extra_body", "decider_extra_body", "say_command",
 })
 
 # Request-body keys the OpenAI-compatible adapter sets itself; extra_body
@@ -189,6 +189,11 @@ class Config:
     # off: only the planner's own `done` ends a run (a weak judge model can
     # call a half-done task complete).
     early_done: float = 0.8
+
+    # A command that speaks each `say` line: the text goes to its stdin, one
+    # run per line, in order (e.g. tools/local-tts/freefall_say.py with Piper).
+    # "" = say lines are only printed. Never set by ./freefall.toml.
+    say_command: str = ""
 
     # storage
     runs_dir: str = "runs"

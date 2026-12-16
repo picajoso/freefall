@@ -451,3 +451,18 @@ def test_live_turns_report_windows_closed_since_the_last_turn(monkeypatch):
     asyncio.run(brain.run("close the hermes terminal"))
     second = provider.calls[1]["messages"][1].content
     assert 'closed: foot "a", running hermes' in second and "center 959 371" in second
+
+
+def test_say_lines_are_spoken_in_order_with_say_command(tmp_path):
+    out = tmp_path / "spoken.txt"
+    cmd = f"sh -c 'cat >> {out}; echo >> {out}'"
+    brain, _, _, _ = make(['say "uno"\nsay "dos"\ndone "ok"\n'], max_turns=1, dry_run=False,
+                          early_done_threshold=None, say_command=cmd)
+    asyncio.run(brain.run("t"))
+    assert out.read_text().split() == ["uno", "dos"]
+
+
+def test_say_command_is_not_trusted_from_the_working_directory():
+    from freefall.config import CWD_CONFIG_UNTRUSTED
+
+    assert "say_command" in CWD_CONFIG_UNTRUSTED

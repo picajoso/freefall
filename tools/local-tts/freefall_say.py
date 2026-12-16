@@ -8,19 +8,28 @@ FREEFALL_TTS_VOICES, default ~/.local/share/freefall-tts/voices). A voice
 name may carry a speaker suffix, "name:F" or "name:1", for multi-speaker
 voices (the speaker_id_map in the voice's .onnx.json); an unknown or
 out-of-range suffix warns on stderr and falls back to speaker 0.
+Before speaking, whole words are replaced from a pronunciation dictionary
+(tomllib TOML, one table per language) so the Spanish voice does not
+mangle English words; see tools/local-tts/tts-pronunciations.example.toml.
 Run it with the Piper venv's python:
     echo "Hola" | ~/.local/share/freefall-tts/venv/bin/python freefall_say.py
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import wave
 from pathlib import Path
 
 VOICES = Path(os.environ.get("FREEFALL_TTS_VOICES", Path.home() / ".local/share/freefall-tts/voices"))
 DEFAULTS = {"es": "es_ES-sharvard-medium:F", "en": "en_US-lessac-medium"}
+PRONUNCIATIONS = Path(os.environ.get(
+    "FREEFALL_TTS_PRONUNCIATIONS",
+    Path.home() / ".config" / "freefall" / "tts-pronunciations.toml"))
+PHONEMES = re.compile(r"\[\[.*?\]\]", re.DOTALL)
 
 
 def _speaker_info(json_path: Path) -> tuple[dict[str, int], int]:
@@ -64,12 +73,66 @@ def resolve_voice(name: str, voices_dir: Path) -> tuple[Path, int | None]:
     return model, 0
 
 
+def load_pronunciations(path: Path, lang: str) -> dict[str, str]:
+    """The [lang] table of a pronunciation TOML file.
+
+    Returns {} when the file is missing (nothing configured, the normal
+    case) or cannot be read or parsed — a file that exists but is broken
+    warns on stderr — so the text is simply spoken without a dictionary.
+    """
+    path = Path(path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        print(f"freefall_say: cannot read {path}: {exc}", file=sys.stderr)
+        return {}
+    try:
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        print(f"freefall_say: bad TOML in {path}: {exc}", file=sys.stderr)
+        return {}
+    table = data.get(lang)
+    if not isinstance(table, dict):
+        return {}
+    return {k: v for k, v in table.items() if isinstance(k, str) and isinstance(v, str) and k}
+
+
+def apply_pronunciations(text: str, table: dict[str, str]) -> str:
+    """Replace whole words or phrases of `table` in `text`, case-insensitively.
+
+    The value is inserted verbatim (Piper inline phonemes [[ ... ]] or a
+    respelling); longer keys win over shorter ones ("Claude Code" before
+    "Claude"). Text already inside [[ ... ]] is never touched.
+    """
+    if not table:
+        return text
+    keys = sorted(table, key=len, reverse=True)
+    patterns = [(re.compile(rf"(?<!\w){re.escape(key)}(?!\w)", re.IGNORECASE), table[key])
+                for key in keys]
+
+    def replace_outside(segment: str) -> str:
+        for pattern, value in patterns:
+            segment = pattern.sub(value, segment)
+        return segment
+
+    out, pos = [], 0
+    for match in PHONEMES.finditer(text):
+        out.append(replace_outside(text[pos:match.start()]))
+        out.append(match.group(0))
+        pos = match.end()
+    out.append(replace_outside(text[pos:]))
+    return "".join(out)
+
+
 def main() -> int:
-    text = " ".join(sys.stdin.read().split())[:1000]
+    text = " ".join(sys.stdin.read().split())
     if not text:
         return 0
     lang = os.environ.get("FREEFALL_UI_LANG", "es")[:2].lower()
     lang = lang if lang in DEFAULTS else "en"
+    text = apply_pronunciations(text, load_pronunciations(PRONUNCIATIONS, lang))[:1000]
     name = os.environ.get(f"FREEFALL_TTS_VOICE_{lang.upper()}", DEFAULTS[lang])
     model, speaker = resolve_voice(name, VOICES)
     if not model.exists():

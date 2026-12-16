@@ -30,3 +30,22 @@ FREEFALL_TTS_VOICE_ES=es_ES-sharvard-medium:M freefall_say.py
 
 The Spanish default is `es_ES-sharvard-medium:F`. An unknown speaker name
 or an out-of-range number warns on stderr and falls back to speaker 0.
+
+## Pronunciation dictionary
+
+The Spanish voice mispronounces English words ("Freefall" sounds like
+"frefal"), so before speaking, `freefall_say.py` replaces whole words
+(case-insensitive, longer keys first) from a TOML dictionary for the
+current language. Copy the example and edit it:
+
+```sh
+cp tools/local-tts/tts-pronunciations.example.toml ~/.config/freefall/tts-pronunciations.toml
+```
+
+The file has one table per language code (`es` / `en`, chosen with
+`FREEFALL_UI_LANG`); each entry maps a word or phrase to the text
+inserted verbatim — Piper inline phonemes `[[ ... ]]` (espeak-ng/IPA) or
+a respelled word. Text already inside `[[ ... ]]` is never touched. A
+missing file simply means no dictionary; a file that cannot be read or
+parsed warns on stderr and is ignored. Point
+`FREEFALL_TTS_PRONUNCIATIONS` at another path to override the default.

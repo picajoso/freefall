@@ -1,0 +1,30 @@
+# Tareas de ejemplo para scripts/bench_speed.py (DRY-RUN: nunca inyecta nada).
+#
+# Genera primero las imágenes fijas con:
+#     scripts/make_bench_images.py
+# y ejecuta el banco con:
+#     scripts/bench_speed.py --tasks bench/tasks.example.toml --reps 3
+#
+# Cada tarea es una frase en español (lo que "diría" el usuario) y la imagen
+# fija contra la que el cerebro planifica. Las rutas de imagen son relativas a
+# este archivo.
+
+[[task]]
+name = "abrir-gestor-descargas"
+text = "Abre el gestor de archivos y navega a la carpeta Descargas."
+image = "images/escritorio.png"
+
+[[task]]
+name = "buscar-en-navegador"
+text = "En el navegador, escribe «cómo funciona wayland» en el buscador y pulsa Enter."
+image = "images/navegador.png"
+
+[[task]]
+name = "listar-directorio"
+text = "En la terminal, lista el contenido del directorio actual."
+image = "images/terminal.png"
+
+[[task]]
+name = "elegir-carpeta"
+text = "En el gestor de archivos, haz doble clic en la carpeta proyectos."
+image = "images/gestor-archivos.png"

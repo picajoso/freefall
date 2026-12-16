@@ -466,3 +466,86 @@ def test_say_command_is_not_trusted_from_the_working_directory():
     from freefall.config import CWD_CONFIG_UNTRUSTED
 
     assert "say_command" in CWD_CONFIG_UNTRUSTED
+
+
+# ------------------------------------------------------- no-visible-effect guard
+
+
+def test_no_visible_effect_is_reported_next_turn():
+    # Live, the screen never reacts: the next turn gets one feedback line.
+    scripts = ["press super+shift+t\n", 'done "x"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, dry_run=False,
+                                       early_done_threshold=None, app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("open the terminal"))
+    assert result.status == "done" and result.turns == 2
+    assert "No visible change after: press super+shift+t" in provider.calls[1]["messages"][1].content
+    assert "do not repeat these or assume they worked" in provider.calls[1]["messages"][1].content
+
+
+def test_repeating_a_no_effect_action_is_held_until_the_screen_changes():
+    scripts = ["press super+shift+t\n", 'press super+shift+t\ndone "x"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, dry_run=False,
+                                       early_done_threshold=None, app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("open the terminal"))
+    assert result.status == "done"
+    assert any("(held: no visible effect last time)" in c for c in brain.confirmed)
+    assert any("NOT run: it had no visible effect last time" in f for f in brain.feedback)
+    # The key went down exactly once (turn 1); turn 2's repeat was held.
+    assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "t") == 1
+
+
+def test_a_changed_frame_lets_the_repeat_run():
+    scripts = ["press super+shift+t\n", 'press super+shift+t\ndone "x"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, dry_run=False,
+                                       early_done_threshold=None, app_response_timeout_s=0.01)
+    real_stream = provider.stream
+    turns = {"n": 0}
+
+    def stream(messages, **kw):
+        turns["n"] += 1
+        current = turns["n"]
+        gen = real_stream(messages, **kw)
+
+        async def wrapped():
+            if current == 2:
+                # Turn 2 already recorded the no-effect signature (resolved
+                # before the context is built); now the screen changes, so
+                # repeating the press may make sense again.
+                brain.ring.push(Frame(b"\xff\xd8changed", 1280, 831, brain.clock.now()))
+            async for chunk in gen:
+                yield chunk
+
+        return wrapped()
+
+    provider.stream = stream
+    result = asyncio.run(brain.run("open the terminal"))
+    assert result.status == "done"
+    assert not any("held: no visible effect" in c for c in brain.confirmed)
+    assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "t") == 2
+
+
+def test_dry_run_never_guards_no_effect_repeats():
+    scripts = ["press super+shift+t\n", 'press super+shift+t\ndone "x"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, early_done_threshold=None,
+                                       app_response_timeout_s=0.01)
+    result = asyncio.run(brain.run("open the terminal"))
+    assert "No visible change after" not in provider.calls[1]["messages"][1].content
+    assert not brain._no_effect and not brain._pending_effects
+    assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "t") == 2
+
+
+def test_effect_signature_normalizes_the_action():
+    from freefall.brain.loop import _effect_signature
+    from freefall.commands import parse_line
+
+    def sig(line):
+        return _effect_signature(parse_line(line, width=1280, height=831))
+
+    # Clicks within the 24 px grid match; presses match by key set; type by text.
+    assert sig("click 641 361") == sig("click 639 361")
+    assert sig("click 641 361") != sig("click 700 361")
+    assert sig("press super+shift+t") == sig("press t+shift+super")
+    assert sig("type \"hola\"") == sig("type 'hola'")
+    assert sig("scroll 100 100 0 -3") is not None
+    # Verbs that never change the screen are not guarded.
+    assert sig("wait 10") is None and sig("done \"x\"") is None and sig("note \"hi\"") is None

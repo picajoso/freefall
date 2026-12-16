@@ -31,10 +31,20 @@ def test_permanent_delete_confirms_before_the_decider(combo):
     assert not decider.calls
 
 
-@pytest.mark.parametrize("combo", ["win+l", "win+r", "alt+f4", "rightwin+r", "rightalt+f4", "option+f4"])
-def test_lock_run_and_close_are_not_hard_confirms(combo):
-    # Like quitting an app on macOS: no rule asks, the risk check decides.
+@pytest.mark.parametrize("combo", ["win+l", "win+r", "rightwin+r"])
+def test_lock_and_run_do_not_ask_by_rule(combo):
+    # Like the macOS rule: locking and Run do not ask; closing does
+    # (quits or closes below).
     assert gate.SafetyGate().rule_check(parse_line(f"press {combo}")) is None
+
+
+@pytest.mark.parametrize("combo", ["alt+f4", "rightalt+f4", "option+f4", "ctrl+f4", "ctrl+w", "ctrl+q"])
+def test_close_and_quit_confirm_on_windows(combo):
+    # Quitting an app and closing a window ask at any risk score, like
+    # deleting: a rule, not a score (the decider is never asked).
+    decider = FakeDecider({"risk": 0})
+    assert asyncio.run(gate.SafetyGate(decider).check(parse_line(f"press {combo}"))).action == "confirm"
+    assert not decider.calls
 
 
 @pytest.mark.parametrize("text", [

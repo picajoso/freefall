@@ -66,11 +66,15 @@ def test_confirmation_cannot_be_split_or_padded():
 
 
 def test_only_irreversible_actions_ask():
-    # Holds, drags, pastes, quitting and input while something is held run
-    # without a prompt; only sends, deletes, payments and credentials ask.
+    # Holds, drags, pastes and input while something is held run without a
+    # prompt; only sends, deletes, payments and credentials ask. Quitting
+    # and closing are the exception: they ask at any risk score and any
+    # setting (tests/test_gate_quit_close.py).
     gate = SafetyGate(FakeDecider({"risk": 0}))
-    for line in ("press cmd+q", "press cmd+option+escape", "press cmd+v", "drag 1 2 3 4", "hold cmd",
-                 "press q", "release cmd", "hold mouse", "move 1 1", "release mouse", "hold shift", "click 5 5"):
+    # `press q` comes before the holds: this one gate carries them across
+    # lines, and q under a held cmd is cmd+q, a close combo that asks.
+    for line in ("press cmd+option+escape", "press cmd+v", "drag 1 2 3 4", "press q", "hold cmd",
+                 "release cmd", "hold mouse", "move 1 1", "release mouse", "hold shift", "click 5 5"):
         assert run(gate.check(parse_line(line))).action == "allow", line
     local = SafetyGate(None)  # offline heuristic
     # Pixel lines say nothing about their target, so the offline check reads

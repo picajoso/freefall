@@ -252,3 +252,23 @@ def test_pick_confirm_prefers_the_terminal(monkeypatch):
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/zenity")
     assert g.pick_confirm() is g.desktop_confirm
+
+
+def test_linux_gate_asks_before_binds_that_close_or_lock(monkeypatch):
+    import sys
+
+    from freefall import hyprbinds
+    from freefall.commands import parse_line
+    from freefall.safety.gate import SafetyGate
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(hyprbinds, "_binds", [
+        {"modmask": 64, "key": "W", "description": "Close window"},
+        {"modmask": 64, "key": "T", "description": "Toggle window floating/tiling"},
+        {"modmask": 76, "key": "E", "description": "World clock"},
+    ])
+    gate = SafetyGate(None)
+    v = gate.rule_check(parse_line("press super+w"))
+    assert v is not None and v.action == "confirm" and "Close window" in v.reason
+    assert gate.rule_check(parse_line("press super+t")) is None
+    assert gate.rule_check(parse_line("press super+ctrl+alt+e")) is None  # "clock" is not "lock"

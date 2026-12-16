@@ -68,7 +68,7 @@ def focused_window() -> str:
     """'class "title"' of the focused window, or "" when unknown. Window
     titles come from apps (a web page sets its own): untrusted text."""
     try:
-        win = _hyprctl_json(["activewindow"])
+        win = _hyprctl_json(["activewindow", "-j"])
     except Exception:
         return ""
     if not isinstance(win, dict) or not win.get("class"):

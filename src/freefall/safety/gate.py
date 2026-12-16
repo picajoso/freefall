@@ -208,6 +208,14 @@ class SafetyGate:
                 return Verdict("confirm", f"deletes: {'+'.join(pressed)}")
             if any(c <= keys for c in CONFIRM_COMBOS):
                 return Verdict("confirm", f"deletes: {'+'.join(pressed)}")
+            if sys.platform == "linux" and cmd.verb == "press":
+                # Binds that close windows (and kill what runs in them), lock
+                # or power off: the wrong window closed is work lost.
+                from ..hyprbinds import DESTRUCTIVE_WORDS, combos_matching, describe
+
+                combo = frozenset(_base_key(k) for k in cmd.args["keys"]) | (keys - {_base_key(k) for k in pressed})
+                if combo in combos_matching(DESTRUCTIVE_WORDS):
+                    return Verdict("confirm", f"{describe(combo) or 'closes or powers off'}: {'+'.join(pressed)}")
         return None
 
     def needs_risk_check(self, cmd: Command) -> bool:

@@ -627,8 +627,11 @@ async def _run_async(args, cfg: Config) -> int:
         # only adds a task when none is active, so a stale task left by an
         # earlier run would otherwise stay in the context and hijack this one.
         store_task = tasks.add(task_text, activate=True)
-        result = await brain.run(task_text)
-        if result.status == "done":
+        try:
+            result = await brain.run(task_text)
+        finally:
+            # A --text/voice order is one-shot: never leave it queued, or every
+            # later run carries the whole backlog of old orders in its context.
             tasks.done(store_task.id)
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")

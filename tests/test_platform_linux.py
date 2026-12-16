@@ -275,3 +275,22 @@ def test_hypr_binds_text_lists_described_shortcuts(monkeypatch):
     assert "super+j = Toggle window split" in text and "super+shift+e = Email" in text
     assert "Switch to workspace 1\"" not in text and "super+1 ... super+9" in text
     assert "Mute" not in text and "Move window =" not in text
+
+
+def test_focused_window_asks_hyprctl_for_json(monkeypatch):
+    import json
+    import subprocess
+
+    from freefall.capture import displays_linux as d
+
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        out = json.dumps({"class": "foot", "title": "omarchy:  ~"}) if "-j" in cmd else "Window 55 -> foot:"
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "sig")
+    monkeypatch.setattr(d.subprocess, "run", run)
+    assert d.focused_window() == 'foot "omarchy: ~"'
+    assert seen["cmd"] == ["hyprctl", "activewindow", "-j"]

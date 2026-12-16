@@ -102,36 +102,11 @@ def hypr_binds_text(max_lines: int = 160) -> str:
     return text
 
 
-_TOGGLE_WORDS = ("toggle", "cycle", "full screen", "fullscreen", "pop window out")
-_hypr_toggles_cache: set[frozenset[str]] | None = None
-
-
 def hypr_toggle_combos() -> set[frozenset[str]]:
-    """Key sets (Freefall names: cmd=super, option=alt, control=ctrl) of the
-    Hyprland binds that toggle or cycle something: pressing one twice undoes
-    it. Empty when hyprctl is unavailable."""
-    global _hypr_toggles_cache
-    if _hypr_toggles_cache is not None:
-        return _hypr_toggles_cache
-    import json
-    import os
-    import subprocess
+    """Key sets of the Hyprland binds that toggle or cycle something."""
+    from ..hyprbinds import TOGGLE_WORDS, combos_matching
 
-    names = {64: "cmd", 4: "control", 8: "option", 1: "shift"}
-    combos: set[frozenset[str]] = set()
-    try:
-        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-            out = subprocess.run(["hyprctl", "binds", "-j"], capture_output=True, text=True, timeout=2).stdout
-            for b in json.loads(out):
-                desc = str(b.get("description") or "").lower()
-                key = str(b.get("key") or "").lower()
-                if key and not b.get("mouse") and any(w in desc for w in _TOGGLE_WORDS):
-                    mods = [n for m, n in names.items() if int(b.get("modmask", 0)) & m]
-                    combos.add(frozenset(mods + [key]))
-    except Exception:
-        combos = set()
-    _hypr_toggles_cache = combos
-    return combos
+    return combos_matching(TOGGLE_WORDS)
 
 
 def _platform_prompt() -> str:

@@ -6,6 +6,7 @@ desktop or the network.
 """
 
 import asyncio
+import types
 
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
@@ -38,6 +39,71 @@ SAMPLE_TSV = (
     "4\t1\t1\t1\t3\t0\t0\t0\t900\t300\t-1\t\n"
     "5\t1\t1\t1\t3\t1\t60\t260\t220\t38\t91.70\tinformación\n"
 )
+
+
+# ------------------------------------------------------------- language choice
+
+
+def test_language_choice_is_always_a_single_language():
+    # spa+eng measured 4.8 s on a full screen, over the old 4 s bound; one
+    # language runs in ~2.4 s, so only one is ever chosen.
+    assert ocr.pick_lang("", ["spa", "eng"]) == "spa"  # unset: Spanish when installed
+    assert ocr.pick_lang("es_ES.UTF-8", ["spa", "eng"]) == "spa"
+    assert ocr.pick_lang("en_US.UTF-8", ["spa", "eng"]) == "eng"
+    assert ocr.pick_lang("es", ["eng"]) == "eng"  # chosen not installed: the other
+    assert ocr.pick_lang("en", ["spa"]) == "spa"
+    assert ocr.pick_lang("", ["eng"]) == "eng"
+
+
+def test_languages_reads_the_install_once(monkeypatch):
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return types.SimpleNamespace(
+            returncode=0, stderr=b"",
+            stdout='List of available languages in "/usr/share/tessdata/" (2):\nspa\neng\nosd\n')
+
+    monkeypatch.setattr(ocr.subprocess, "run", run)
+    monkeypatch.setattr(ocr, "_LANGS", None)
+    monkeypatch.delenv("FREEFALL_UI_LANG", raising=False)
+    assert ocr._languages() == "spa"
+    assert ocr._languages() == "spa"
+    assert calls == [["tesseract", "--list-langs"]]  # the check runs once per process
+
+
+def test_languages_falls_back_when_the_choice_is_not_installed(monkeypatch):
+    def run(cmd, **kw):
+        return types.SimpleNamespace(returncode=0, stderr=b"",
+                                     stdout="List of available languages (1):\nspa\n")
+
+    monkeypatch.setattr(ocr.subprocess, "run", run)
+    monkeypatch.setattr(ocr, "_LANGS", None)
+    monkeypatch.setenv("FREEFALL_UI_LANG", "en_US.UTF-8")
+    assert ocr._languages() == "spa"  # English asked, spa installed: the other one
+
+
+def test_tesseract_gets_one_thread_and_a_single_language(monkeypatch):
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/tesseract")
+    monkeypatch.setattr(ocr, "_installed_langs", lambda: ["spa", "eng"])
+    monkeypatch.setattr(ocr, "_LANGS", None)
+    monkeypatch.setenv("FREEFALL_UI_LANG", "es")
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        seen.update(kw)
+        # A real subprocess returns bytes; the test mirrors that.
+        return types.SimpleNamespace(returncode=0, stdout=SAMPLE_TSV.encode(), stderr=b"")
+
+    monkeypatch.setattr(ocr.subprocess, "run", run)
+    assert ocr.run_tesseract(b"\xff\xd8frame") == SAMPLE_TSV
+    assert seen["cmd"][0] == "tesseract" and seen["cmd"][-1] == "tsv"
+    assert seen["cmd"][seen["cmd"].index("-l") + 1] == "spa"  # one language, not spa+eng
+    assert seen["env"]["OMP_THREAD_LIMIT"] == "1"
+    assert seen["timeout"] == ocr.TSV_TIMEOUT_S == 8.0
 
 
 def make(script, space="pixels", **cfg):

@@ -4,7 +4,9 @@ The planner can ask `find "text"`: instead of guessing pixel coordinates
 for a text-labelled target, the model gets verified candidates back as
 next-turn feedback. A full OCR costs seconds, so it runs once per `find`
 line, in a thread (the brain loop wraps it in asyncio.to_thread), never
-on the turn's critical path twice.
+on the turn's critical path twice. One language at a time (`pick_lang`):
+`spa+eng` together measured 4.8 s on a full screen, over the bound the
+old 4 s timeout allowed; each language alone ran in ~2.4 s.
 
 The pure parts (parse_tsv, find_text) never touch the machine, so tests
 run without tesseract or a screen; run_tesseract/ocr_frame are the only
@@ -12,6 +14,7 @@ functions that reach the system.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unicodedata
@@ -19,7 +22,8 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 # Each tesseract call is bounded: a hung OCR must not stall the planner.
-TSV_TIMEOUT_S = 4.0
+# 8 s leaves margin over a measured ~2.4 s single-language full-screen OCR.
+TSV_TIMEOUT_S = 8.0
 # A query must be at least this similar (difflib ratio) to count as a hit
 # when nothing matches exactly.
 FUZZY_MIN_RATIO = 0.75
@@ -143,23 +147,36 @@ def find_text(words: list[Word], query: str) -> list[tuple[str, tuple[int, int, 
     return [(t, b) for _, t, b in fuzzy[:FUZZY_MAX_HITS]]
 
 
-_LANGS: str | None = None  # cached result of the --list-langs check
+_LANGS: str | None = None  # cached language choice, once per process
+
+
+def _installed_langs() -> list[str]:
+    """The languages tesseract has traineddata for (one --list-langs call)."""
+    out = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True,
+                         timeout=TSV_TIMEOUT_S).stdout
+    # The first line is a header ("List of available languages ...:").
+    return [name.strip() for name in out.splitlines()[1:] if name.strip()]
+
+
+def pick_lang(env_lang: str, installed: list[str]) -> str:
+    """The one language to OCR with: Spanish when the UI language is Spanish
+    (or FREEFALL_UI_LANG is unset and spa is installed), English when it is
+    English; the other one when the chosen language has no traineddata.
+    Never a combination: measured slower than either language alone."""
+    first, second = ("eng", "spa") if env_lang.lower().startswith("en") else ("spa", "eng")
+    return first if first in installed else second
 
 
 def _languages() -> str:
-    """`spa+eng` when tesseract has the Spanish traineddata, else `eng`.
-    The check costs a subprocess, so it runs once per process."""
+    """The language choice for this process (the --list-langs check and the
+    environment read run once)."""
     global _LANGS
     if _LANGS is None:
-        langs = "eng"
         try:
-            out = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True,
-                                 timeout=TSV_TIMEOUT_S).stdout
-            if any(name.strip() == "spa" for name in out.splitlines()):
-                langs = "spa+eng"
+            installed = _installed_langs()
         except Exception:
-            pass
-        _LANGS = langs
+            return "eng"  # no list to read: tesseract's own default
+        _LANGS = pick_lang(os.environ.get("FREEFALL_UI_LANG", ""), installed)
     return _LANGS
 
 
@@ -170,11 +187,14 @@ def run_tesseract(jpeg: bytes, timeout: float = TSV_TIMEOUT_S) -> str:
 
     if shutil.which("tesseract") is None:
         raise FileNotFoundError("tesseract is not installed")
+    # One thread: tesseract with its default thread pool measured ~25 %
+    # slower than OMP_THREAD_LIMIT=1 on a full screen.
+    env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
     with tempfile.NamedTemporaryFile(suffix=".jpg") as img:
         img.write(jpeg)
         img.flush()
         proc = subprocess.run(["tesseract", img.name, "stdout", "-l", _languages(), "tsv"],
-                              capture_output=True, timeout=timeout)
+                              capture_output=True, timeout=timeout, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"tesseract failed: {proc.stderr.decode(errors='replace').strip()[:200]}")
     return proc.stdout.decode(errors="replace")

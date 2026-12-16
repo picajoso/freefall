@@ -181,10 +181,12 @@ class WireSink(Executor):
 
 class SessionBrain(Brain):
     async def _dispatch(self, cmd, timing, frame, assessment=None):
-        if cmd.verb == "point" or self.refuses(cmd):
+        if cmd.verb in ("point", "find") or self.refuses(cmd):
             # Not sent to the client: the pointer lane returns lines, and each
-            # one comes back through this method (cmd id, gate, client ack).
-            # Guide mode refuses acting lines before they get a command id.
+            # one comes back through this method (cmd id, gate, client ack);
+            # `find` is answered by the brain itself (OCR), never by the
+            # client. Guide mode refuses acting lines before they get a
+            # command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment)
         s = self.executor.s
         if self.interrupted.is_set() or self.killswitch.stopped:

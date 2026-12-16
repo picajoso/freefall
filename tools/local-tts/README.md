@@ -19,3 +19,14 @@ say_command = "/home/YOU/.local/share/freefall-tts/venv/bin/python -I /home/YOU/
 
 Language: `FREEFALL_UI_LANG=es|en` (the dictation launcher sets it). Voices:
 `FREEFALL_TTS_VOICE_ES`, `FREEFALL_TTS_VOICE_EN`.
+
+Multi-speaker voices take a `:speaker` suffix — a name from the voice's
+`speaker_id_map` in its `.onnx.json` (e.g. `:F` or `:M`) or a speaker
+number:
+
+```sh
+FREEFALL_TTS_VOICE_ES=es_ES-sharvard-medium:M freefall_say.py
+```
+
+The Spanish default is `es_ES-sharvard-medium:F`. An unknown speaker name
+or an out-of-range number warns on stderr and falls back to speaker 0.

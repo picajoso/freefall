@@ -129,6 +129,9 @@ class LinuxBackend:
         self._atexit_done = False
         # Which hyprctl move dispatch this Hyprland speaks; probed on first use.
         self._move_kind: str | None = None
+        # A mouse_drag was posted since the last press: the next release is a
+        # drag's endpoint and gets checked after the button goes up.
+        self._saw_drag = False
 
     def _ensure_device(self) -> int:
         """Open and configure the virtual device once, on first use."""
@@ -234,26 +237,37 @@ class LinuxBackend:
                 detail = proc.stderr.strip() or f"exit {proc.returncode}"
                 raise OSError(f"wtype failed: {detail}")
 
-    def _verify_landing(self, x: float, y: float) -> None:
-        """Confirm the pointer actually sits at (x, y) before a press.
+    @staticmethod
+    def _landed(pos: tuple[int, int] | None, tx: int, ty: int) -> bool:
+        """Whether a cursor reading is within the tolerance of the target.
+        None (no reading) is a miss: we cannot prove the point was reached."""
+        return pos is not None and abs(pos[0] - tx) <= _LANDING_TOLERANCE_PX and abs(pos[1] - ty) <= _LANDING_TOLERANCE_PX
 
-        Move, read the real position, and retry the move once if it missed by
-        more than the tolerance. A second miss (or no reading at all) raises
-        CursorLandingError: pressing without evidence would act on whatever
-        is under the cursor, which is exactly the failure the model cannot
-        see. An unread cursor is treated as a miss — we cannot prove the
-        press is safe, so we do not make it."""
+    def _verify_landing(self, x: float, y: float, retry: bool = True) -> None:
+        """Confirm the pointer actually sits at (x, y).
+
+        Before a press (retry=True): move, read the real position, and retry
+        the move once if it missed by more than the tolerance. A second miss
+        (or no reading at all) raises CursorLandingError: pressing without
+        evidence would act on whatever is under the cursor, which is exactly
+        the failure the model cannot see. An unread cursor is treated as a
+        miss — we cannot prove the press is safe, so we do not make it.
+
+        After a drag's release (retry=False): one reading, no re-move. The
+        drag is over and moving now would not redo it; the reference checks
+        the endpoint the same way (linux-computer-use server.py:275-279) and
+        reports the miss instead of preventing it."""
         tx, ty = int(round(x)), int(round(y))
         pos = _read_cursor()
-        if pos is None or abs(pos[0] - tx) > _LANDING_TOLERANCE_PX or abs(pos[1] - ty) > _LANDING_TOLERANCE_PX:
+        if retry and not self._landed(pos, tx, ty):
             self._move(x, y)
             pos = _read_cursor()
-            if pos is None or abs(pos[0] - tx) > _LANDING_TOLERANCE_PX or abs(pos[1] - ty) > _LANDING_TOLERANCE_PX:
-                detail = "position unreadable" if pos is None else f"cursor at {pos[0]}, {pos[1]}"
-                raise CursorLandingError(
-                    f"cursor did not reach the target; observe before retrying "
-                    f"(target {tx}, {ty}; {detail})"
-                )
+        if not self._landed(pos, tx, ty):
+            detail = "position unreadable" if pos is None else f"cursor at {pos[0]}, {pos[1]}"
+            raise CursorLandingError(
+                f"cursor did not reach the target; observe before retrying "
+                f"(target {tx}, {ty}; {detail})"
+            )
 
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
@@ -265,17 +279,30 @@ class LinuxBackend:
             if e.x is not None and e.y is not None:
                 self._move(e.x, e.y)
                 if e.kind == "mouse_down":
-                    # Only the press is verified: it is the event that commits
-                    # to a target. A move or a release that misses just acts
-                    # on whatever is under the cursor, and refusing a release
-                    # would leave the button stuck — worse than the miss it
-                    # guards.
+                    # The press is verified before it goes out: it is the event
+                    # that commits to a target. A new press also starts a new
+                    # sequence, clearing any drag flag an interrupted drag left.
                     self._verify_landing(e.x, e.y)
+                    self._saw_drag = False
+            if e.kind == "mouse_drag":
+                # The path of a drag: the backend moves for every step but only
+                # the endpoint is checked (the reference checks once per drag,
+                # not per step); the intermediate path follows the cursor and
+                # the model sees where it ended on the next screenshot.
+                self._saw_drag = True
             if e.kind in {"mouse_down", "mouse_up"}:
                 button = BUTTON_CODES.get(e.button)
                 if button is None:
                     raise ValueError(f"unknown mouse button {e.button!r}")
                 self._write(EV_KEY, button, 1 if e.kind == "mouse_down" else 0)
+                if e.kind == "mouse_up" and self._saw_drag:
+                    self._saw_drag = False
+                    if e.x is not None and e.y is not None:
+                        # The drag endpoint, checked after the release is out:
+                        # a stuck button would be worse than the miss it
+                        # guards, so a miss is the command's error (the model
+                        # observes and retries the drag), not a refusal.
+                        self._verify_landing(e.x, e.y, retry=False)
             elif e.kind == "scroll":
                 # OSEvent deltas are CGEvent line units: vertical negative =
                 # down, horizontal positive = left. Linux wheel is positive =

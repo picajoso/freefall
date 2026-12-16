@@ -86,8 +86,10 @@ def dev(monkeypatch):
     # (the move was honored), so tests that are not about landing never see a
     # miss — and the queue lets landing tests script exact readings.
     rec.cursor_reads: list = []
+    rec.cursor_read_count = 0
 
     def fake_read_cursor():
+        rec.cursor_read_count += 1
         if rec.cursor_reads:
             return rec.cursor_reads.pop(0)
         for argv, _kw in reversed(rec.cmds):
@@ -220,6 +222,64 @@ def test_landing_check_only_guards_the_press(dev):
     b.post(OSEvent("mouse_up", 100, 200, button="left"))
     assert [cmd for cmd, _kw in dev.cmds] == [eval_move(100, 200), eval_move(100, 200)]
     assert dev.events == [(linux.EV_KEY, linux.BTN_LEFT, 0), (linux.EV_SYN, 0, 0)]
+
+
+def test_clicks_do_not_pay_for_the_drag_endpoint_check(dev):
+    # A click's release re-moves to the same verified point, but it is not a
+    # drag endpoint: the landing readings are one per press, never per release.
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_down", 100, 200, button="left"))
+    b.post(OSEvent("mouse_up", 100, 200, button="left"))
+    assert dev.cursor_read_count == 1
+
+
+def test_drag_endpoint_hit_is_silent(dev):
+    # A drag that ends where it aimed: no error, press and release both out.
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_move", 10, 10))
+    b.post(OSEvent("mouse_down", 10, 10, button="left"))
+    b.post(OSEvent("mouse_drag", 30, 50))
+    b.post(OSEvent("mouse_up", 30, 50, button="left"))
+    assert dev.events == [
+        (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, 0, 0),
+        (linux.EV_KEY, linux.BTN_LEFT, 0), (linux.EV_SYN, 0, 0),
+    ]
+    assert dev.cursor_read_count == 2  # the press and the endpoint
+
+
+def test_drag_endpoint_miss_is_reported_after_the_release(dev):
+    # The reference checks the endpoint after the whole drag
+    # (linux-computer-use server.py:275-279): the release is already out when
+    # the reading happens, so a miss is the command's error — the model
+    # observes and retries the drag — and never a stuck button.
+    dev.cursor_reads = [(10, 10), (900, 900)]  # the press lands; the endpoint misses
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_move", 10, 10))
+    b.post(OSEvent("mouse_down", 10, 10, button="left"))
+    b.post(OSEvent("mouse_drag", 20, 30))
+    with pytest.raises(linux.CursorLandingError,
+                       match="cursor did not reach the target; observe before retrying") as ei:
+        b.post(OSEvent("mouse_up", 30, 50, button="left"))
+    assert "target 30, 50" in str(ei.value)
+    assert dev.cursor_read_count == 2  # press + endpoint: no retry reading
+    assert (linux.EV_KEY, linux.BTN_LEFT, 0) in dev.events  # the button went up
+    assert len(dev.cmds) == 4  # move, down, drag, up: no re-move after the miss
+
+
+def test_hold_then_release_has_no_endpoint_to_check(dev):
+    # hold mouse + move commands + release mouse: the press and the release
+    # carry no coordinates (events.py plans a coordless mouse_down for hold),
+    # so there is nothing for the backend to land — zero readings.
+    b = linux.LinuxBackend()
+    b.post(OSEvent("mouse_down", button="left"))
+    b.post(OSEvent("mouse_drag", 20, 30, button="left"))
+    b.post(OSEvent("mouse_drag", 40, 60, button="left"))
+    b.post(OSEvent("mouse_up", button="left"))
+    assert dev.cursor_read_count == 0
+    assert dev.events == [
+        (linux.EV_KEY, linux.BTN_LEFT, 1), (linux.EV_SYN, 0, 0),
+        (linux.EV_KEY, linux.BTN_LEFT, 0), (linux.EV_SYN, 0, 0),
+    ]
 
 
 def test_unknown_mouse_button_raises(dev):

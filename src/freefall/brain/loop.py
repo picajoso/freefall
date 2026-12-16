@@ -157,6 +157,7 @@ class Brain:
         self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
         self._after_reject = False  # the verifier just rejected the model's done
         self._think_off_next = False  # retry a turn whose reasoning used the whole budget
+        self.ask_text = None  # async (question) -> answer | None, set by the client
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -348,6 +349,8 @@ class Brain:
             self.said.append(cmd.args["text"])
         elif cmd.verb == "ask":
             await self._ask(cmd)
+        elif cmd.verb == "clarify":
+            await self._clarify(cmd)
         elif cmd.verb == "inspect":
             self._inspect(cmd, frame)
         elif cmd.verb == "done":
@@ -800,6 +803,26 @@ class Brain:
         self.feedback.append(f"The user answered {answer} to: {question}")
         self.confirmed.append(f"ask {question!r} -> {answer}")
         self._log("ask", question=question, answer=answer)
+
+    async def _clarify(self, cmd: Command) -> None:
+        """A free-text question to the user (spell a misheard word)."""
+        question = cmd.args["text"]
+        if self.cfg.dry_run or self.ask_text is None:
+            self.feedback.append(f"clarify {question!r}: no one to ask here (dry run).")
+            self.print(f"clarify (not asked, dry run): {question}")
+            return
+        self.print(f"clarify: {question}")
+        try:
+            answer = await self.ask_text(question)
+        except Exception:
+            answer = None
+        if answer:
+            self.feedback.append(f"The user clarified {question!r}: {answer!r}. Use this instead of what you heard.")
+        else:
+            self.feedback.append(f"The user did not answer {question!r}. Do not guess: finish with done saying "
+                                 "what was unclear.")
+        self.confirmed.append(f"clarify {question!r} -> {answer!r}")
+        self._log("clarify", question=question, answer=answer)
 
     async def _wrong_focus(self) -> str:
         """Linux: if the task names one app and another window has the focus,

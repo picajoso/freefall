@@ -378,6 +378,43 @@ async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
         return False
 
 
+_ENTRY_TEXT = {
+    "es": ("{q}\n\nEscríbelo (o deletréalo) aquí:", "Aceptar", "Cancelar"),
+    "en": ("{q}\n\nType (or spell) it here:", "OK", "Cancel"),
+}
+
+
+async def desktop_ask_text(question: str) -> str | None:
+    """A free-text answer from the user in a desktop dialog; None if cancelled."""
+    import os
+
+    lang = os.environ.get("FREEFALL_UI_LANG", "en")[:2]
+    text, ok, cancel = _ENTRY_TEXT.get(lang, _ENTRY_TEXT["en"])
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "zenity", "--entry", "--title", "Freefall", "--width", "520", "--text", text.format(q=question[:300]),
+            "--ok-label", ok, "--cancel-label", cancel, "--timeout", "120",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await proc.communicate()
+        answer = out.decode(errors="replace").strip()
+        return answer if proc.returncode == 0 and answer else None
+    except Exception:
+        return None
+
+
+async def terminal_ask_text(question: str) -> str | None:
+    try:
+        answer = await asyncio.wait_for(asyncio.to_thread(input, f"\n[Freefall asks] {question}\n> "), timeout=120)
+    except Exception:
+        return None
+    return answer.strip() or None
+
+
+def pick_ask_text():
+    """Like pick_confirm, for questions that need a typed answer."""
+    return desktop_ask_text if pick_confirm() is desktop_confirm else terminal_ask_text
+
+
 def pick_confirm():
     """terminal_confirm with a terminal on stdin; else a desktop dialog when
     one can be shown; else None (a confirm verdict is then a denial)."""

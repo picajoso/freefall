@@ -418,3 +418,15 @@ def test_a_turn_that_runs_out_of_tokens_is_retried_without_reasoning():
     result = asyncio.run(brain.run("t"))
     assert result.status == "done"
     assert calls["bodies"][1] == {"reasoning_effort": "none"}
+
+
+def test_clarify_asks_for_typed_text_and_feeds_it_back():
+    async def ask_text(q):
+        return "Hermes"
+
+    brain, provider, _, _ = make(['clarify "I heard \'el polis\'. What did you mean?"\n', 'done "ok"\n'],
+                                 max_turns=2, dry_run=False, early_done_threshold=None)
+    brain.ask_text = ask_text
+    asyncio.run(brain.run("Cierra la terminal donde corre el polis"))
+    assert "The user clarified" in provider.calls[1]["messages"][1].content
+    assert "'Hermes'" in provider.calls[1]["messages"][1].content

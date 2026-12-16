@@ -522,7 +522,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .providers import get_provider
     from .providers._http import aclose_all
     from .safety import KillSwitch, SafetyGate
-    from .safety.gate import pick_confirm
+    from .safety.gate import pick_ask_text, pick_confirm
     from .tasks import TaskStore
     from .telemetry import Telemetry
 
@@ -578,6 +578,7 @@ async def _run_async(args, cfg: Config) -> int:
                            early_done_threshold=cfg.early_done or None,
                            dry_run=not live, show_events=not args.quiet),
     )
+    brain.ask_text = pick_ask_text() if live else None
 
     monitor = None
     if not args.no_tap:

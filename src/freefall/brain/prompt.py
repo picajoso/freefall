@@ -38,7 +38,7 @@ clarify "question"        (asks the user to type or spell a word; the answer com
 ask "yes/no question?"    (shows the user a Yes/No dialog and waits; the answer comes next turn. Use it when the user asked to be asked first, or before something irreversible. Ask once, then act on the answer. Not needed for closing windows, deleting or sending: Freefall asks the user about those itself when you do them)
 note "text"               (remember something for later turns)
 task add "..." | task activate ID | task done ID
-done "summary"            (the whole task is complete)
+done "summary"            (the whole task is complete){find_cmd}
 
 How to work:
 - Start with the single most useful command immediately; speed matters.
@@ -52,9 +52,15 @@ How to work:
 """
 
 
-_MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS)
-_WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS)
-_LINUX_PROMPT = _TEMPLATE.format(os_name="Linux (Omarchy, Hyprland)", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS)
+# `find` needs tesseract, which this fork relies on only on Linux; elsewhere
+# the line stays out of the prompt (it would answer "find unavailable").
+_FIND_CMD = """
+find "text"               (locate text on the screen with OCR: the next turn lists up to 8 verified centers of that text. Before clicking a small or text-labelled target you are unsure about, use find, then click the center it returns)"""
+
+_MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, find_cmd="")
+_WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, find_cmd="")
+_LINUX_PROMPT = _TEMPLATE.format(os_name="Linux (Omarchy, Hyprland)", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS,
+                                 find_cmd=_FIND_CMD)
 
 
 _HYPR_MODS = ((64, "super"), (4, "ctrl"), (8, "alt"), (1, "shift"))
@@ -152,6 +158,7 @@ highlight X Y W H         (outline a rectangle)
 clear                     (erase your drawings)
 inspect X Y W H           (zoom into a region; you get it next turn, then answer)
 note "text"               (remember something for follow-up questions)
+find "text"               (locate text with OCR; the next turn lists verified centers — use it before pointing at a text label you are unsure about)
 
 How to answer:
 - Start with say: answer the question in plain words. Then show where with point, and circle, arrow or highlight when it helps.

@@ -371,6 +371,13 @@ class Brain:
                 assessment.cancel()  # each line the pointer returns is gated on its own
             await self._point(cmd, timing, frame)
             return
+        if cmd.verb == "find":
+            # Look, never act: the OCR runs here and its candidates become
+            # next-turn feedback; the gate and the client never see this line.
+            if assessment is not None:
+                assessment.cancel()
+            await self._find(cmd, timing, frame)
+            return
         if cmd.verb == "note":
             self.tasks.note(cmd.args["text"])
         elif cmd.verb == "task":
@@ -499,6 +506,54 @@ class Brain:
         elif op == "done":
             ok = self.tasks.done(cmd.args["id"])
             self.feedback.append(f"task #{cmd.args['id']} {'done' if ok else 'not found'}")
+
+    def _find_centre(self, box: tuple[int, int, int, int], frame: Frame) -> tuple[int, int]:
+        """A hit box's centre in the space the model writes (frame pixels,
+        or the 0-1000 grid it converts from: same rule as ground_target)."""
+        left, top, right, bottom = box
+        cx, cy = (left + right) // 2, (top + bottom) // 2
+        if self.space == NORM1000:
+            cx = round(cx * 1000 / max(1, frame.width))
+            cy = round(cy * 1000 / max(1, frame.height))
+        return cx, cy
+
+    async def _find(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
+        """`find "text"`: OCR the frame in a thread (a full OCR costs
+        seconds; to_thread keeps the loop streaming) and report the
+        verified centres as next-turn feedback. The model clicks the
+        centre itself; nothing is injected here, so dry-run and Guide
+        mode work unchanged."""
+        from ..capture import ocr
+
+        query = cmd.args["text"]
+        self.print(f"find: {query!r} -> OCR of frame #{frame.seq}")
+        timing.extra["verdict"] = "allow"
+        why = ""
+        hits = None
+        try:
+            hits = ocr.find_text(await asyncio.to_thread(ocr.ocr_frame, frame.jpeg), query)
+        except FileNotFoundError as exc:
+            why = str(exc)
+        except Exception as exc:
+            why = f"{type(exc).__name__}: {str(exc)[:160]}"
+        if hits is None:
+            line = f'find "{query}": find unavailable: {why}'
+            summary = "find unavailable"
+        elif not hits:
+            line = f'find "{query}": not found on screen'
+            summary = "not found"
+        else:
+            parts = []
+            for i, (text, box) in enumerate(hits, 1):
+                cx, cy = self._find_centre(box, frame)
+                parts.append(f"{i}) {quote(text)} center {cx} {cy}")
+            line = f'find "{query}": ' + "; ".join(parts)
+            summary = f"{len(parts)} candidates"
+        self.feedback.append(line)
+        self.confirmed.append(f"{cmd.as_written} ({summary})")
+        self._log("find", query=query, summary=summary)
+        timing.dispatched_t = self.clock.now()
+        self._finish_timing(timing)
 
     def _inspect(self, cmd: Command, frame: Frame) -> None:
         """Crop the region from the newest frame for the next turn, plus AX info."""

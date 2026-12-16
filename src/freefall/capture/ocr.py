@@ -1,0 +1,186 @@
+"""Locate text on a frame with OCR (tesseract, by subprocess).
+
+The planner can ask `find "text"`: instead of guessing pixel coordinates
+for a text-labelled target, the model gets verified candidates back as
+next-turn feedback. A full OCR costs seconds, so it runs once per `find`
+line, in a thread (the brain loop wraps it in asyncio.to_thread), never
+on the turn's critical path twice.
+
+The pure parts (parse_tsv, find_text) never touch the machine, so tests
+run without tesseract or a screen; run_tesseract/ocr_frame are the only
+functions that reach the system.
+"""
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unicodedata
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+
+# Each tesseract call is bounded: a hung OCR must not stall the planner.
+TSV_TIMEOUT_S = 4.0
+# A query must be at least this similar (difflib ratio) to count as a hit
+# when nothing matches exactly.
+FUZZY_MIN_RATIO = 0.75
+# At most this many approximate hits stand in for exact ones.
+FUZZY_MAX_HITS = 3
+# At most this many candidates in total (the feedback lists them numbered).
+MAX_CANDIDATES = 8
+
+
+@dataclass(frozen=True)
+class Word:
+    """One OCR word and where it sits on the frame, in frame pixels.
+
+    `line` is the (block, par, line) triple from the TSV: words of one
+    text line share it, which is what lets a multi-word query match
+    consecutive words of the same line only.
+    """
+
+    text: str
+    left: int
+    top: int
+    width: int
+    height: int
+    conf: float  # 0..100
+    line: tuple[int, int, int]
+
+    @property
+    def box(self) -> tuple[int, int, int, int]:
+        """(left, top, right, bottom) in frame pixels."""
+        return (self.left, self.top, self.left + self.width, self.top + self.height)
+
+    @property
+    def centre(self) -> tuple[int, int]:
+        return (self.left + self.width // 2, self.top + self.height // 2)
+
+
+def parse_tsv(tsv: str) -> list[Word]:
+    """The words of a tesseract TSV, in reading order.
+
+    Only word rows (level 5) with text count; the header, block, line and
+    paragraph rows are skipped. Malformed rows are skipped too: a
+    truncated OCR must not crash the turn that asked for it.
+    """
+    out: list[Word] = []
+    for row in tsv.splitlines():
+        f = row.split("\t")
+        if len(f) < 12 or f[0] != "5" or not f[11].strip():
+            continue
+        try:
+            nums = [int(f[i]) for i in (2, 3, 4, 5, 6, 7, 8, 9)]  # block par line word left top w h
+            conf = float(f[10])
+        except ValueError:
+            continue
+        out.append(Word(text=f[11], left=nums[4], top=nums[5], width=nums[6], height=nums[7],
+                        conf=conf, line=(nums[0], nums[1], nums[2])))
+    return out
+
+
+def _norm_word(text: str) -> str:
+    """Case- and accent-folded, punctuation dropped: `Descargar:` -> `descargar`."""
+    s = unicodedata.normalize("NFD", text)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return "".join(c for c in s.casefold() if c.isalnum() or c.isspace())
+
+
+def _norm(text: str) -> str:
+    return " ".join(w for w in (_norm_word(t) for t in text.split()) if w)
+
+
+def _by_line(words: list[Word]) -> list[list[Word]]:
+    """The words grouped by TSV line, lines in reading order."""
+    lines: dict[tuple[int, int, int], list[Word]] = {}
+    for w in words:
+        lines.setdefault(w.line, []).append(w)
+    return list(lines.values())
+
+
+def _union(ws: list[Word]) -> tuple[int, int, int, int]:
+    """The smallest box holding every word's box."""
+    return (min(w.left for w in ws), min(w.top for w in ws),
+            max(w.left + w.width for w in ws), max(w.top + w.height for w in ws))
+
+
+def _mean_conf(ws: list[Word]) -> float:
+    return sum(w.conf for w in ws) / max(1, len(ws))
+
+
+def find_text(words: list[Word], query: str) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Where `query` appears on the frame, best first.
+
+    Exact first: consecutive words of one TSV line equal to the query's
+    words (case- and accent-insensitive, punctuation ignored), most
+    confident first, at most MAX_CANDIDATES of them. When nothing matches
+    exactly, the FUZZY_MAX_HITS closest windows stand in (difflib ratio
+    >= FUZZY_MIN_RATIO). A hit is (text, box): the matched words joined
+    as they appear on screen, and their combined box in frame pixels.
+    """
+    qwords = [w for w in (_norm_word(t) for t in query.split()) if w]
+    if not qwords:
+        return []
+    qtext = " ".join(qwords)
+    exact: list[tuple[float, str, tuple[int, int, int, int]]] = []
+    fuzzy: list[tuple[float, str, tuple[int, int, int, int]]] = []
+    n = len(qwords)
+    for ws in _by_line(words):
+        for i in range(len(ws) - n + 1):
+            window = ws[i : i + n]
+            if all(_norm_word(w.text) == q for w, q in zip(window, qwords)):
+                exact.append((_mean_conf(window), " ".join(w.text for w in window), _union(window)))
+        # Approximate: same-size windows (the whole line when it is shorter),
+        # compared as normalized text so accents and case never matter here.
+        windows = [ws[i : i + n] for i in range(len(ws) - n + 1)] if len(ws) >= n else ([ws] if ws else [])
+        for window in windows:
+            ratio = SequenceMatcher(None, qtext, " ".join(_norm_word(w.text) for w in window)).ratio()
+            fuzzy.append((ratio, " ".join(w.text for w in window), _union(window)))
+    if exact:
+        exact.sort(key=lambda h: -h[0])  # stable: equal confidence keeps reading order
+        return [(t, b) for _, t, b in exact[:MAX_CANDIDATES]]
+    fuzzy = [h for h in fuzzy if h[0] >= FUZZY_MIN_RATIO]
+    fuzzy.sort(key=lambda h: -h[0])
+    return [(t, b) for _, t, b in fuzzy[:FUZZY_MAX_HITS]]
+
+
+_LANGS: str | None = None  # cached result of the --list-langs check
+
+
+def _languages() -> str:
+    """`spa+eng` when tesseract has the Spanish traineddata, else `eng`.
+    The check costs a subprocess, so it runs once per process."""
+    global _LANGS
+    if _LANGS is None:
+        langs = "eng"
+        try:
+            out = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True,
+                                 timeout=TSV_TIMEOUT_S).stdout
+            if any(name.strip() == "spa" for name in out.splitlines()):
+                langs = "spa+eng"
+        except Exception:
+            pass
+        _LANGS = langs
+    return _LANGS
+
+
+def run_tesseract(jpeg: bytes, timeout: float = TSV_TIMEOUT_S) -> str:
+    """The frame's OCR as TSV text. Raises FileNotFoundError when
+    tesseract is missing and RuntimeError when it fails."""
+    import shutil
+
+    if shutil.which("tesseract") is None:
+        raise FileNotFoundError("tesseract is not installed")
+    with tempfile.NamedTemporaryFile(suffix=".jpg") as img:
+        img.write(jpeg)
+        img.flush()
+        proc = subprocess.run(["tesseract", img.name, "stdout", "-l", _languages(), "tsv"],
+                              capture_output=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"tesseract failed: {proc.stderr.decode(errors='replace').strip()[:200]}")
+    return proc.stdout.decode(errors="replace")
+
+
+def ocr_frame(jpeg: bytes) -> list[Word]:
+    """The words on one frame (jpeg bytes), in frame-pixel boxes. This is
+    the function the brain loop runs in a thread; tests monkeypatch it."""
+    return parse_tsv(run_tesseract(jpeg))

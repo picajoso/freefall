@@ -48,6 +48,12 @@ def _no_real_hyprland_focus(monkeypatch):
 
     monkeypatch.setattr(loop, "_focused_identity", no_focus_identity)
 
+    async def not_an_agent_console():
+        return False  # the focused window never looks like an AI-agent
+                      # console: the guard never holds on the real desktop
+
+    monkeypatch.setattr(loop, "_agent_console_focused", not_an_agent_console)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_hyprland_binds(monkeypatch):

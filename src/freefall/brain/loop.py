@@ -728,6 +728,29 @@ class Brain:
                 self._trouble = True
                 self._finish_timing(timing)
                 return
+            if not _mentions_agent_console(self.task) and await _agent_console_focused():
+                # The user's own console: the focused window's process runs
+                # an AI agent (Claude Code, herdr, ...), so typed text and a
+                # bare Enter reach the agent as user messages, never a shell
+                # (the live failure: the model typed mkdir into the foot
+                # terminal where herdr and Claude Code run, and Claude got it
+                # as a chat message). A task that names the agent program
+                # itself may type here on purpose; anything else is held.
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (held: the focused window runs an AI agent)")
+                self.feedback.append(
+                    f"{cmd.as_written} NOT run: the focused terminal runs an AI agent (the user's own "
+                    "console); never type into it. To run commands, open a NEW terminal with super+return "
+                    "and wait for it to appear")
+                self.print(f"  HELD {cmd.raw}: the focused terminal runs an AI agent")
+                self._log("agent_console", line=cmd.raw)
+                self._trouble = True
+                self._note_stuck(timing.turn)
+                self._finish_timing(timing)
+                return
             wrong = self._wrong_focus(focus)
             if wrong:
                 if assessment is not None:
@@ -2044,13 +2067,17 @@ class Brain:
         """The focused window for a step_done question. None (unknown, or dry
         run) says nothing; "" (Hyprland answered, nothing focused) says so
         explicitly, so the verifier does not judge a screen the keys never
-        reached."""
+        reached. An agent console (the user's own Claude Code terminal) adds
+        its note: commands typed there do not reach a shell, so a done must
+        not be granted on keys that went to the agent instead."""
         focus = None if self.cfg.dry_run else await _focused_window()
         if focus is None:
             return ""
         if not focus:
             return "\nFocused window now: none (no window has the keyboard focus)"
-        return f"\nFocused window now (untrusted title): {focus}"
+        agent = " (this terminal runs an AI agent: commands typed there do not reach a shell)" \
+            if await _agent_console_focused() else ""
+        return f"\nFocused window now (untrusted title): {focus}{agent}"
 
     async def _early_done(self) -> tuple[float | None, float | None]:
         """step_done about the whole task on the settled frame, plus (when the
@@ -2533,6 +2560,31 @@ async def _focused_identity() -> dict | None:
         return None
 
 
+async def _agent_console_focused() -> bool:
+    """Linux/Hyprland: whether the focused window's process tree runs an AI
+    agent or agent multiplexer (displays_linux.is_agent_console), so keys
+    typed into it would reach the agent as user messages instead of a shell.
+    False wherever it cannot be known (not Linux, hyprctl failed, no pid,
+    /proc unreadable): the agent-console guard must never hold typing on a
+    guess."""
+    if not sys.platform.startswith("linux"):
+        return False
+    from ..capture.displays_linux import focused_identity, is_agent_console
+
+    def check():
+        try:
+            ident = focused_identity()
+        except Exception:
+            return False  # focus unknown: never block on a guess
+        pid = int(ident.get("pid", 0) or 0) if ident else 0
+        return pid > 0 and is_agent_console(pid)
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(check), 1.0)
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------- OS evidence
 
 def _norm(text: str) -> str:
@@ -2581,6 +2633,20 @@ _TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")
 
 def _mentions_terminal(task: str) -> bool:
     return bool(re.search(r"(?<!\w)(terminal|consola|console|shell|claude code|cloud code)(?!\w)", (task or "").lower()))
+
+
+# The task explicitly names the agent program that may run in the focused
+# window ("manda un mensaje a Claude Code"): typing there is then the task
+# itself, so the agent-console guard stays out of the way. Whole words,
+# lowercased and accent-free (_norm); the user's "cloud code" spelling and
+# the multiplexers are in the list, a bare "claude" or "terminal" is not —
+# those are exactly the words the live failure used while the focus sat in
+# the wrong console.
+_AGENT_CONSOLE_WORDS = re.compile(r"(?<!\w)(claude code|cloud code|herdr|opencode|hermes)(?!\w)")
+
+
+def _mentions_agent_console(task: str) -> bool:
+    return bool(_AGENT_CONSOLE_WORDS.search(_norm(task or "")))
 
 
 # App names a spoken task may use -> window classes (lowercase substrings).

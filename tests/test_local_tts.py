@@ -110,6 +110,19 @@ def test_empty_table_leaves_the_text_alone():
     assert mod.apply_pronunciations("Hola", {}) == "Hola"
 
 
+def test_an_inserted_value_is_never_replaced_again():
+    mod = load()
+    table = {"Foo": "Bar baz", "Bar": "X"}
+    assert mod.apply_pronunciations("Foo", table) == "Bar baz"
+    assert mod.apply_pronunciations("Foo and Bar", table) == "Bar baz and X"
+
+
+def test_backslashes_in_a_value_are_inserted_literally():
+    mod = load()
+    table = {"Foo": r"\1 a\g<0>b"}
+    assert mod.apply_pronunciations("say Foo", table) == r"say \1 a\g<0>b"
+
+
 def test_missing_file_gives_an_empty_dict_quietly(tmp_path, capsys):
     mod = load()
     assert mod.load_pronunciations(tmp_path / "absent.toml", "es") == {}

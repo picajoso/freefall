@@ -104,18 +104,24 @@ def apply_pronunciations(text: str, table: dict[str, str]) -> str:
 
     The value is inserted verbatim (Piper inline phonemes [[ ... ]] or a
     respelling); longer keys win over shorter ones ("Claude Code" before
-    "Claude"). Text already inside [[ ... ]] is never touched.
+    "Claude"). Each part of the text is replaced at most once: a single
+    alternation regex (longest keys first) scans the original text in one
+    pass, so an inserted value is never re-replaced by another key, and
+    the replacement function keeps backslashes in a value literal. Text
+    already inside [[ ... ]] is never touched.
     """
     if not table:
         return text
-    keys = sorted(table, key=len, reverse=True)
-    patterns = [(re.compile(rf"(?<!\w){re.escape(key)}(?!\w)", re.IGNORECASE), table[key])
-                for key in keys]
+    keys = [key for key in sorted(table, key=len, reverse=True) if key]
+    if not keys:
+        return text
+    pattern = re.compile(
+        r"(?<!\w)(?:" + "|".join(re.escape(key) for key in keys) + r")(?!\w)",
+        re.IGNORECASE)
+    values = {key.lower(): value for key, value in table.items()}
 
     def replace_outside(segment: str) -> str:
-        for pattern, value in patterns:
-            segment = pattern.sub(value, segment)
-        return segment
+        return pattern.sub(lambda m: values[m.group(0).lower()], segment)
 
     out, pos = [], 0
     for match in PHONEMES.finditer(text):

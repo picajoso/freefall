@@ -128,7 +128,7 @@ def test_detect_model_reads_the_listing(bench, monkeypatch):
 
     calls = []
 
-    def fake_get(url, timeout=None):
+    def fake_get(url, timeout=None, headers=None):
         calls.append(url)
         return Resp()
 
@@ -145,9 +145,47 @@ def test_detect_model_no_models_raises(bench, monkeypatch):
         def json(self):
             return {"data": []}
 
-    monkeypatch.setattr(bench.httpx, "get", lambda url, timeout=None: Resp())
+    monkeypatch.setattr(bench.httpx, "get", lambda url, timeout=None, headers=None: Resp())
     with pytest.raises(bench.BenchError):
         bench.detect_model("http://127.0.0.1:8084/v1")
+
+
+# ------------------------------------------------------ detect_model auth
+def mock_models_listing(bench, monkeypatch, seen: dict):
+    """Route bench.httpx.get through httpx.MockTransport so the test sees the
+    exact request detect_model sends. The handler returns a one-model listing
+    and records the authorization header of each request into `seen`."""
+    import httpx
+
+    def handler(request):
+        seen["authorization"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": [{"id": "ninfer-local"}]})
+
+    def mock_get(url, timeout=None, headers=None):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            return client.get(url, timeout=timeout, headers=headers)
+
+    monkeypatch.setattr(bench.httpx, "get", mock_get)
+
+
+def test_detect_model_sends_bearer_header_when_key_set(bench, monkeypatch):
+    # ninfer answers 401 to an unauthenticated /models listing, so the bench
+    # must send the same bearer token the provider uses for chat requests.
+    monkeypatch.setenv(bench.KEY_ENV, "bench-test-key")
+    seen = {}
+    mock_models_listing(bench, monkeypatch, seen)
+    assert bench.detect_model("http://127.0.0.1:8084/v1") == "ninfer-local"
+    assert seen["authorization"] == "Bearer bench-test-key"
+
+
+def test_detect_model_without_key_sends_no_auth_header(bench, monkeypatch):
+    # No key in the environment: the listing goes out bare, like before the
+    # key support existed (servers that need no auth keep working).
+    monkeypatch.delenv(bench.KEY_ENV, raising=False)
+    seen = {}
+    mock_models_listing(bench, monkeypatch, seen)
+    assert bench.detect_model("http://127.0.0.1:8084/v1") == "ninfer-local"
+    assert seen["authorization"] is None
 
 
 # ------------------------------------------------------------------- one run
@@ -185,6 +223,30 @@ def test_run_bench_repeats_and_writes_the_run_doc(bench, tmp_path):
     assert doc["provider"].startswith("fake")
     assert doc["machine"] and doc["date"]
     assert doc["args"]["reps"] == 2
+
+
+def test_run_bench_keeps_each_records_turns_detail_to_its_own_turns(bench, tmp_path):
+    """Regression: run_one used to store the live TimingCapture list in every
+    record, so after serialization each record carried the whole run's turns
+    and bench_report showed one task's ttft and tokens for all tasks."""
+    make_image(tmp_path)
+    tasks_path = tmp_path / "tasks.toml"
+    tasks_path.write_text(
+        '[[task]]\nname = "t1"\ntext = "primera tarea"\nimage = "img.png"\n\n'
+        '[[task]]\nname = "t2"\ntext = "segunda tarea"\nimage = "img.png"\n',
+        encoding="utf-8",
+    )
+    script = tmp_path / "script.txt"
+    script.write_text('press cmd+space\ntype "hola"\ndone "listo"\n', encoding="utf-8")
+    args = parse(bench, ["--provider", "fake", "--tasks", str(tasks_path),
+                         "--fake-script", str(script), "--reps", "1"])
+    doc = asyncio.run(bench.run_bench(args))
+    doc = json.loads(json.dumps(doc))  # aliasing only shows up after serialization
+    assert len(doc["results"]) == 2
+    for record in doc["results"]:
+        # one planner turn == one provider stream == one turns_detail entry;
+        # with the shared-list bug each record carried both tasks' turns.
+        assert len(record["turns_detail"]) == record["turns"] >= 1
 
 
 def test_main_list_and_write(bench, tmp_path, capsys):

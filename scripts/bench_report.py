@@ -60,7 +60,15 @@ def first_ttft(record: dict) -> float | None:
 
 
 def summarize(doc: dict) -> str:
-    """One task-row table: medians and p95 over the repetitions of each task."""
+    """One task-row table: medians and p95 over the repetitions of each task.
+
+    Every column is computed only from that task's own records, never from the
+    whole run: ttft p50/p95 reads each record's first turn, out tok/turn sums
+    that task's turns only, and the ok column counts that task's done /
+    unverified statuses against the rest (max_turns, error, timeout...). This
+    relies on each record's turns_detail holding that record's turns and no
+    others -- bench_speed.py snapshots the shared TimingCapture list per
+    record, so tasks of one run never mix numbers."""
     by_task: dict[str, list[dict]] = {}
     for record in doc["results"]:
         by_task.setdefault(record["task"], []).append(record)

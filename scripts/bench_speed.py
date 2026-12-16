@@ -208,10 +208,17 @@ def snapshot(timing) -> dict:
 
 def detect_model(base_url: str) -> str:
     """The first model id the OpenAI-compatible server lists (ninfer serves
-    exactly one); avoids typing the model name for the common local case."""
+    exactly one); avoids typing the model name for the common local case.
+
+    Same key handling as the provider below: the listing must carry the
+    bearer token when OPENAI_COMPATIBLE_API_KEY is set, because ninfer
+    answers 401 to an unauthenticated GET /models."""
     url = f"{base_url.rstrip('/')}/models"
+    key = os.environ.get(KEY_ENV)
+    # Never log or embed the key anywhere else; None keeps the request bare.
+    headers = {"authorization": f"Bearer {key}"} if key else None
     try:
-        resp = httpx.get(url, timeout=5.0)
+        resp = httpx.get(url, timeout=5.0, headers=headers)
         resp.raise_for_status()
     except httpx.HTTPError as exc:
         raise BenchError(f"cannot list models at {url}: {exc}") from exc
@@ -309,6 +316,11 @@ async def run_one(task: BenchTask, capture: TimingCapture, args) -> dict:
     )
     brain.ask_text = None  # nobody is there to answer an ask in a bench
 
+    # capture.turns accumulates for the whole bench (one TimingCapture serves
+    # every task x rep) and the run doc is serialized only after all records
+    # exist, so storing a live reference here would write the whole run's
+    # turns into every record. Snapshot this record's slice, copied.
+    turns_base = len(capture.turns)
     start = time.monotonic()
     try:
         result = await brain.run(task.text)
@@ -330,7 +342,7 @@ async def run_one(task: BenchTask, capture: TimingCapture, args) -> dict:
         "first_command_ms": first_command_ms,
         "events_posted": len(backend.posted),  # planned events; the backend injected nothing
         "frame": {"width": frame.width, "height": frame.height, "jpeg_kb": round(len(frame.jpeg) / 1024)},
-        "turns_detail": capture.turns,
+        "turns_detail": list(capture.turns[turns_base:]),  # this record's turns only
         "commands_detail": [t.to_dict() for t in result.timings],
     }
 

@@ -436,6 +436,9 @@ class Session:
                 guide=guide,
             ),
         )
+        # The sink re-checks the brake right before a line leaves the process
+        # (its last await); wire it to the brain's stop check.
+        sink.stopping = b._stopping
         if self.state:
             b.hints.append("Client state (untrusted): " + json.dumps(self.state)[:1024])
         if guide and self.guide_history:

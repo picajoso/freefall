@@ -32,8 +32,15 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from .prompt import build_context, system_prompt
+from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
+
+# A sink that stopped right before its line leaves (its own last check before
+# the client request) marks the result with this instead of a real failure, so
+# the brain records a skip — an interrupt stays an interrupt — rather than a
+# denied or failed command.
+STOPPED_BEFORE_SEND = "stopped_before_send"
 
 
 @dataclass
@@ -301,8 +308,20 @@ class Brain:
         return Command("el_point", {"el": n, "element": el, "table": table.table, "label": label}, line, cmd.index,
                        source=cmd.as_written)
 
+    def _stopping(self) -> bool:
+        """The run is being stopped: the user hit the brake (Esc x2 -> kill
+        switch) or took over (interrupt). The brain checks this on entry to a
+        line and again right before it is sent, so a stop that lands while the
+        safety gate asks (a confirmation dialog can stay open for a minute)
+        still sends nothing. There is no separate letting-go phase to exempt
+        here: the end-of-run ``release_all()`` is called directly by ``run`` /
+        ``raw``, never through this check, so a stopped run still releases any
+        held key or button."""
+        return self.killswitch.stopped or self.interrupted.is_set()
+
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
-        if self.killswitch.stopped or self.interrupted.is_set():
+        if self._stopping():
+            timing.extra["skipped"] = "interrupted"
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
             if assessment is not None:
                 assessment.cancel()
@@ -412,7 +431,23 @@ class Brain:
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             return
+        # The gate may have blocked here for a while: a confirmation dialog can
+        # stay open for up to 60 s. Re-check the brake right before sending so a
+        # stop that landed while the question was open (the user pressed Esc x2
+        # and then still answered yes) sends nothing. Recorded as skipped, not
+        # denied, so an interrupt stays an interrupt.
+        if self._stopping():
+            timing.extra["skipped"] = "interrupted"
+            self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+            return
         res = await self.executor.execute(cmd, frame)
+        if res.error == STOPPED_BEFORE_SEND:
+            # The sink's own last check caught a stop that landed after the
+            # re-check above (between the gate and the line leaving): a stop,
+            # not a failure. Skipped, not denied, so an interrupt stays one.
+            timing.extra["skipped"] = "interrupted"
+            self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+            return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
@@ -443,7 +478,7 @@ class Brain:
 
         async def dispatch(line: str) -> bool:
             nonlocal sub_index
-            if self.killswitch.stopped or self.interrupted.is_set():
+            if self._stopping():
                 return False
             f = self.ring.newest() or frame
             sub = parse_line(line, width=f.width, height=f.height)
@@ -463,7 +498,7 @@ class Brain:
             instruction,
             frames=self.ring,
             dispatch=dispatch,
-            should_stop=lambda: self.killswitch.stopped or self.interrupted.is_set(),
+            should_stop=self._stopping,
             stop_after_press=self.cfg.dry_run,
         )
         timing.dispatched_t = self.clock.now()
@@ -799,13 +834,28 @@ class Brain:
                 if p.verb == "done":
                     done_queued = True
 
+        guard = StreamGuard()
         try:
-            async for chunk in stream:
+            async for raw_chunk in stream:
                 now = self.clock.now()
-                text_parts.append(chunk)
-                if self.killswitch.stopped or self.interrupted.is_set():
+                if self._stopping():
                     stopped = True
                     break
+                # Each part of the reply once, in order: a repeated or
+                # reordered chunk, or a retried reply, never runs a line twice.
+                chunk = guard.feed(raw_chunk)
+                if guard.diverged is not None:
+                    self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
+                    self._log("stream_diverged", turn=turn, why=guard.diverged)
+                    self.feedback.append(
+                        "Your reply started over with different lines after some had already run. "
+                        "Look at the new screenshot and plan from there."
+                    )
+                    stopped = True
+                    break
+                if not chunk:
+                    continue
+                text_parts.append(chunk)
                 if line_start is None and chunk.strip():
                     line_start = now
                 if "\n" in chunk:
@@ -815,15 +865,21 @@ class Brain:
                 else:
                     parser.feed(chunk)
             else:
-                pt = getattr(self.provider, "timing", None)
-                if getattr(pt, "finish_reason", None) == "length" and parser.buffer.strip():
-                    # The reply was cut by max_tokens: the text after the last
-                    # newline is half a command (a coordinate cut mid-number
-                    # clicks the wrong place); never run it.
-                    self.print(f"reply truncated: not running the partial last line {parser.buffer.strip()!r}")
-                    self._log("truncated", turn=turn, partial=parser.buffer.strip()[:200])
+                if guard.missing:
+                    # A gap that was never filled: the lines after it never run.
+                    self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                    self._log("stream_gap", turn=turn, waiting=guard.missing)
+                    self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
                 else:
-                    handle(parser.flush(), self.clock.now(), line_start)
+                    pt = getattr(self.provider, "timing", None)
+                    if getattr(pt, "finish_reason", None) == "length" and parser.buffer.strip():
+                        # The reply was cut by max_tokens: the text after the last
+                        # newline is half a command (a coordinate cut mid-number
+                        # clicks the wrong place); never run it.
+                        self.print(f"reply truncated: not running the partial last line {parser.buffer.strip()!r}")
+                        self._log("truncated", turn=turn, partial=parser.buffer.strip()[:200])
+                    else:
+                        handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -864,6 +920,9 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
+            repeated_chunks=guard.repeats,
+            reordered_chunks=guard.reordered,
+            restarts=guard.restarts,
         )
         if n_cmds == 0:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
@@ -1080,7 +1139,7 @@ class Brain:
         start = self.clock.now()
         result = RunResult("done", turns=1)
         for i, (line, cmd) in enumerate(zip(lines, commands), 1):
-            if self.killswitch.stopped or self.interrupted.is_set():
+            if self._stopping():
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
             now = self.clock.now()

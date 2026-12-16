@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Delta, Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 TOOL_NAME = "freefall_commands"
 MAX_LINES_PER_CALL = 24
@@ -673,6 +673,14 @@ class ChatGPTProvider:
         finished = False
         sent_lines = 0
         text: list[str] = []
+        # Each tool call runs once: Codex can deliver a call again (the same
+        # callId), also after a retry (an `error` with willRetry), which
+        # continues the reply rather than writing it again. The lines go out
+        # as Deltas at their offset in the reply, so the brain passes on only
+        # what did not already run (brain/stream_guard.py).
+        calls_seen: set[str] = set()
+        attempt = 0
+        attempt_len = 0
         try:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
@@ -695,7 +703,12 @@ class ChatGPTProvider:
                 params = msg.get("params") or {}
                 if "id" in msg:  # a request from Codex
                     if method == "item/tool/call" and params.get("tool") == TOOL_NAME and not params.get("namespace"):
+                        call = str(params.get("callId") or "")
                         lines = split_lines(params.get("arguments"))
+                        repeat = bool(call) and call in calls_seen
+                        calls_seen.add(call)
+                        if repeat:
+                            lines = []  # already queued: answer again, run nothing
                         await client.reply(msg, {"success": True, "contentItems": [{
                             "type": "inputText",
                             "text": f"Freefall received {len(lines)} line(s). Each one goes through its safety "
@@ -704,7 +717,8 @@ class ChatGPTProvider:
                         for line in lines:
                             self.timing.mark_token()
                             sent_lines += 1
-                            yield line + "\n"
+                            yield Delta(line + "\n", attempt_len, attempt)
+                            attempt_len += len(line) + 1
                         continue
                     await self._deny(client, msg)
                     raise ProviderError(f"Codex asked for {method or 'a tool'}, which Freefall does not allow; "
@@ -724,6 +738,15 @@ class ChatGPTProvider:
                 elif method == "error" and not params.get("willRetry"):
                     err = params.get("error") or {}
                     raise ProviderError(f"Codex error: {str(err.get('message') or 'unknown')[:200]}")
+                elif method == "error":
+                    # Codex retries the request but continues the reply: a
+                    # tool call it finished was saved before it ran, so the
+                    # retry does not write those lines again. Only the failed
+                    # attempt's chat text is dropped. The lines already sent
+                    # keep their place (attempt and offset unchanged), so a
+                    # deliberate second "press tab" still runs; a call
+                    # delivered twice is caught by its callId above.
+                    text = []
                 elif method == "turn/completed":
                     finished = True
                     t = params.get("turn") or {}

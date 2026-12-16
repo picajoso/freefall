@@ -200,11 +200,11 @@ def test_a_configured_decider_that_fails_falls_back_without_the_ask():
     assert v.backend.startswith("local (decider failed")
 
 
-async def approve(cmd, verdict):
+async def approve(cmd, verdict, target=None):
     return True
 
 
-async def refuse(cmd, verdict):
+async def refuse(cmd, verdict, target=None):
     return False
 
 

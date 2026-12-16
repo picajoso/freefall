@@ -73,7 +73,9 @@ class WireGate(SafetyGate):
 
         self.held = session.held
 
-    async def ask(self, cmd, verdict):
+    async def ask(self, cmd, verdict, target=None):
+        # target (frame + point) is not shown here: the client draws its own
+        # confirmation from the screen it already streams.
         s = self.s
         key = uuid.uuid4().hex
         await s.label("Waiting for you")
@@ -89,7 +91,7 @@ class WireGate(SafetyGate):
         await s.label("Working")
         return approved is True
 
-    async def finalize(self, cmd, v):
+    async def finalize(self, cmd, v, frame=None):
         v = self.ordered_verdict(cmd, v)
         s = self.s
         await s.emit(
@@ -99,7 +101,7 @@ class WireGate(SafetyGate):
             risk=v.risk,
             reason=v.reason,
         )
-        return await super().finalize(cmd, v)
+        return await super().finalize(cmd, v, frame)
 
 
 class DryRunOnly(ValueError):

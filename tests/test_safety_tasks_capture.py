@@ -117,10 +117,10 @@ def test_timed_out_decider_still_asks_for_a_pixel_click_in_a_send_task():
 
 
 def test_live_confirmation_callback():
-    async def yes(cmd, verdict):
+    async def yes(cmd, verdict, target=None):
         return True
 
-    async def no(cmd, verdict):
+    async def no(cmd, verdict, target=None):
         return False
 
     line = parse_line("press cmd+delete")
@@ -216,6 +216,9 @@ def test_desktop_confirm_uses_zenity_and_defaults_to_no(monkeypatch):
     from freefall.commands import parse_line
     from freefall.safety import gate as g
 
+    # Pin the zenity path: an override pointing nowhere means no GTK script,
+    # whatever the system python carries.
+    monkeypatch.setenv("FREEFALL_CONFIRM_DIALOG", "/nonexistent/freefall_confirm.py")
     seen = {}
 
     async def fake_exec(*cmd, **kw):

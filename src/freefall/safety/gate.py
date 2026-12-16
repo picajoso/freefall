@@ -23,7 +23,10 @@ A low risk score never overrides rules 1-2.
 
 In dry-run nothing is injected, so `confirm` verdicts are reported as
 "would ask" and the run continues. In live mode the user is asked in the
-terminal and a missing answer counts as "no".
+terminal and a missing answer counts as "no". Without a terminal the question
+goes to a desktop dialog: the GTK script in tools/confirm-dialog when the
+system python can show it (it also displays a crop of the frame around the
+point a pixel action will act on), else zenity, text only.
 """
 from __future__ import annotations
 
@@ -138,6 +141,70 @@ class Verdict:
     backend: str = ""
 
 
+@dataclass
+class ConfirmTarget:
+    """What a confirmed action would act on, so the question can show it.
+
+    `frame` is the screen the action runs against; `point` is where it
+    touches the screen (None for keys and typed text, which have no screen
+    location). desktop_confirm crops the frame around the point so the user
+    sees the target before answering."""
+
+    frame: Frame | None = None
+    point: tuple[int, int] | None = None
+
+
+def action_point(cmd: Command, pointer: tuple[int, int] | None = None) -> tuple[int, int] | None:
+    """Where this command acts on screen, or None when it has no known point.
+
+    click/double/scroll carry their coordinates; drag marks its start (where
+    the button goes down); a held mouse button presses wherever the pointer
+    last was (`pointer`, the position the gate tracks)."""
+    if cmd.verb in ("click", "double"):
+        return cmd.args["x"], cmd.args["y"]
+    if cmd.verb == "drag":
+        return cmd.args["x1"], cmd.args["y1"]
+    if cmd.verb == "scroll":
+        return cmd.args["x"], cmd.args["y"]
+    if cmd.verb == "hold" and cmd.args.get("key") == "mouse":
+        return pointer
+    return None
+
+
+# The confirmation crop around the action point: wide and short like a
+# pointer context strip, so the dialog shows what will be touched without
+# sending the whole frame.
+CONFIRM_CROP_W = 480
+CONFIRM_CROP_H = 216
+
+
+def crop_point_png(frame: Frame, x: int, y: int) -> bytes:
+    """PNG of the frame area around (x, y) with a red marker on the point.
+
+    The box is centered on the point and clamped to the frame edges (a frame
+    smaller than the crop yields the whole frame, never padding). The marker
+    is a red circle with a crosshair, so the exact pixel is unambiguous."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    img = Image.open(BytesIO(frame.jpeg)).convert("RGB")
+    w = min(CONFIRM_CROP_W, img.width)
+    h = min(CONFIRM_CROP_H, img.height)
+    left = max(0, min(x - w // 2, img.width - w))
+    top = max(0, min(y - h // 2, img.height - h))
+    crop = img.crop((left, top, left + w, top + h))
+    cx, cy = x - left, y - top
+    draw = ImageDraw.Draw(crop)
+    r = 12
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 0, 0), width=3)
+    draw.line((cx - r - 6, cy, cx + r + 6, cy), fill=(255, 0, 0), width=3)
+    draw.line((cx, cy - r - 6, cx, cy + r + 6), fill=(255, 0, 0), width=3)
+    buf = BytesIO()
+    crop.save(buf, "PNG")
+    return buf.getvalue()
+
+
 def normalized_score(a: Answer, levels: int) -> float | None:
     if a.score is None:
         return None
@@ -161,7 +228,10 @@ class SafetyGate:
         timeout_s: float = 2.5,
         mode: str = "mutating",
         levels: int = 5,
-        confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
+        # The confirm callback learns what the action would act on (a
+        # ConfirmTarget) so a desktop dialog can show it; confirmers that
+        # cannot show an image keep their two-argument form via the default.
+        confirm: Callable[[Command, Verdict, ConfirmTarget | None], Awaitable[bool]] | None = None,
         live: bool = False,
         confirmations: bool = True,
         ask_when_blind: bool = True,
@@ -308,7 +378,7 @@ class SafetyGate:
         return v or Verdict("allow")
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
-        return await self.finalize(cmd, await self.assess(cmd, frame, context))
+        return await self.finalize(cmd, await self.assess(cmd, frame, context), frame)
 
     def ordered_verdict(self, cmd: Command, v: Verdict) -> Verdict:
         # Assessments run concurrently; this runs in command order. Held keys
@@ -319,14 +389,18 @@ class SafetyGate:
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 
-    async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
-        """Ask the user for confirmation in command order."""
+    async def finalize(self, cmd: Command, v: Verdict, frame: Frame | None = None) -> Verdict:
+        """Ask the user for confirmation in command order. `frame` is the
+        screen the action would run against: it travels to the confirm
+        callback with the point the action touches, so a desktop dialog can
+        show the user the target."""
         v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
+                target = ConfirmTarget(frame, action_point(cmd, self.last_point))
                 try:
-                    ok = await self.confirm(cmd, v)
+                    ok = await self.confirm(cmd, v, target)
                 except Exception:
                     ok = False
             if ok:
@@ -370,10 +444,99 @@ async def _closing_target(verdict: Verdict, lang: str) -> str:
     return f"\n\n{'Ventana que se cerrará' if lang == 'es' else 'Window to close'}: {win}"
 
 
-async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
-    """Ask in a desktop dialog (zenity) when there is no terminal to ask in,
-    e.g. a run started from a keyboard shortcut. No is the default button,
-    and closing the dialog or 60 s without an answer count as no."""
+_GTK_DIALOG_OK: bool | None = None  # cached: can the system python show the GTK dialog?
+
+
+def _confirm_dialog_script() -> str | None:
+    """Path of the GTK confirmation dialog script, or None when it is not
+    available. FREEFALL_CONFIRM_DIALOG overrides the path (tests, odd
+    installs); by default it is the script that ships inside this repo."""
+    import os
+    from pathlib import Path
+
+    override = os.environ.get("FREEFALL_CONFIRM_DIALOG")
+    if override:
+        return override if Path(override).is_file() else None
+    default = Path(__file__).resolve().parents[3] / "tools" / "confirm-dialog" / "freefall_confirm.py"
+    return str(default) if default.is_file() else None
+
+
+async def _system_python_has_gtk4() -> bool:
+    """Whether /usr/bin/python3 can import gi with GTK 4, checked once and
+    cached. The confirmation window needs the system python: the project's
+    virtualenv carries no PyGObject."""
+    global _GTK_DIALOG_OK
+    if _GTK_DIALOG_OK is None:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "/usr/bin/python3", "-c", "import gi; gi.require_version('Gtk', '4.0')",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            await proc.wait()
+            _GTK_DIALOG_OK = proc.returncode == 0
+        except Exception:
+            _GTK_DIALOG_OK = False
+    return _GTK_DIALOG_OK
+
+
+def _write_crop_png(target: ConfirmTarget) -> str:
+    """The confirmation crop as a PNG in a temp file (0600, only this user can
+    read it); "" when it cannot be made, because a broken frame must not
+    block the question. The caller removes the file when the dialog ends."""
+    import os
+    import tempfile
+
+    try:
+        png = crop_point_png(target.frame, target.point[0], target.point[1])
+        fd, path = tempfile.mkstemp(prefix="freefall-confirm-", suffix=".png")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(png)
+            os.chmod(path, 0o600)  # mkstemp is 0600 already; pin it against the umask
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        return path
+    except Exception:
+        return ""
+
+
+async def _gtk_confirm(script: str, body: str, yes: str, no: str, target: ConfirmTarget | None) -> bool:
+    """Ask with the GTK dialog script (tools/confirm-dialog). When the action
+    has a known screen point and a frame, a crop around the point goes to the
+    dialog in a 0600 temp file, removed however the dialog ends (answer,
+    failure, cancellation). Exit 0 is yes; anything else is no."""
+    import os
+
+    png_path = ""
+    if target is not None and target.frame is not None and target.point is not None:
+        png_path = _write_crop_png(target)
+    try:
+        argv = ["/usr/bin/python3", script, "--text", body, "--yes", yes, "--no", no]
+        if png_path:
+            argv += ["--image", png_path]
+        argv += ["--timeout", "60"]
+        proc = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        return await proc.wait() == 0
+    except Exception:
+        return False
+    finally:
+        if png_path:
+            try:
+                os.unlink(png_path)
+            except OSError:
+                pass
+
+
+async def desktop_confirm(cmd: Command, verdict: Verdict, target: ConfirmTarget | None = None) -> bool:
+    """Ask in a desktop dialog when there is no terminal to ask in, e.g. a
+    run started from a keyboard shortcut. The GTK script is preferred when the
+    system python can show it, and shows a crop of the frame around the point
+    the action will act on; otherwise zenity, text only. No is the default
+    button, and closing the dialog or 60 s without an answer count as no."""
     import os
 
     lang = os.environ.get("FREEFALL_UI_LANG", "en")[:2]
@@ -383,10 +546,14 @@ async def desktop_confirm(cmd: Command, verdict: Verdict) -> bool:
     what += await _closing_target(verdict, lang)
     if cmd.verb == "ask":  # the agent's own question: show it as is
         text, yes = "{what}", ("Sí" if lang == "es" else "Yes")
+    body = text.format(what=what, why=verdict.reason)
+    script = _confirm_dialog_script()
+    if script is not None and await _system_python_has_gtk4():
+        return await _gtk_confirm(script, body, yes, no, target)
     try:
         proc = await asyncio.create_subprocess_exec(
             "zenity", "--question", "--no-markup", "--title", "Freefall", "--width", "520",
-            "--text", text.format(what=what, why=verdict.reason), "--ok-label", yes, "--cancel-label", no,
+            "--text", body, "--ok-label", yes, "--cancel-label", no,
             "--default-cancel", "--timeout", "60",
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         return await proc.wait() == 0
@@ -444,7 +611,9 @@ def pick_confirm():
     return terminal_confirm
 
 
-async def terminal_confirm(cmd: Command, verdict: Verdict) -> bool:
+async def terminal_confirm(cmd: Command, verdict: Verdict, target: ConfirmTarget | None = None) -> bool:
+    # The target (frame + point) has no use here: a terminal cannot show the
+    # crop, and the text describes the action either way.
     if cmd.verb == "ask":
         prompt = f"\n[Freefall asks] {cmd.args['text']} [y/N] "
     else:

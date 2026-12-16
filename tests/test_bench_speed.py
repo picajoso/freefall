@@ -128,7 +128,7 @@ def test_detect_model_reads_the_listing(bench, monkeypatch):
 
     calls = []
 
-    def fake_get(url, timeout=None):
+    def fake_get(url, timeout=None, headers=None):
         calls.append(url)
         return Resp()
 
@@ -145,9 +145,47 @@ def test_detect_model_no_models_raises(bench, monkeypatch):
         def json(self):
             return {"data": []}
 
-    monkeypatch.setattr(bench.httpx, "get", lambda url, timeout=None: Resp())
+    monkeypatch.setattr(bench.httpx, "get", lambda url, timeout=None, headers=None: Resp())
     with pytest.raises(bench.BenchError):
         bench.detect_model("http://127.0.0.1:8084/v1")
+
+
+# ------------------------------------------------------ detect_model auth
+def mock_models_listing(bench, monkeypatch, seen: dict):
+    """Route bench.httpx.get through httpx.MockTransport so the test sees the
+    exact request detect_model sends. The handler returns a one-model listing
+    and records the authorization header of each request into `seen`."""
+    import httpx
+
+    def handler(request):
+        seen["authorization"] = request.headers.get("authorization")
+        return httpx.Response(200, json={"data": [{"id": "ninfer-local"}]})
+
+    def mock_get(url, timeout=None, headers=None):
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            return client.get(url, timeout=timeout, headers=headers)
+
+    monkeypatch.setattr(bench.httpx, "get", mock_get)
+
+
+def test_detect_model_sends_bearer_header_when_key_set(bench, monkeypatch):
+    # ninfer answers 401 to an unauthenticated /models listing, so the bench
+    # must send the same bearer token the provider uses for chat requests.
+    monkeypatch.setenv(bench.KEY_ENV, "bench-test-key")
+    seen = {}
+    mock_models_listing(bench, monkeypatch, seen)
+    assert bench.detect_model("http://127.0.0.1:8084/v1") == "ninfer-local"
+    assert seen["authorization"] == "Bearer bench-test-key"
+
+
+def test_detect_model_without_key_sends_no_auth_header(bench, monkeypatch):
+    # No key in the environment: the listing goes out bare, like before the
+    # key support existed (servers that need no auth keep working).
+    monkeypatch.delenv(bench.KEY_ENV, raising=False)
+    seen = {}
+    mock_models_listing(bench, monkeypatch, seen)
+    assert bench.detect_model("http://127.0.0.1:8084/v1") == "ninfer-local"
+    assert seen["authorization"] is None
 
 
 # ------------------------------------------------------------------- one run

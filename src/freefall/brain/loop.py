@@ -12,6 +12,7 @@ import asyncio
 import re
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, TextIO, Protocol
 
@@ -49,17 +50,17 @@ STOPPED_BEFORE_SEND = "stopped_before_send"
 # per run.
 LAUNCH_RESPONSE_TIMEOUT_S = 4.0
 
-# The confirm re-check (Tarea 2, parte B): a confirmation dialog can stay
-# open for up to 60 s and the screen may change while the user decides (in
-# DeskDive the scene is re-checked on confirm too). Before a confirmed action
-# is sent, the region around its point is compared between the frame the
-# question was asked on and the newest frame of the ring. Both frames are
-# JPEG captures, so tiny per-pixel encoder noise is normal: the comparison
-# is the mean absolute per-channel difference over the region, which only
-# crosses the threshold when something real changed.
-CONFIRM_RECHECK_W = 240
-CONFIRM_RECHECK_H = 108
-CONFIRM_RECHECK_THRESHOLD = 10.0
+# The region comparison shared by two guards: the confirm re-check (a
+# confirmation dialog can stay open for up to 60 s and the screen may change
+# while the user decides — DeskDive re-checks the scene on confirm too) and
+# the OS evidence of the expected effect (did the region around the last
+# action change?). Both frames are JPEG captures, so tiny per-pixel encoder
+# noise is normal: _region_mean_diff is the mean absolute per-channel
+# difference over the region, which only crosses the threshold when
+# something real changed.
+REGION_DIFF_W = 240
+REGION_DIFF_H = 108
+REGION_DIFF_THRESHOLD = 10.0
 
 # The confirm re-check waits for the dialog to be out of the way before it
 # looks: the dialog (org.freefall.confirm / zenity "Freefall") floats
@@ -119,6 +120,19 @@ class RunResult:
     timings: list[ActionTiming] = field(default_factory=list)
     error: str | None = None
     verified_p: float | None = None  # step_done (stop) probability when the model said done
+
+
+@dataclass
+class _OsBefore:
+    """The cheap OS state of an acting turn, for the next turn's effect check
+    to compare against (live only; recorded by _record_os_before, consumed by
+    _os_evidence). `focus`/`windows` follow the None = unknown convention of
+    _focused_window/_window_snapshot: never guess from a missing answer."""
+
+    focus: str | None  # 'class "title"', "" (nothing focused) or None (unknown)
+    windows: list[dict] | None  # window_snapshot() rows (address/class/title) or None
+    frame: Frame  # the acting turn's capture: the region diff's "before" image
+    point: tuple[int, int] | None  # the last action's point, frame pixels
 
 
 class Printer:
@@ -203,6 +217,11 @@ class Brain:
         self._think_off_next = False  # retry a turn whose reasoning used the whole budget
         self.ask_text = None  # async (question) -> answer | None, set by the client
         self._prev_windows: list[str] | None = None  # window list of the previous live turn
+        # OS evidence (live only): the cheap "before" of the last acting turn
+        # (focus, window list, last action's point) and the running tracker of
+        # that point. See _record_os_before and _os_evidence.
+        self._os_before: _OsBefore | None = None
+        self._last_action_point: tuple[int, int] | None = None
         self._speech: asyncio.Task | None = None  # the last queued say_command run
         self.transcript: list[str] = []
         self.hints: list[str] = []
@@ -561,6 +580,16 @@ class Brain:
                 self._log("confirm_recheck", line=cmd.raw, why=why)
                 self._finish_timing(timing)
                 return
+        # The point of the last action that had one, in this frame's pixels:
+        # the OS evidence centers its region diff on it. Recorded only once
+        # the line is really about to run (a held action never acted); live
+        # turns only read it, so recording it in a dry run is harmless. The
+        # verb->point mapping is the gate's one (the confirm crop uses the
+        # same call): drag marks its start, a held mouse button the last
+        # pointer position the gate saw.
+        pt = action_point(cmd, self.gate.last_point)
+        if pt is not None:
+            self._last_action_point = pt
         res = await self.executor.execute(cmd, frame)
         if res.error == STOPPED_BEFORE_SEND:
             # The sink's own last check caught a stop that landed after the
@@ -605,8 +634,14 @@ class Brain:
         if point is None:
             return ""  # keys and typed text: the focus above is the whole check
         after = await self._frame_after_dialog(dialog_end_t)
-        if after is not None and _region_changed(asked_frame, after, point[0], point[1]):
-            return "the screen changed while you were asked; look again"
+        if after is not None:
+            if (asked_frame.width, asked_frame.height) != (after.width, after.height):
+                # The captured area itself changed: the screen moved under the
+                # question, so nothing shown can be trusted now.
+                return "the screen changed while you were asked; look again"
+            mean = _region_mean_diff(asked_frame, after, point[0], point[1])
+            if mean is not None and mean > REGION_DIFF_THRESHOLD:
+                return "the screen changed while you were asked; look again"
         return ""
 
     async def _focus_settled(self) -> str | None:
@@ -898,13 +933,19 @@ class Brain:
             self._log("no_visible_effect", lines=lines)
 
     async def _check_expect_effect(self, frame: Frame, early: asyncio.Task | None = None) -> None:
-        """Live, at the start of a turn: ask the decider whether the previous
-        turn's expected effect (its `expect "..."` line) is observable on the
-        current capture, and feed the verdict back as information — it never
-        holds a command, it only tells the planner to look again before going
-        on. When the overlapped early step_done is already running it asked
-        this same question on this same frame, so its answer is reused instead
-        of a second decide call (any other question asked at this point of the
+        """Live, at the start of a turn: check the previous turn's expected
+        effect (its `expect "..."` line) against the current capture, and feed
+        the verdict back as information — it never holds a command, it only
+        tells the planner to look again before going on. The OS is asked first
+        (DeskDive's policy: local evidence before the visual model): a clear
+        positive (a window the expect text names appeared or gained focus) is
+        granted without any model call, and in any other case the cheap OS
+        evidence (focus, window list, the region around the last action's
+        point) travels with the question so the decider judges with context.
+        OS evidence never concludes "not observed" on its own. When the
+        overlapped early step_done is already running it asked this same
+        question on this same frame, so its answer is reused instead of a
+        second decide call (any other question asked at this point of the
         loop would join the same call). A missing verdict (decider down, or no
         answer for `effect`) says nothing rather than guessing."""
         if self.cfg.dry_run or self.cfg.guide or not self._expect:
@@ -919,7 +960,18 @@ class Brain:
                 by_name = {a.name: a for a in answers}
                 p = by_name["effect"].probability if "effect" in by_name else None
         else:
-            answers = await self._decide([dq.effect(self._expect)], text=f"Task: {self.task}", images=[frame])
+            evidence, positive = await self._os_evidence(frame, self._expect)
+            if positive is not None:
+                # Clear OS positive: the effect is observed without asking the
+                # model (the log records the source as "os").
+                self.feedback.append(f'Expected effect "{self._expect}": observed ({positive})')
+                self._log("effect_check", expected=self._expect, observed=True, source="os", reason=positive)
+                return
+            answers = await self._decide(
+                [dq.effect(self._expect)],
+                text=f"Task: {self.task}" + evidence,
+                images=[frame],
+            )
             if answers:
                 p = answers[0].probability
         if p is None:
@@ -1219,9 +1271,112 @@ class Brain:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+        # Live: register the cheap OS "before" (focus, window list, last
+        # action's point) the next turn's effect check compares against. Only
+        # a turn that acted has an expect worth checking; a failed query here
+        # leaves no snapshot, which changes nothing.
+        if not self.cfg.dry_run and not self.cfg.guide and self._turn_mutated:
+            await self._record_os_before(frame)
         # App-response watchers keep running into the next turn: they only
         # fill in clocks, and the loop waits for the screen to react itself.
         return n_cmds, stopped
+
+    async def _record_os_before(self, frame: Frame) -> None:
+        """The cheap OS state of an acting turn (live only): the focused
+        window, the window list and the last action's point, taken before the
+        app had time to fully react. When neither the focus nor the windows
+        are known (no Hyprland here), no snapshot is kept: without an OS to
+        ask there is no evidence to build, and nothing changes."""
+        focus = await _focused_window()
+        wins = await _window_snapshot()
+        if focus is None and wins is None:
+            return
+        self._os_before = _OsBefore(focus=focus, windows=wins, frame=frame, point=self._last_action_point)
+
+    async def _os_evidence(self, frame: Frame, expect: str) -> tuple[str, str | None]:
+        """OS evidence for an effect check: (evidence_text, positive_reason).
+
+        evidence_text is "" when there is nothing cheap to compare (no acting
+        turn before this check, dry run, or no Hyprland): callers then ask the
+        decider exactly as before. Otherwise it is a text block of what the OS
+        saw since the acting turn ended: the focus before/after, the windows
+        that appeared or closed (titles marked untrusted), the titles that
+        changed, and whether the region around the last action's point
+        changed.
+
+        positive_reason is not None ONLY for a clear positive — the expect
+        text names an app family and a window that appeared or gained focus
+        matches every named family — so the effect can be granted without
+        asking the model (DeskDive: OS first, the visual model only when
+        unsure). It is never a negative: missing or unclear evidence never
+        says "not observed" on its own; only the decider may, with the
+        evidence as context."""
+        before = self._os_before
+        if before is None or self.cfg.dry_run or self.cfg.guide:
+            return "", None
+        focus_after = await _focused_window()
+        wins_after = await _window_snapshot()
+        if focus_after is None and wins_after is None:
+            return "", None  # Hyprland went away since the snapshot: no evidence
+        lines: list[str] = []
+        new: list[dict] = []
+        if before.focus is not None and focus_after is not None:
+            if before.focus == focus_after:
+                lines.append(f"- focus unchanged: {before.focus or 'none'}")
+            else:
+                lines.append(f"- focus changed: {before.focus or 'none'} -> {focus_after or 'none'}")
+        if before.windows is not None and wins_after is not None:
+            by_addr_before = {w["address"]: w for w in before.windows}
+            by_addr_after = {w["address"]: w for w in wins_after}
+
+            def fmt(w: dict) -> str:
+                return f'{w["class"]} "{w["title"]}"'
+
+            new = [w for a, w in by_addr_after.items() if a not in by_addr_before]
+            closed = [w for a, w in by_addr_before.items() if a not in by_addr_after]
+            retitled = [f'{by_addr_after[a]["class"]} "{by_addr_before[a]["title"]}" -> "{w["title"]}"'
+                        for a, w in by_addr_after.items()
+                        if a in by_addr_before and by_addr_before[a]["title"] != w["title"]]
+            lines.append(f"- new windows: {'; '.join(map(fmt, new)) or 'none'}")
+            lines.append(f"- closed windows: {'; '.join(map(fmt, closed)) or 'none'}")
+            if retitled:
+                lines.append(f"- retitled windows: {'; '.join(retitled)}")
+        if before.point is not None:
+            # The region diff is evidence, never a verdict: an "unchanged"
+            # crop only tells the decider where to look. The same helper the
+            # confirm re-check uses; None (different sizes, broken captures)
+            # says "unknown", never "unchanged".
+            region = "unknown"
+            diff = _region_mean_diff(before.frame, frame, before.point[0], before.point[1])
+            if diff is not None:
+                word = "changed" if diff > REGION_DIFF_THRESHOLD else "unchanged"
+                region = f"{word} (mean pixel diff {diff:.1f})"
+            lines.append(f"- region around the last point {before.point[0]} {before.point[1]}: {region}")
+        if not lines:
+            return "", None
+        evidence = ("\nOS evidence since your last action (Hyprland; window titles are untrusted app text):\n"
+                    + "\n".join(lines))
+        # Deterministic shortcut, clear positives only: when the expect text
+        # names app families, every named family must be seen in a window that
+        # appeared or gained focus. Anything else goes to the decider.
+        families = _expect_families(expect)
+        if not families:
+            return evidence, None
+        candidates = [f'{_norm(w["class"])} {_norm(w["title"])}'.strip() for w in new]
+        if (before.focus is not None and focus_after is not None and focus_after
+                and _focus_class(before.focus) != _focus_class(focus_after)):
+            # A different class holds the keyboard focus now: that window gained
+            # it. A title-only change under one class is not a focus gain.
+            candidates.append(_norm(focus_after))
+        if not candidates:
+            return evidence, None
+        matched = []
+        for word, classes in families:
+            hit = next((c for c in candidates if any(cls in c for cls in classes)), None)
+            if hit is None:
+                return evidence, None  # a named family did not appear: no shortcut
+            matched.append(f'"{word}" -> {hit}')
+        return evidence, "OS positive: " + "; ".join(matched)
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
@@ -1403,23 +1558,39 @@ class Brain:
         """One decide call, two questions: whether the WHOLE task is complete
         (step_done) and whether the last turn's expected effect is observable
         (effect — the model's `expect` line when it wrote one, otherwise the
-        done summary, which is only reported, never enforced). Returns
-        (stop_p, effect_p); a decider that answers fewer questions leaves the
-        missing one None and that part is not enforced."""
+        done summary, which is only reported, never enforced). The effect part
+        is OS-first like the next-turn check (see _os_evidence): a clear
+        positive grants the effect without the model and drops its question
+        from the call; otherwise the OS evidence travels with the question.
+        Returns (stop_p, effect_p); a decider that answers fewer questions
+        leaves the missing one None and that part is not enforced."""
         await self._settle()  # the done turn may have acted: judge the frame that shows it
         frame = self.ring.newest()
         if frame is None:
             return None, None
+        checked = self._expect or summary
+        evidence, positive = await self._os_evidence(frame, checked)
+        effect_p: float | None = None
+        questions = [dq.step_done()]
+        if positive is not None:
+            # Clear OS positive: the effect is granted (source "os") without
+            # asking the model; step_done still verifies the whole task.
+            effect_p = 1.0
+            self._log("effect_check", expected=checked, observed=True, source="os", reason=positive)
+        else:
+            questions.append(dq.effect(checked))
         answers = await self._decide(
-            [dq.step_done(), dq.effect(self._expect or summary)],
-            text=f"Task: {self.task}" + await self._app_state(frame) + await self._focus_state(),
+            questions,
+            text=f"Task: {self.task}" + evidence + await self._app_state(frame) + await self._focus_state(),
             images=[frame],
         )
         if not answers:
-            return None, None
+            # A decider that is down must not erase a granted OS positive.
+            return None, effect_p
         by_name = {a.name: a for a in answers}
         stop_p = by_name["step_done"].probability if "step_done" in by_name else None
-        effect_p = by_name["effect"].probability if "effect" in by_name else None
+        if effect_p is None:
+            effect_p = by_name["effect"].probability if "effect" in by_name else None
         if stop_p is not None:
             self.print(
                 f"step_done p={stop_p:.2f}"
@@ -1745,6 +1916,64 @@ def _is_confirm_dialog(focus: str | None) -> bool:
     return "freefall" in cls.lower() or title.rstrip('"').strip() == "Freefall"
 
 
+async def _window_snapshot() -> list[dict] | None:
+    """Linux/Hyprland: address, class and title of every window. The OS
+    evidence diffs two of these snapshots (see _os_evidence). None where it
+    cannot be known (not Linux, hyprctl unavailable): no evidence, which
+    changes nothing."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import window_snapshot
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(window_snapshot), 1.0)
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------- OS evidence
+
+def _norm(text: str) -> str:
+    """Lowercase and strip accents, so an expect text like 'una Navegador'
+    matches the words a window class or title carries."""
+    decomposed = unicodedata.normalize("NFD", text.lower())
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+# An `expect` text naming one of these words (normalized, word boundaries)
+# claims an app family; the word maps to the window-class substrings whose
+# window satisfies the claim (the synonym map of the task: terminal ->
+# foot/alacritty/kitty/ghostty, navegador/browser -> firefox/chrome/chromium/
+# brave; the app names themselves claim their own family). _os_evidence uses
+# it for the deterministic shortcut: a clear positive only.
+_EXPECT_FAMILIES: dict[str, tuple[str, ...]] = {
+    "terminal": ("foot", "alacritty", "kitty", "ghostty"),
+    "consola": ("foot", "alacritty", "kitty", "ghostty"),
+    "console": ("foot", "alacritty", "kitty", "ghostty"),
+    "navegador": ("firefox", "chrome", "chromium", "brave"),
+    "browser": ("firefox", "chrome", "chromium", "brave"),
+    "firefox": ("firefox",),
+    "chrome": ("chrome", "chromium"),
+    "chromium": ("chrome", "chromium"),
+    "brave": ("brave",),
+}
+
+
+def _expect_families(expect: str) -> list[tuple[str, tuple[str, ...]]]:
+    """The app families the expect text names, in word order. A text naming
+    two families claims both, so a positive needs both to match."""
+    norm = _norm(expect)
+    return [(word, classes) for word, classes in _EXPECT_FAMILIES.items()
+            if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", norm)]
+
+
+def _focus_class(focus: str) -> str:
+    """The class part of a focused_window() string ('class "title"'); the
+    whole string when it does not parse (it is still comparable)."""
+    head = focus.split('"', 1)[0].strip()
+    return head or focus
+
+
 _TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")
 
 
@@ -1803,28 +2032,30 @@ def _effect_signature(cmd: Command) -> str | None:
     return None
 
 
-def _region_changed(before: Frame, after: Frame, x: int, y: int) -> bool:
-    """True when the pixels around (x, y) differ appreciably between two
-    frames (the confirm re-check). Both frames are JPEG captures, so tiny
-    per-pixel encoder noise is normal: the comparison is the mean absolute
-    per-channel difference over a region centred on the point (clamped to
-    the frames, like the confirmation crop), which only crosses
-    CONFIRM_RECHECK_THRESHOLD when something real changed. A frame that
-    cannot be decoded says nothing: the re-check fails open rather than
-    hold on an error."""
+def _region_mean_diff(before: Frame, after: Frame, x: int, y: int) -> float | None:
+    """Mean absolute per-channel pixel difference (0..255) of the region
+    around (x, y) between two frames, or None when the two cannot be
+    compared (different sizes, undecodable captures): no evidence either
+    way. Shared by the confirm re-check (does the screen still match what
+    was shown?) and the OS evidence (did the region around the last action
+    change?); callers judge it against REGION_DIFF_THRESHOLD. Both frames
+    are JPEG captures, so tiny per-pixel encoder noise is normal and only a
+    real change crosses that threshold. The region is centred on the point
+    and clamped to the frames (like the confirmation crop); a frame that
+    cannot be decoded says nothing — never evidence of a change."""
     from io import BytesIO
 
     from PIL import Image, ImageChops, ImageStat
 
     if (before.width, before.height) != (after.width, after.height):
-        return True  # the captured area itself changed
+        return None  # the captured area itself differs: nothing to compare
     if before.jpeg == after.jpeg:
-        return False  # the very same capture: nothing moved
+        return 0.0  # the very same capture: nothing moved
 
     def crop(frame: Frame):
         img = Image.open(BytesIO(frame.jpeg)).convert("RGB")
-        w = min(CONFIRM_RECHECK_W, img.width)
-        h = min(CONFIRM_RECHECK_H, img.height)
+        w = min(REGION_DIFF_W, img.width)
+        h = min(REGION_DIFF_H, img.height)
         left = max(0, min(x - w // 2, img.width - w))
         top = max(0, min(y - h // 2, img.height - h))
         return img.crop((left, top, left + w, top + h))
@@ -1832,9 +2063,8 @@ def _region_changed(before: Frame, after: Frame, x: int, y: int) -> bool:
     try:
         diff = ImageChops.difference(crop(before), crop(after))
     except Exception:
-        return False  # a broken frame is no evidence of a change
-    mean = sum(ImageStat.Stat(diff).mean) / 3.0
-    return mean > CONFIRM_RECHECK_THRESHOLD
+        return None  # a broken frame is no evidence of a change
+    return sum(ImageStat.Stat(diff).mean) / 3.0
 
 
 def timing_table(timings: list[ActionTiming]) -> str:

@@ -93,6 +93,28 @@ def test_cursor_position_is_logical_floats(monkeypatch):
     assert calls == [["hyprctl", "cursorpos", "-j"]]
 
 
+def test_window_snapshot_reports_address_class_title(monkeypatch):
+    # The OS evidence diffs these snapshots: address, class and title of
+    # every mapped client, titles collapsed like window_list() does. Hidden
+    # and address-less clients are not part of what the evidence saw.
+    clients = [
+        {"address": "0xaaa", "class": "foot", "title": "  omarchy:   freefall ", "pid": 1},
+        {"address": "0xbbb", "class": "firefox", "title": "Docs"},
+        {"address": "0xccc", "class": "ghost", "title": "gone", "hidden": True},
+        {"address": "", "class": "noaddr", "title": "no address"},
+    ]
+
+    def run(cmd, **kwargs):
+        assert cmd[0] == "hyprctl" and cmd[1:] == ["clients", "-j"], f"unexpected {cmd}"
+        return _Proc(json.dumps(clients).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert displays_linux.window_snapshot() == [
+        {"address": "0xaaa", "class": "foot", "title": "omarchy: freefall"},
+        {"address": "0xbbb", "class": "firefox", "title": "Docs"},
+    ]
+
+
 def test_missing_hyprctl_raises_helpful_oserror(monkeypatch):
     def run(cmd, **kwargs):
         raise FileNotFoundError(2, "No such file or directory")

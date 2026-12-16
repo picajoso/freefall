@@ -100,6 +100,12 @@ CYCLE_WINDOW = 2 * max(CYCLE_PERIODS)
 # the line is held and this exact sentence goes back as feedback.
 TARGET_CHANGED = "the window under the target changed since your screenshot; look again"
 
+# The burst cap of a think turn in fast mode: the "at most 6" the planner
+# prompt has always said, now enforced in code. A fast turn may chain up to
+# BrainConfig.fast_burst_max lines instead (one capture at the end of the
+# burst); with fast_mode off neither cap runs in code, as before.
+THINK_BURST = 6
+
 
 @dataclass
 class BrainConfig:
@@ -148,6 +154,12 @@ class BrainConfig:
     # cannot become another channel for request-body keys (the same reason
     # planner_extra_body is untrusted from ./freefall.toml).
     fast_extra_body: dict = field(default_factory=lambda: {"reasoning_effort": "none"})
+    # How many command lines a fast turn may run (MiniSkydive's burst: a
+    # chain of predictable steps with one capture at the end). Enforced in
+    # code in _turn: a line past the cap never runs and feeds back as one
+    # count. A think turn keeps the prompt's 6 (THINK_BURST); with fast_mode
+    # off there is no code-side cut at all, exactly as before.
+    fast_burst_max: int = 12
     # Guide mode: the teaching prompt, and every line outside GUIDE_VERBS is
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
@@ -1326,14 +1338,19 @@ class Brain:
         self.feedback = []
         images = list(planner_frames) + self.extra_images
         self.extra_images = []
-        prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide, elements=bool(table),
-                               guide=self.cfg.guide)
-        messages = [Message("system", prompt), Message("user", context)]
         # Fast mode: this turn's reasoning policy. Picked here, after the
         # start-of-turn checks ran (_resolve_no_effect and the expect check
         # mark _trouble for THIS turn), and consumed so the next clean turn is
-        # fast again.
+        # fast again. The burst follows the mode: a fast turn may chain up to
+        # fast_burst_max predictable steps (enforced in handle below), a think
+        # turn keeps the prompt's THINK_BURST. fast_mode off: no code-side
+        # cut and the prompt's cap stays 6, exactly as before.
         reasoning = self._pick_reasoning()
+        burst = self.cfg.fast_burst_max if reasoning == "fast" else THINK_BURST
+        turn_limit = burst if self.cfg.fast_mode else None
+        prompt = system_prompt(self.space, pointer=self.pointer is not None and not self.cfg.guide,
+                               elements=bool(table), guide=self.cfg.guide, burst=burst)
+        messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
             f"{frame.width}x{frame.height}, {len(frame.jpeg) // 1024} KB -> {self.provider.name} [{reasoning}]"
@@ -1407,6 +1424,9 @@ class Brain:
         clicked_blind = False
         held_back: list[str] = []
         turn_clicks: list[tuple[int, int]] = []
+        # Lines past this turn's burst cap: never run (like the lines after
+        # done), reported to the model as one count at the end of the turn.
+        over_burst: list[str] = []
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
             nonlocal n_cmds, done_queued, clicked_blind
@@ -1429,6 +1449,16 @@ class Brain:
                     self.print(f"held: {p.raw} (typing after a click waits for the next screenshot)")
                     self._log("held_after_click", turn=turn, raw=p.raw)
                     self._trouble = True
+                    continue
+                if turn_limit is not None and n_cmds >= turn_limit:
+                    # Past this turn's burst cap: the line never runs, like
+                    # the ones after done. Rejected and held-back lines above
+                    # never reach here, so only queued commands consume the
+                    # burst; the skipped ones are reported as one count at
+                    # the end of the turn.
+                    over_burst.append(p.raw)
+                    self.print(f"not run, over the burst limit: {p.raw}")
+                    self._log("over_burst", turn=turn, raw=p.raw)
                     continue
                 if not self.cfg.dry_run and not self.cfg.guide and p.verb in ("click", "double"):
                     pt = (p.args["x"], p.args["y"])
@@ -1529,6 +1559,12 @@ class Brain:
                 f"Not run: {'; '.join(held_back)}. After a click, look at the new screenshot to check "
                 "where the focus is before typing or pressing Enter. To type into a new browser tab, "
                 "press ctrl+t instead of clicking.")
+        if over_burst:
+            n = len(over_burst)
+            self.feedback.append(
+                f"{n} line{'s' if n != 1 else ''} beyond the limit of this turn "
+                f"{'were' if n != 1 else 'was'} not run."
+            )
         pt = getattr(self.provider, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:

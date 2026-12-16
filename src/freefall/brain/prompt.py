@@ -179,13 +179,31 @@ point #N "label"          (point at element #N; exact, use it whenever the eleme
 """
 
 
-def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False, guide: bool = False) -> str:
+# The per-turn cap the template bakes in ("at most 6"). A turn whose burst
+# is larger (a fast turn in fast mode: BrainConfig.fast_burst_max) swaps
+# the sentence for its real number and adds the chaining hint, so the
+# default leaves the prompt byte-identical (think turns and fast_mode off
+# keep today's text).
+_DEFAULT_BURST = 6
+_EMIT_LINE = ("Emit only the next few commands you are confident about (at most 6), "
+              "then stop. You will get a fresh screenshot showing the result.")
+_CHAIN_HINT = ("Chain predictable steps in one reply (for example: press ctrl+t, type the address, "
+               "press return, wait 2000), use wait between steps that load something, and end the burst "
+               'with expect "..." describing what the screen should show.')
+
+
+def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: bool = False, guide: bool = False,
+                  burst: int = 6) -> str:
     """The planner prompt in the coordinate space the model writes.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
     elements: add the element commands (only when this turn has a table).
     guide: the teaching prompt (Guide mode): say, point and ink only.
+    burst: the command lines this turn may run. Above the default 6 (a fast
+    turn in fast mode) the cap in the sentence carries the real number and
+    the chaining hint joins it; the default leaves the text untouched.
+    Guide mode ignores it.
     """
     prompt = GUIDE_PROMPT if guide else _platform_prompt()
     if space == "norm1000":
@@ -194,6 +212,12 @@ def system_prompt(space: str = "pixels", *, pointer: bool = False, elements: boo
             prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
     if guide:
         return prompt + (GUIDE_ELEMENT_PROMPT if elements else "")
+    if burst != _DEFAULT_BURST:
+        prompt = prompt.replace(
+            _EMIT_LINE,
+            f"Emit only the next few commands you are confident about (at most {burst}), "
+            "then stop. You will get a fresh screenshot showing the result.\n- " + _CHAIN_HINT,
+        )
     return prompt + (ELEMENT_PROMPT if elements else "") + (POINT_PROMPT if pointer else "")
 
 

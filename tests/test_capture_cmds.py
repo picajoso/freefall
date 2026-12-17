@@ -10,9 +10,96 @@ captured, one line through _dispatch.
 """
 from __future__ import annotations
 
+import json
+import signal
+import subprocess
+from pathlib import Path
+
 import pytest
 
+from freefall.act import capture_tools
+from freefall.act.mapping import Mapping
 from freefall.commands import Command, Rejected, format_command, parse_all, parse_line
+from freefall.types import DisplayGeometry, Frame
+
+# The same monitor fixtures test_capture_linux.py uses: DP-1 focused at
+# (0, 0), HDMI-A-1 offset to the right at 1.5 scale, DP-2 disabled.
+MONITORS = [
+    {"id": 0, "name": "DP-1", "x": 0, "y": 0, "width": 1920, "height": 1080,
+     "scale": 1.0, "focused": True, "disabled": False},
+    {"id": 1, "name": "HDMI-A-1", "x": 1920, "y": 0, "width": 2560, "height": 1440,
+     "scale": 1.5, "focused": False, "disabled": False},
+    {"id": 2, "name": "DP-2", "x": 0, "y": 1080, "width": 1280, "height": 720,
+     "scale": 1.0, "focused": False, "disabled": True},
+]
+
+PNG = b"\x89PNG\r\n\x1a\n fake png bytes"
+
+
+class _Proc:
+    def __init__(self, stdout=b"", stderr=b"", returncode=0):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+
+def _frame(width=640, height=480, display=None) -> Frame:
+    return Frame(b"\xff\xd8jpeg", width, height, 1.0, display=display)
+
+
+def _monitors_runner(monkeypatch, monitors=MONITORS):
+    """A capture_tools runner that answers only `hyprctl monitors -j`."""
+
+    def run(argv, *, input=None, timeout=None):
+        assert argv == ["hyprctl", "monitors", "-j"], f"unexpected command {argv}"
+        return _Proc(stdout=json.dumps(monitors).encode())
+
+    monkeypatch.setattr(capture_tools, "_default_run", run)
+
+
+def _fake_popen(monkeypatch, holder):
+    """subprocess.Popen that records the argv and signals of one recorder.
+
+    The fake finalizes like the real tools: wait() (after the SIGINT) leaves
+    the MP4 file behind, which is what record() checks before reporting."""
+
+    class FakeProc:
+        def __init__(self, argv):
+            self.argv = argv
+            self.signals = []
+            holder.append(self)
+
+        def poll(self):
+            return None
+
+        def send_signal(self, sig):
+            self.signals.append(sig)
+
+        def wait(self, timeout=None):
+            Path(self.argv[-1]).write_bytes(b"fake mp4")
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakeProc)
+    return FakeProc
+
+
+def _snap_runner(monkeypatch, calls, *, grim_rc=0, wl_rc=0, grim_missing=False):
+    """A runner answering grim and wl-copy: grim writes the PNG file the real
+    tool would write, wl-copy receives the same bytes on stdin."""
+
+    def run(argv, *, input=None, timeout=None):
+        calls.append((argv, input))
+        if argv[0] == "grim":
+            if grim_missing:
+                raise FileNotFoundError(2, "No such file or directory")
+            if grim_rc != 0:
+                return _Proc(stderr=b"unable to capture", returncode=grim_rc)
+            Path(argv[-1]).write_bytes(PNG)
+            return _Proc()
+        assert argv[0] == "wl-copy", f"unexpected command {argv}"
+        return _Proc(returncode=wl_rc)
+
+    monkeypatch.setattr(capture_tools, "_default_run", run)
 
 
 # ------------------------------------------------------------------ grammar
@@ -61,3 +148,173 @@ def test_snap_region_converts_from_the_grid_exactly_like_drag():
     # Bare snap carries no coordinates: the grid leaves it alone.
     bare = parse_all("snap", width=1280, height=720, space="norm1000")[0]
     assert bare.args == {"region": None} and bare.raw == "snap"
+
+
+# ------------------------------------------------------- coordinate mapping
+
+
+def test_snap_geometry_is_clicks_mapping_on_an_offset_monitor():
+    # The display sits at x=1920 in global space (a second monitor) and the
+    # shot is half the display's logical size: click maps a pixel with
+    # origin + (pixel + 0.5) * (logical / shot). The region takes the same
+    # map to its edges, so it covers every aimed pixel on that monitor.
+    frame = _frame(640, 360, DisplayGeometry(display_id=2, x=1920.0, y=540.0,
+                                             width_pt=1280.0, height_pt=720.0, scale=1.0))
+    mapping = Mapping.for_frame(frame)
+    x1, y1, x2, y2 = 100, 50, 199, 149
+    gx, gy, gw, gh = capture_tools.region_geometry(mapping, x1, y1, x2, y2)
+    assert (gx, gy, gw, gh) == (2120, 640, 200, 200)  # origin + edge * 2.0
+    for x, y in ((x1, y1), (x2, y2), (150, 100)):
+        px, py = mapping.to_global(x, y)  # click's exact mapping
+        assert gx <= px < gx + gw and gy <= py < gy + gh
+    # The region's global centre is click's mapping of its centre pixel.
+    cx, cy = mapping.to_global((x1 + x2) / 2, (y1 + y2) / 2)
+    assert (gx + gw / 2, gy + gh / 2) == (cx, cy)
+
+
+def test_snap_geometry_is_clicks_mapping_on_a_scaled_monitor_with_negative_origin():
+    # A scaled display (1.5) whose global origin is negative: the same rule
+    # must hold, offsets included.
+    frame = _frame(640, 360, DisplayGeometry(display_id=3, x=-320.0, y=0.0,
+                                             width_pt=1600.0, height_pt=900.0, scale=1.5))
+    mapping = Mapping.for_frame(frame)
+    gx, gy, gw, gh = capture_tools.region_geometry(mapping, 0, 0, 639, 359)
+    assert (gx, gy, gw, gh) == (-320, 0, 1600, 900)  # the whole display
+    cx, cy = mapping.to_global(319.5, 179.5)
+    assert (gx + gw / 2, gy + gh / 2) == (cx, cy)
+
+
+# ------------------------------------------------------------ the subprocess
+
+
+def test_snap_runs_grim_on_the_geometry_then_wl_copy_the_bytes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+    _snap_runner(monkeypatch, calls)
+    frame = _frame()  # no display: the shot is 1:1 with logical pixels
+    res = capture_tools.snap(frame, (10, 20, 100, 200), runner=capture_tools._default_run)
+    grim_argv, _ = calls[0]
+    assert grim_argv[:2] == ["grim", "-g"]
+    assert grim_argv[2] == "10,20 91x181"  # both edges inclusive: 91 x 181 px
+    assert grim_argv[3] == res.path
+    assert res.path.startswith(str(tmp_path / "Pictures" / "Freefall" / "snap-"))
+    assert res.path.endswith(".png") and Path(res.path).read_bytes() == PNG
+    wl_argv, wl_input = calls[1]
+    assert wl_argv == ["wl-copy", "--type", "image/png"]
+    assert wl_input == PNG  # the clipboard gets the very bytes on disk
+    assert res.clipboard
+
+
+def test_bare_snap_captures_the_whole_display(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+    _snap_runner(monkeypatch, calls)
+    frame = _frame(640, 360, DisplayGeometry(display_id=2, x=1920.0, y=540.0,
+                                             width_pt=1280.0, height_pt=720.0, scale=1.0))
+    res = capture_tools.snap(frame, None, runner=capture_tools._default_run)
+    assert calls[0][0][2] == "1920,540 1280x720"  # the monitor's logical box
+    assert res.clipboard and Path(res.path).exists()
+
+
+def test_snap_survives_a_missing_clipboard_and_reports_a_missing_grim(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+    _snap_runner(monkeypatch, calls, wl_rc=1)
+    res = capture_tools.snap(_frame(), (0, 0, 9, 9), runner=capture_tools._default_run)
+    assert not res.clipboard and Path(res.path).exists()  # the file is the result
+    calls2 = []
+    _snap_runner(monkeypatch, calls2, grim_missing=True)
+    with pytest.raises(capture_tools.CaptureError, match="grim not found"):
+        capture_tools.snap(_frame(), None, runner=capture_tools._default_run)
+    calls3 = []
+    _snap_runner(monkeypatch, calls3, grim_rc=1)
+    with pytest.raises(capture_tools.CaptureError, match="grim failed: unable to capture"):
+        capture_tools.snap(_frame(), None, runner=capture_tools._default_run)
+
+
+def test_record_runs_gpu_screen_recorder_with_the_omarchy_flags(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(capture_tools.shutil, "which",
+                        lambda name: "/usr/bin/gpu-screen-recorder" if name == "gpu-screen-recorder" else None)
+    _monitors_runner(monkeypatch)
+    procs: list = []
+    _fake_popen(monkeypatch, procs)
+    frame = _frame(display=DisplayGeometry(display_id=1, x=0.0, y=0.0,
+                                           width_pt=1920.0, height_pt=1080.0, scale=1.0))
+    slept: list = []
+    res = capture_tools.record(frame, 3, sleep=slept.append)
+    argv = procs[0].argv
+    assert argv == ["/usr/bin/gpu-screen-recorder", "-w", "DP-1", "-s", "1920x1080",
+                    "-k", "auto", "-f", "60", "-fm", "cfr", "-fallback-cpu-encoding", "yes",
+                    "-o", res.path]  # monitor capture, no audio: the omarchy flags
+    assert len(slept) == 30  # 3 s waited in 0.1 s ticks before the SIGINT
+    assert procs[0].signals == [signal.SIGINT]  # the signal the recorder saves on
+    assert res.path.startswith(str(tmp_path / "Videos" / "Freefall" / "rec-"))
+    assert res.path.endswith(".mp4") and not res.stopped_early
+
+
+def test_record_falls_back_to_wf_recorder_when_that_is_the_one_installed(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(capture_tools.shutil, "which",
+                        lambda name: "/usr/bin/wf-recorder" if name == "wf-recorder" else None)
+    _monitors_runner(monkeypatch)
+    procs: list = []
+    _fake_popen(monkeypatch, procs)
+    res = capture_tools.record(_frame(), 1, sleep=lambda s: None)
+    assert procs[0].argv == ["/usr/bin/wf-recorder", "-o", "DP-1", "-D", "-r", "60",
+                             "-R", "48000", "-f", res.path]
+    assert procs[0].signals == [signal.SIGINT]
+
+
+def test_record_without_any_recorder_or_valid_seconds_fails_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(capture_tools.shutil, "which", lambda name: None)
+    _monitors_runner(monkeypatch)
+    with pytest.raises(capture_tools.CaptureError, match="no screen recorder"):
+        capture_tools.record(_frame(), 1, sleep=lambda s: None)
+    with pytest.raises(ValueError):
+        capture_tools.record(_frame(), 0)
+    with pytest.raises(ValueError):
+        capture_tools.record(_frame(), 31)
+
+
+def test_monitor_target_picks_the_frames_monitor_rotation_and_4k_cap():
+    _monitors_json = json.dumps(MONITORS).encode()
+
+    def run(argv, *, input=None, timeout=None):
+        assert argv == ["hyprctl", "monitors", "-j"]
+        return _Proc(stdout=_monitors_json)
+
+    # display_id 2 is hyprctl id 1: the offset 1.5-scale monitor, physical px.
+    frame = _frame(display=DisplayGeometry(display_id=2, x=1920.0, y=0.0,
+                                           width_pt=1706.67, height_pt=960.0, scale=1.5))
+    assert capture_tools.monitor_target(frame, runner=run) == ("HDMI-A-1", 2560, 1440)
+    # An unknown display falls back to the focused one; a disabled monitor
+    # is never chosen.
+    ghost = _frame(display=DisplayGeometry(display_id=99, x=0.0, y=0.0,
+                                           width_pt=1920.0, height_pt=1080.0, scale=1.0))
+    assert capture_tools.monitor_target(ghost, runner=run) == ("DP-1", 1920, 1080)
+    # A rotated monitor reports swapped sizes; above 4K the omarchy cap holds
+    # the hardware H.264 encoder on a playable codec.
+    rotated = json.dumps([dict(MONITORS[0], width=5120, height=2880, transform=1)]).encode()
+
+    def run_rotated(argv, *, input=None, timeout=None):
+        return _Proc(stdout=rotated)
+
+    assert capture_tools.monitor_target(_frame(), runner=run_rotated) == ("DP-1", 2160, 3840)
+
+
+def test_monitor_target_raises_when_hyprctl_cannot_answer():
+    def run(argv, *, input=None, timeout=None):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    with pytest.raises(capture_tools.CaptureError, match="hyprctl not found"):
+        capture_tools.monitor_target(_frame(), runner=run)
+
+    def run_bad(argv, *, input=None, timeout=None):
+        return _Proc(stderr=b"bad request", returncode=1)
+
+    with pytest.raises(capture_tools.CaptureError, match="hyprctl failed: bad request"):
+        capture_tools.monitor_target(_frame(), runner=run_bad)
+
+

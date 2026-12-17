@@ -41,6 +41,13 @@ Every heard event lands on the record: an order that started, a correction,
 a stop word or a fired rule is logged as `heard` (kind + text) in the
 telemetry JSONL AND printed, so a session can be reconstructed after the
 fact (the telemetry alone had no record of what the microphone gave us).
+A FINAL that misses the wake word is no exception (the 6th real session:
+the user kept talking after the first order and the log had NO trace of it
+— order_text dropped the words without a word said): it is logged as
+`heard` kind "no_wake", printed with the reason, and shown in the status
+file (the words as partial + a hint for ~4 s) — never run as an order.
+The session's audio decisions (the half-duplex sink inspection included)
+are recorded as a `listen_setup` event at startup.
 
 Standing voice rules (src/freefall/rules.py): a FINAL utterance is matched
 against the rule grammar while idle or busy — setting, clearing or listing
@@ -62,6 +69,7 @@ import time
 import unicodedata
 from collections import deque
 from contextlib import aclosing
+from dataclasses import dataclass
 from typing import AsyncIterator, Callable
 
 from .decide import base as dq
@@ -162,6 +170,38 @@ _HEADSET_FORM_FACTORS = frozenset({"headset", "headphone", "hands-free"})
 # A Bluetooth sink whose node.name starts with this IS the headset itself
 # (the WH-1000XM4's sink: bluez_output.94_DB_56_F7_68_B0.1).
 _BLUEZ_SINK_PREFIX = "bluez_output"
+# PipeWire profiles that make a Bluetooth sink the worn headset: A2DP
+# (playback only) and HFP (the bidirectional "headset-head-unit"). Either
+# one IS the headset whatever the microphone did to it — the 6th session
+# read the sink while it sat in a profile the check did not expect.
+_BLUEZ_PROFILES = frozenset({"a2dp-sink", "headset-head-unit"})
+# The commands the startup inspection runs: wpctl resolves the DEFAULT sink
+# authoritatively; pw-dump is the second source (its nodes are parsed, but
+# the default is not marked there — a best-effort fallback).
+_SINK_INSPECT_CMD = ["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"]
+_SINK_DUMP_CMD = ["pw-dump"]
+# Retry the inspection once after this long when it fails: the sink may
+# still be settling when the session starts (the 6th session's decision
+# failed and nothing on the record said why).
+SINK_RETRY_S = 1.0
+# The reason recorded when a source answered but nothing sink-shaped could
+# be read from it.
+UNPARSABLE_OUTPUT = "unparsable output"
+
+
+@dataclass(frozen=True)
+class SinkReading:
+    """What the startup sink inspection found: the sink's node.name and
+    form-factor, whether it is a headset the user wears, and — when the
+    inspection itself failed — the reason (exception text, a runner timeout,
+    or UNPARSABLE_OUTPUT). The reason is what the session record needs: the
+    6th real session dropped the mic on a Bluetooth sink and nothing on the
+    record said why."""
+
+    node_name: str = ""
+    form_factor: str = ""
+    headset: bool = False
+    reason: str | None = None
 
 
 def _default_runner(cmd: list[str], timeout: float = 5.0) -> str:
@@ -200,34 +240,131 @@ def _sink_props(text: str) -> dict[str, str]:
     return props
 
 
-def default_sink_is_headset(runner=_default_runner) -> bool:
-    """Whether the default PipeWire sink is a headset/headphones the user
-    wears (Task M): a Bluetooth sink (node.name starts with "bluez_output")
-    or a device whose form-factor is headset/headphone/hands-free. False
-    when the sink cannot be read — the caller then keeps the microphone
-    dropped (half-duplex ON), the safe default against echo."""
+def _props_from_dump(text: str) -> dict[str, str] | None:
+    """The props of the sink a `pw-dump` document describes: pw-dump is the
+    whole graph as a JSON array of objects and a node carries its props in
+    info.props (a plain dict). The default sink is NOT marked there, so this
+    is the policy's best-effort second source: the Bluetooth sink when there
+    is one (the headset case the policy exists for), the first Audio/Sink
+    otherwise. None when the document holds no node at all."""
     try:
-        text = runner(["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"])
-    except Exception:
-        return False
-    props = _sink_props(text)
-    if props.get("node.name", "").startswith(_BLUEZ_SINK_PREFIX):
-        return True
-    return props.get("device.form-factor", "") in _HEADSET_FORM_FACTORS
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, list):
+        return None
+    sinks: list[dict[str, str]] = []
+    for obj in doc:
+        if not isinstance(obj, dict):
+            continue
+        info = obj.get("info")
+        props = info.get("props") if isinstance(info, dict) else None
+        if not isinstance(props, dict):
+            continue
+        node = str(props.get("node.name", ""))
+        if node.startswith(_BLUEZ_SINK_PREFIX) or props.get("media.class") == "Audio/Sink":
+            sinks.append({key: str(value) for key, value in props.items()})
+    if not sinks:
+        return None
+    for props in sinks:
+        if props.get("node.name", "").startswith(_BLUEZ_SINK_PREFIX):
+            return props
+    return sinks[0]
 
 
-def resolve_half_duplex(mode: str = "auto", runner=_default_runner) -> bool:
+def _reading_from_props(props: dict[str, str]) -> SinkReading:
+    """The reading of one sink description: a bluez sink in ANY profile (or
+    a worn form-factor) IS the headset."""
+    node = props.get("node.name", "")
+    form = props.get("device.form-factor", "")
+    headset = (node.startswith(_BLUEZ_SINK_PREFIX)
+               or form in _HEADSET_FORM_FACTORS
+               or props.get("api.bluez5.profile") in _BLUEZ_PROFILES)
+    return SinkReading(node_name=node, form_factor=form, headset=headset)
+
+
+def _failure_reason(exc: Exception) -> str:
+    """Why an inspection source failed, for the session record: the
+    exception text (a runner timeout reads as its own text)."""
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _inspect_wpctl(runner, sleep) -> tuple[str | None, str | None]:
+    """The wpctl inspect output — the authoritative default-sink resolution
+    — retried ONCE after SINK_RETRY_S when it fails. (text, reason): reason
+    is None when a source answered."""
+    reason = None
+    for attempt in (1, 2):
+        try:
+            return runner(_SINK_INSPECT_CMD), None
+        except Exception as exc:
+            reason = _failure_reason(exc)
+            if attempt == 1:
+                sleep(SINK_RETRY_S)
+    return None, reason
+
+
+def read_default_sink(runner=_default_runner, sleep=time.sleep) -> SinkReading:
+    """Read the default sink ONCE, robustly (Task N): wpctl inspect (the
+    authoritative default resolution), retried once after SINK_RETRY_S when
+    it fails, then pw-dump as the second source. A bluez sink in ANY profile
+    (a2dp-sink or headset-head-unit) is a headset; a worn form-factor too.
+    The reason when every source failed (exception text, a runner timeout,
+    or UNPARSABLE_OUTPUT) goes on the record — the decision's safe default
+    is half-duplex ON. Re-evaluating when the default sink changes is NOT
+    needed: a session reads the sink once at startup, by design."""
+    text, err = _inspect_wpctl(runner, sleep)
+    if text is not None:
+        props = _sink_props(text)
+        if props:
+            return _reading_from_props(props)
+        err = UNPARSABLE_OUTPUT  # answered, but nothing sink-shaped to read
+    try:
+        dumped = _props_from_dump(runner(_SINK_DUMP_CMD))
+        if dumped is not None:
+            return _reading_from_props(dumped)
+        err = err or UNPARSABLE_OUTPUT
+    except Exception as exc:
+        err = err or _failure_reason(exc)  # the primary source's reason stands
+    return SinkReading(reason=err or UNPARSABLE_OUTPUT)
+
+
+def default_sink_is_headset(runner=_default_runner, sleep=time.sleep) -> bool:
+    """Whether the default PipeWire sink is a headset/headphones the user
+    wears (Task M): a Bluetooth sink (node.name starts with "bluez_output",
+    any profile) or a device whose form-factor is headset/headphone/
+    hands-free. False when the sink cannot be read — the caller then keeps
+    the microphone dropped (half-duplex ON), the safe default against echo."""
+    return read_default_sink(runner, sleep=sleep).headset
+
+
+def resolve_half_duplex(mode: str = "auto", runner=_default_runner,
+                        sleep=time.sleep) -> bool:
     """The session's half-duplex decision: True = the microphone is dropped
     while Freefall speaks (its own voice is never an order), False = it stays
     open. "on"/"off" force the policy; "auto" (the default, anything unknown
     reads as it) keeps it OPEN on a headset sink and ON everywhere else — and
     ON on any inspection failure."""
+    return resolve_half_duplex_detail(mode, runner, sleep)[0]
+
+
+def resolve_half_duplex_detail(mode: str = "auto", runner=_default_runner,
+                               sleep=time.sleep) -> tuple[bool, SinkReading]:
+    """(decision, reading): the same decision as resolve_half_duplex plus
+    the sink reading behind it — the session record wants the sink facts and
+    the fallback reason even when a mode forced the policy. reading.reason
+    is set only when the inspection failed; it is the reason "auto" FELL
+    BACK to the safe default (half-duplex ON)."""
     mode = (mode or "auto").strip().lower()
+    reading = read_default_sink(runner, sleep=sleep)
     if mode == "on":
-        return True
+        return True, reading
     if mode == "off":
-        return False
-    return not default_sink_is_headset(runner)
+        return False, reading
+    if reading.reason is not None:
+        return True, reading  # the inspection failed: the safe default, ON
+    return not reading.headset, reading
 
 
 def mic_gate(source, speaking: Callable[[], bool], mic_open: bool, tele=None):
@@ -320,13 +457,54 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
     def heard(kind: str, text: str) -> None:
         """Every heard event on the record and on the terminal: an order that
         started ("order"), a correction added to the running task
-        ("correction"), a stop word ("stop_word") or a rule that fired
-        ("rule_fired"). The telemetry gets kind + text; `tele` is optional (a
-        bare order_loop in a test may carry none)."""
+        ("correction"), a stop word ("stop_word"), a rule that fired
+        ("rule_fired") or a wake-word miss ("no_wake"). The telemetry gets
+        kind + text; `tele` is optional (a bare order_loop in a test may
+        carry none)."""
         tele = getattr(session, "tele", None)
         if tele is not None:
             tele.event("heard", kind=kind, text=text)
         out(f"heard {kind}: {text}" if text else f"heard {kind}")
+
+    def carries_wake(text: str) -> bool:
+        """True when the utterance STARTS with the wake word — the same
+        tolerance strip_wake applies (case, accents, a trailing comma). With
+        no wake word every utterance is addressed."""
+        if not wake:
+            return True
+        tokens = text.split()
+        return bool(tokens) and _fold(tokens[0]).rstrip(",") == _fold(wake)
+
+    def wake_missed(text: str) -> bool:
+        """True for a non-empty utterance that does not START with the wake
+        word: the words were heard, they simply were not addressed (the
+        wake word alone is NOT a miss — it is the user saying the word)."""
+        return bool(text.strip()) and not carries_wake(text)
+
+    def note_no_wake(text: str, idle: bool) -> None:
+        """A FINAL that misses the wake word (the 6th real session: the user
+        kept talking after the first order and the record had NO trace of
+        it — order_text dropped the words without a word said, and the user
+        could not tell they were heard). On the record as heard kind
+        "no_wake", on the terminal with the reason, and in the status file:
+        the words as partial plus a hint for ~4 s (the bar shows it after
+        the text, like the answer prompt). NEVER run as an order."""
+        text = text.strip()
+        hint = (f"empieza con «{wake.capitalize()}»" if lang == "es"
+                else f"start with «{wake.capitalize()}»")
+        heard("no_wake", text)
+        out((f"(sin «{wake}», ignorado): {text}" if lang == "es"
+             else f"(no «{wake}», ignored): {text}"))
+        fields = {"partial": text, "hint": hint}
+        if idle:
+            # The session hears nothing else right now: the bar may show the
+            # moment. (While an order runs the brain owns the phase; the
+            # record and the terminal still carry the miss.)
+            fields["phase"] = "listening"
+        try:
+            feed.update(**fields)
+        except Exception:
+            pass
 
     async def _is_new_request(text: str) -> bool:
         """While the agent works and an utterance arrives: does the decider
@@ -358,6 +536,11 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         raw = text
         text = order_text(text)
         if text is None:
+            # A final that misses the wake word while the agent works: on
+            # the record and the terminal (it used to vanish), never an
+            # order, never a correction of the running task.
+            if kind == "final" and wake_missed(raw):
+                note_no_wake(raw, idle=False)
             return
         if kind != "final":
             # An intent heard while busy: its order never started. Invalidate
@@ -489,8 +672,15 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # against the rule grammar (idle or busy — while a run is active
             # the inner wait loop does the same matching through rule_heard,
             # so a fired trigger there is queued after the current order).
+            raw = text
             text = order_text(text)
             if text is None:
+                # A final that misses the wake word: never dropped in
+                # silence — on the record, the terminal and the status file
+                # (the 6th real session's user could not tell the words were
+                # heard at all). Never an order.
+                if kind == "final" and wake_missed(raw):
+                    note_no_wake(raw, idle=True)
                 continue
             if kind == "intent" and rules is not None and might_be_rule(text, rules):
                 # A partial a voice rule may claim: NEVER start an order from
@@ -611,13 +801,16 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # The final of this partial-started order, heard in the instant
             # it ended: a correction, not a new order (the next order's
             # brain.reset clears what add_utterance records here).
-            text = order_text(held[1])
+            raw = held[1]
+            text = order_text(raw)
             held = None
             awaiting_final = False
             expect_final = False  # this utterance's final is consumed
             if text is not None:
                 heard("correction", text)
                 brain.add_utterance(text)
+            elif wake_missed(raw):
+                note_no_wake(raw, idle=False)
         try:
             status = run.result()
         except Exception as exc:
@@ -627,6 +820,45 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         feed.update(phase="listening", partial="", task="", result=result_word(status))
         run = None
     return exit_code
+
+
+def log_listen_setup(lang: str, wake: str, half_mode: str, out, tele,
+                     runner=_default_runner, sleep=time.sleep) -> tuple[bool, SinkReading]:
+    """The session's audio decisions on the record AND the terminal (Task
+    N): a `listen_setup` telemetry event — lang, wake, the mic source
+    (FREEFALL_MIC_SOURCE or "default"), the default sink's node.name +
+    form-factor, the half-duplex mode and the decision, and the reason when
+    "auto" FELL BACK to the safe default (half-duplex ON) — plus the
+    decision line, which carries that reason when it fell back. The 6th
+    real session dropped the mic on a Bluetooth sink and nothing on the
+    record said why. Returns (mic_open, reading): mic_open is what the mic
+    gate wires."""
+    mode = (half_mode or "auto").strip().lower()
+    if mode not in HALF_DUPLEX_MODES:
+        mode = "auto"  # anything unknown reads as the default policy
+    dropped, reading = resolve_half_duplex_detail(mode, runner, sleep)
+    mic_open = not dropped
+    fell_back = mode == "auto" and reading.reason is not None
+    if tele is not None:
+        fields = {"lang": lang, "wake": wake,
+                  "mic": os.environ.get("FREEFALL_MIC_SOURCE") or "default",
+                  "sink_node": reading.node_name, "sink_form_factor": reading.form_factor,
+                  "half_duplex": mode, "mic_open": mic_open}
+        if fell_back:
+            fields["fallback_reason"] = reading.reason
+        tele.event("listen_setup", **fields)
+    if lang == "es":
+        line = (f"micro silenciado mientras hablo (no pude leer el sink: {reading.reason})"
+                if fell_back else
+                ("micro siempre abierto (auriculares)" if mic_open
+                 else "micro silenciado mientras hablo (altavoces)"))
+    else:
+        line = (f"mic muted while I speak (could not read the sink: {reading.reason})"
+                if fell_back else
+                ("mic always open (headphones)" if mic_open
+                 else "mic muted while I speak (speakers)"))
+    out(line)
+    return mic_open, reading
 
 
 async def run_listen(args, cfg) -> int:
@@ -686,15 +918,11 @@ async def run_listen(args, cfg) -> int:
     # wears headphones: no echo, and an answer heard while the question is
     # still being spoken counts); ON elsewhere and on any inspection failure.
     # --half-duplex / listen_half_duplex force the policy for the session.
+    # Task N: the decision and the sink facts go on the record (listen_setup)
+    # and the decision line carries the reason when it fell back.
     half_mode = str(getattr(args, "half_duplex", "")
                     or getattr(cfg, "listen_half_duplex", "") or "auto")
-    mic_open = not resolve_half_duplex(half_mode)
-    if lang == "es":
-        out("micro siempre abierto (auriculares)" if mic_open
-            else "micro silenciado mientras hablo (altavoces)")
-    else:
-        out("mic always open (headphones)" if mic_open
-            else "mic muted while I speak (speakers)")
+    mic_open, _sink = log_listen_setup(lang, wake, half_mode, out, session.tele)
 
     orders: asyncio.Queue = asyncio.Queue()
     # Standing voice rules: session-only (nothing is persisted). The snap

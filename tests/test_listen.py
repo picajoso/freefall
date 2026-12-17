@@ -618,10 +618,13 @@ def test_an_instant_phrase_runs_without_the_model(tmp_path):
 
 def test_wake_word_filters_and_strips(tmp_path):
     # With --wake freefall: only utterances starting with the word are
-    # orders, and the word is stripped from the order text.
+    # orders, and the word is stripped from the order text. A final that
+    # misses the word is NEVER dropped in silence (Task N): heard kind
+    # "no_wake" on the terminal, the words as partial + a hint in the feed.
+    # The wake word alone is not a miss (the user said the word): silent.
     session = make_session(tmp_path, 'done "ok"\n')
     orders: asyncio.Queue = asyncio.Queue()
-    orders.put_nowait(("final", "hola"))                               # no wake word: ignored
+    orders.put_nowait(("final", "hola"))                               # no wake word: a visible miss
     orders.put_nowait(("final", "freefall"))                           # the wake word alone: not an order
     orders.put_nowait(("final", "FREEFALL, busca gatitos en internet"))  # the order
     feed = NullFeed()
@@ -635,10 +638,51 @@ def test_wake_word_filters_and_strips(tmp_path):
 
     code = asyncio.run(main())
     assert code == 0
-    assert lines == ["heard order: busca gatitos en internet",
+    assert lines == ["heard no_wake: hola",
+                     "(sin «freefall», ignorado): hola",
+                     "heard order: busca gatitos en internet",
                      "order: busca gatitos en internet"]
+    miss = next(f for f in feed.updates if f.get("hint"))
+    assert miss["partial"] == "hola"
+    assert miss["hint"] == "empieza con «Freefall»"
+    assert miss["phase"] == "listening"
     assert [t.title for t in session.tasks.list()] == ["busca gatitos en internet"]
     assert len(session.provider.calls) == 1  # the stripped text reached the model once
+
+
+def test_a_wake_miss_while_busy_is_on_the_record_not_an_order(tmp_path):
+    # A final that misses the wake word while the agent works: on the record
+    # and the terminal (it used to vanish), NEVER an order and never a
+    # correction of the running task; the status carries the words + hint
+    # without touching the phase (the brain owns it while busy).
+    session, started, release = blocking_session(tmp_path)
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "freefall busca gatitos"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(order_loop(session, orders, wake="freefall",
+                                                   feed=feed, out=lines.append))
+        await started.wait()
+        orders.put_nowait(("final", "hola"))
+        await wait_until(lambda: any(f.get("hint") for f in feed.updates),
+                         "the wake miss never reached the status file")
+        release.set()
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    code = asyncio.run(main())
+    assert code == 0
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard no_wake: hola", "(sin «freefall», ignorado): hola"]
+    miss = next(f for f in feed.updates if f.get("hint"))
+    assert miss == {"partial": "hola", "hint": "empieza con «Freefall»"}
+    assert not session.killswitch.stopped  # a miss is not a stop
+    assert "hola" not in session.brain.transcript  # never a correction
+    assert len(session.provider.calls) == 1  # the order ran once, not twice
 
 
 def test_stop_words_tolerate_case_accents_and_punctuation():

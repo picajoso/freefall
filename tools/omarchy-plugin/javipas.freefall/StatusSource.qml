@@ -73,7 +73,7 @@ QtObject {
   // drawing garbage.
   function parseStatus(raw) {
     var bad = { ok: false, phase: "", ts: 0, partial: "", task: "", action: "",
-      say: "", result: "", lang: "", target: null, prompt: "" }
+      say: "", result: "", lang: "", target: null, prompt: "", hint: "" }
     if (typeof raw !== "string" || raw === "" || raw.length > 4096) return bad
     var parsed
     try {
@@ -98,7 +98,8 @@ QtObject {
       result: boundedText(parsed.result),
       lang: boundedText(parsed.lang),
       target: parseTarget(parsed.target),
-      prompt: parsePrompt(parsed.prompt)
+      prompt: parsePrompt(parsed.prompt),
+      hint: parseHint(parsed.hint)
     }
   }
 
@@ -125,6 +126,15 @@ QtObject {
   // non-string value as "" (no prompt), so the bar falls back to the phase
   // name instead of drawing garbage.
   function parsePrompt(value) {
+    if (typeof value !== "string") return ""
+    return value.length > 40 ? value.slice(0, 40) : value
+  }
+
+  // The optional `hint` field: what the bar shows AFTER words that missed
+  // the wake word ("empieza con «Freefall»"), already in the session's
+  // language. Same contract as `prompt` — 40 chars, absent/null/non-string
+  // reads as "" — and the writer removes it ~4 s after the miss.
+  function parseHint(value) {
     if (typeof value !== "string") return ""
     return value.length > 40 ? value.slice(0, 40) : value
   }

@@ -12,6 +12,11 @@ pulsar tecla por orden.
 - **Mitad duplexer**: mientras Freefall habla (Piper), el micrófono se ignora
   (+300 ms de cola), nunca oirá su propia voz como orden. Con auriculares
   Bluetooth la política se invierte (no hay eco): ver «Auriculares Bluetooth».
+- **Palabra clave**: una frase FINAL que no empieza con la palabra clave
+  (`--wake`) NUNCA se descarta en silencio: queda en el registro (`heard`
+  kind `no_wake`), se imprime `(sin «freefall», ignorado): …` y las palabras
+  + un hint («empieza con «Freefall»») se ven ~4 s en el estado compartido y
+  la barra. Jamás se ejecutan como orden.
 
 ## Uso
 
@@ -156,15 +161,21 @@ soltar el micrófono no sirve de nada.**
 `listen_half_duplex` en la config (o CLI `--half-duplex`) elige la política:
 
 - `"auto"` (defecto): lee el sink PipeWire por defecto **una sola vez al
-  arrancar** (`wpctl inspect @DEFAULT_AUDIO_SINK@`). Si es un sink Bluetooth
-  (`node.name` que empieza por `bluez_output`) o un dispositivo puesto
+  arrancar** (`wpctl inspect @DEFAULT_AUDIO_SINK@`; si falla, se reintenta una
+  vez al segundo y `pw-dump` es la segunda fuente). Si es un sink Bluetooth
+  (`node.name` que empieza por `bluez_output`, EN cualquier perfil:
+  `a2dp-sink` o `headset-head-unit`) o un dispositivo puesto
   (`device.form-factor` en `headset`/`headphone`/`hands-free`), el mitad
   duplexer queda **apagado** (micrófono siempre abierto); si no, **encendido**.
   Si el sink no se puede leer, se queda **encendido** (seguro ante el eco).
 - `"on"` / `"off"`: fuerzan la política.
 
-La decisión se imprime al arrancar: «micro siempre abierto (auriculares)» o
-«micro silenciado mientras hablo (altavoces)».
+La decisión y los hechos del sink (idioma, palabra clave, fuente del
+micrófono, `node.name` + form-factor del sink, modo y decisión) quedan en el
+registro como evento `listen_setup`. La decisión se imprime al arrancar:
+«micro siempre abierto (auriculares)» o «micro silenciado mientras hablo
+(altavoces)»; cuando «auto» no pudo leer el sink y cayó al valor seguro, la
+línea lleva el motivo («… no pude leer el sink: <razón>»).
 
 ### Lo mejor: un micrófono aparte
 
@@ -185,9 +196,12 @@ Mientras corre, Freefall escribe `$XDG_RUNTIME_DIR/freefall/status.json`
 (atómico, ≤2 KB, texto sin confianza como texto plano): `phase`
 (idle|listening|hearing|thinking|acting|speaking|confirming|stopped),
 `partial` (lo que va oyendo), `task`, `action`, `say` y `result`
-(done|failed|stopped|unverified). Se marca `stopped` al salir; si `ts` envejece
-(30 s fuera de idle/listening, 120 s en idle/listening) el lector debe dar la
-sesión por muerta. Contrato completo en `src/freefall/status.py`.
+(done|failed|stopped|unverified). Opcionales: `prompt` (lo que hay que
+responder mientras hay una pregunta) y `hint` (lo que la barra muestra
+después de unas palabras que le faltaron la palabra clave, ~4 s). Se marca
+`stopped` al salir; si `ts` envejece (30 s fuera de idle/listening, 120 s en
+idle/listening) el lector debe dar la sesión por muerta. Contrato completo en
+`src/freefall/status.py`.
 
 ## Requisitos
 

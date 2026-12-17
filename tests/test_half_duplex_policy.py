@@ -62,7 +62,9 @@ def test_a_worn_form_factor_is_a_headset():
 def test_a_runner_failure_is_not_a_headset():
     def boom(cmd):
         raise FileNotFoundError("wpctl")
-    assert default_sink_is_headset(boom) is False
+    # The inspection retries once after 1 s (Task N); the sleep is injected
+    # so the test does not actually wait.
+    assert default_sink_is_headset(boom, sleep=lambda _: None) is False
 
 
 def test_the_json_form_of_the_inspection_is_parsed_too():
@@ -78,7 +80,7 @@ def test_auto_keeps_the_mic_open_on_headphones_and_on_speakers():
     # the inspection failed -> the safe default: half-duplex ON.
     def boom(cmd):
         raise OSError("no pipewire")
-    assert resolve_half_duplex("auto", boom) is True
+    assert resolve_half_duplex("auto", boom, sleep=lambda _: None) is True
 
 
 def test_on_and_off_force_the_policy():

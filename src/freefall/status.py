@@ -33,6 +33,14 @@ the overlay consume it):
           characters of untrusted text: render it as plain text. Key absent
           or null as soon as the answer is heard (or the question ends).
 
+  Hint    OPTIONAL field (schema v stays 1; readers ignore it when absent):
+          what the bar shows AFTER words that missed the wake word — the
+          heard text (in `partial`, phase "listening") plus a hint in the
+          session's language ("empieza con «Freefall»"; EN "start with
+          «Freefall»"). A plain string of at most HINT_MAX (40) characters
+          of untrusted text: render it as plain text. The writer clears it
+          about HINT_S (4) seconds after the miss.
+
   Freshness a reader treats the file as STALE (Freefall not running) when
             `ts` is older than 30 s while phase is not idle/listening,
             older than 120 s otherwise, or the file is missing or
@@ -70,6 +78,12 @@ TARGET_LABEL = 60
 # text, or None (key absent — the contract lets readers ignore it when it is
 # not there, and the writer drops it as soon as the answer is heard).
 PROMPT_MAX = 40
+# The optional wake hint: what the bar shows after words that missed the
+# wake word ("empieza con «Freefall»"), <= HINT_MAX chars of untrusted text,
+# or None (key absent). The writer clears it about HINT_S seconds after the
+# miss — long enough to read, short enough not to stick around.
+HINT_MAX = 40
+HINT_S = 4.0
 
 
 def clean_target(value) -> dict | None:
@@ -99,6 +113,19 @@ def clean_prompt(value) -> str | None:
     text = value if isinstance(value, str) else str(value)
     text = text.strip()
     return text[:PROMPT_MAX] if text else None
+
+
+def clean_hint(value) -> str | None:
+    """The `hint` field as the contract fixes it: a short string (at most
+    HINT_MAX characters), or None (key absent) for None/empty/malformed
+    values — a broken hint never poisons the file."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else str(value)
+    text = text.strip()
+    return text[:HINT_MAX] if text else None
+
+
 # A Brain run status in the status file's result vocabulary. Anything else
 # (max_turns, timeout, ...) reads as "" — the contract lists four words.
 RESULT_WORDS = {"done": "done", "error": "failed", "stopped": "stopped", "unverified": "unverified"}
@@ -130,14 +157,17 @@ class StatusFeed:
     stops Freefall: every write failure is swallowed."""
 
     def __init__(self, path: str | Path | None = None, *, heartbeat_s: float = HEARTBEAT_S,
-                 lang: str = "es"):
+                 lang: str = "es", hint_s: float = HINT_S):
         self.path = Path(path) if path is not None else default_path()
         self.lang = (lang or "es").strip().lower()[:2] or "es"
         self.heartbeat_s = heartbeat_s
+        self.hint_s = hint_s
         self._fields: dict = {"phase": "idle", "lang": self.lang, "partial": "", "task": "",
                               "action": "", "say": "", "result": "", "target": None,
-                              "prompt": None}
+                              "prompt": None, "hint": None}
         self._hb: asyncio.Task | None = None
+        self._hint_task: asyncio.Task | None = None
+        self._hint_partial: str = ""
         self._closed = False
 
     # ---------------------------------------------------------------- writing
@@ -161,6 +191,7 @@ class StatusFeed:
         self._write()
 
     def _merge(self, fields: dict) -> None:
+        hint_set = False
         for key, value in fields.items():
             if key in self._fields:
                 if key == "target":
@@ -171,12 +202,53 @@ class StatusFeed:
                     # The contract fixes the shape: a short string, or None
                     # (the key then leaves the document).
                     value = clean_prompt(value)
+                elif key == "hint":
+                    # The contract fixes the shape: a short string, or None
+                    # (the key then leaves the document). A hint that was set
+                    # schedules its own removal ~hint_s later.
+                    value = clean_hint(value)
+                    hint_set = value is not None
                 self._fields[key] = value
         # The contract fixes the types: every text field is a string.
         for key in TEXT_FIELDS:
             value = self._fields[key]
             if not isinstance(value, str):
                 self._fields[key] = "" if value is None else str(value)
+        if hint_set:
+            # Remember the partial the hint arrived with: the miss's words
+            # live ~hint_s seconds too, and the clear task only removes the
+            # partial while it is still that exact text (a newer partial from
+            # the microphone owns itself).
+            self._hint_partial = self._fields.get("partial", "")
+            self._schedule_hint_clear()
+
+    def _schedule_hint_clear(self) -> None:
+        """The hint lives ~hint_s seconds: a task rewrites the file without
+        it (the 6th real session's wake-miss hint is read once, not forever).
+        Without a running loop — a writer outside a session — the hint waits
+        for the next write or the close: the honest degradation, since only
+        the writer knows when the moment has passed."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._hint_task is not None:
+            self._hint_task.cancel()
+        self._hint_task = loop.create_task(self._clear_hint())
+
+    async def _clear_hint(self) -> None:
+        try:
+            await asyncio.sleep(self.hint_s)
+        except asyncio.CancelledError:
+            return
+        if self._closed:
+            return
+        self._fields["hint"] = None
+        # The miss's words expire with the hint — unless the microphone has
+        # since written a newer partial, which owns itself.
+        if self._fields.get("partial", "") == self._hint_partial:
+            self._fields["partial"] = ""
+        self._write()
 
     def _encode(self) -> bytes:
         """The document as UTF-8 JSON within the 2 KB cap. Every string is
@@ -185,7 +257,7 @@ class StatusFeed:
         for budget in (MAX_STR, 100, 40, 12):
             doc = {"v": VERSION, "ts": time.time(), "pid": os.getpid()}
             for key, value in self._fields.items():
-                if key in ("target", "prompt"):
+                if key in ("target", "prompt", "hint"):
                     continue  # added below, only while they are set
                 doc[key] = value[:budget] if isinstance(value, str) else value
             target = self._fields.get("target")
@@ -194,6 +266,9 @@ class StatusFeed:
             prompt = self._fields.get("prompt")
             if prompt is not None:
                 doc["prompt"] = prompt  # already bounded to PROMPT_MAX by clean_prompt
+            hint = self._fields.get("hint")
+            if hint is not None:
+                doc["hint"] = hint  # already bounded to HINT_MAX by clean_hint
             data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if len(data) <= MAX_BYTES:
                 return data
@@ -244,6 +319,9 @@ class StatusFeed:
         if self._hb is not None:
             self._hb.cancel()
             self._hb = None
+        if self._hint_task is not None:
+            self._hint_task.cancel()
+            self._hint_task = None
 
 
 # ------------------------------------------------------------------- readers

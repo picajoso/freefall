@@ -12,6 +12,7 @@
   "popup.action": "Action",
   "popup.say": "Said",
   "popup.prompt": "Respond",
+  "popup.hint": "Hint",
   "popup.result": "Result",
   "popup.lang": "Language",
   "result.done": "Done",

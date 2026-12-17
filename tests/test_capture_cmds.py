@@ -10,16 +10,27 @@ captured, one line through _dispatch.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from freefall.act import capture_tools
+from freefall.act.executor import Executor
 from freefall.act.mapping import Mapping
+from freefall.act.quartz import DryRunBackend
+from freefall.brain import Brain, BrainConfig
+from freefall.capture.ring import FrameRing
+from freefall.clock import ActionTiming, SessionClock
 from freefall.commands import Command, Rejected, format_command, parse_all, parse_line
+from freefall.decide.fake import FakeDecider
+from freefall.providers.fake import FakeProvider
+from freefall.safety.gate import SafetyGate
+from freefall.safety.killswitch import KillSwitch
 from freefall.types import DisplayGeometry, Frame
 
 # The same monitor fixtures test_capture_linux.py uses: DP-1 focused at
@@ -316,5 +327,162 @@ def test_monitor_target_raises_when_hyprctl_cannot_answer():
 
     with pytest.raises(capture_tools.CaptureError, match="hyprctl failed: bad request"):
         capture_tools.monitor_target(_frame(), runner=run_bad)
+
+
+# ------------------------------------------------------------ brain dispatch
+
+
+def build(script='done "x"\n', **cfg):
+    """A brain for one direct _dispatch call (the test_find_snap.py pattern):
+    dry-run by default, printed lines, feedback and log events captured."""
+    clock = SessionClock()
+    ring = FrameRing()
+    frame = Frame(b"\xff\xd8jpeg", 640, 480, clock.now())
+    ring.push(frame)
+    ks = KillSwitch()
+    decider = FakeDecider({"risk": 0, "step_done": 0.9})
+    printed: list[str] = []
+    events: list = []
+    brain = Brain(
+        provider=FakeProvider(script=script, chunk=5),
+        decider=decider,
+        ring=ring,
+        executor=Executor(DryRunBackend(), clock, ks),
+        gate=SafetyGate(decider),
+        clock=clock,
+        killswitch=ks,
+        config=BrainConfig(**{"max_turns": 4, **cfg}),
+        printer=printed.append,
+    )
+    brain.task = "test task"
+    brain._log = lambda type_, **fields: events.append((type_, fields))
+    return brain, frame, printed, events, ks
+
+
+def dispatch(brain, line, frame=None, turn=1):
+    cmd = parse_line(line, width=640, height=480)
+    assert isinstance(cmd, Command), f"test line did not parse: {line}"
+    frame = frame or brain.ring.newest()
+    t = ActionTiming(turn=turn, index=1, command=cmd.raw, frame_t=frame.t)
+    asyncio.run(brain._dispatch(cmd, t, frame))
+    return cmd
+
+
+def _never(monkeypatch, name):
+    """A capture tool that would fail the test if the brain ran it."""
+
+    def boom(*args, **kwargs):
+        raise AssertionError(f"{name} must not run here")
+
+    monkeypatch.setattr(capture_tools, name, boom)
+
+
+def test_dry_run_names_what_would_run_and_touches_no_tool(monkeypatch):
+    brain, frame, printed, events, _ = build()  # dry_run is the default
+    _never(monkeypatch, "snap")
+    _never(monkeypatch, "record")
+    dispatch(brain, "snap 10 20 100 200")
+    dispatch(brain, "record 3")
+    assert any("dry-run snap" in p for p in printed)
+    assert any("dry-run record" in p and "3 s" in p for p in printed)
+    line = brain.feedback[-2]
+    assert line.startswith("snap (dry-run): would save ") and "snap-" in line and ".png" in line
+    assert brain.feedback[-1].startswith("record (dry-run): would record 3 s to ")
+    assert "rec-" in brain.feedback[-1] and ".mp4" in brain.feedback[-1]
+    assert brain.confirmed[-2].endswith("(dry-run)") and brain.confirmed[-1].endswith("(dry-run)")
+    assert brain.timings[-2].extra["verdict"] == "allow" and brain.timings[-1].extra["verdict"] == "allow"
+    assert [t for t, _ in events] == ["capture_dry_run", "capture_dry_run"]
+
+
+def test_other_platforms_are_refused_without_a_crash(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    _never(monkeypatch, "snap")
+    _never(monkeypatch, "record")
+    brain, frame, printed, events, _ = build(dry_run=False)
+    dispatch(brain, "snap 10 20 100 200")
+    dispatch(brain, "record 3")
+    for line in brain.feedback:
+        assert "not available on this platform" in line
+    assert brain.feedback[-2].startswith("snap is not available")
+    assert brain.feedback[-1].startswith("record is not available")
+    assert "Linux" in brain.confirmed[-1]
+    assert [t for t, _ in events] == ["capture_unavailable", "capture_unavailable"]
+
+
+def test_live_snap_feedback_names_the_saved_file_and_the_clipboard(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+    _snap_runner(monkeypatch, calls)
+    brain, frame, printed, events, _ = build(dry_run=False)
+    dispatch(brain, "snap 10 20 100 200")
+    saved = brain.feedback[-1]
+    path = str(tmp_path / "Pictures" / "Freefall")
+    assert saved.startswith(f"snap saved {path}") and ".png" in saved
+    assert "copied to the clipboard: paste with ctrl+v" in saved
+    assert "typing its full path in a file dialog" in saved  # the attach tip
+    assert brain.confirmed[-1].endswith("(saved)")
+    assert [t for t, _ in events] == ["capture"]
+    # The region reached grim in click's mapping space (no display: 1:1).
+    assert calls[0][0][2] == "10,20 91x181"
+
+
+def test_live_record_feedback_names_the_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(capture_tools.shutil, "which",
+                        lambda name: "/usr/bin/gpu-screen-recorder" if name == "gpu-screen-recorder" else None)
+    _monitors_runner(monkeypatch)
+    procs: list = []
+    _fake_popen(monkeypatch, procs)
+    brain, frame, printed, events, _ = build(dry_run=False)
+    dispatch(brain, "record 1")
+    assert brain.feedback[-1].startswith(f"record saved {tmp_path / 'Videos' / 'Freefall'}")
+    assert brain.feedback[-1].endswith("(1 s)")
+    assert procs[0].signals == [signal.SIGINT]
+    assert brain.confirmed[-1].endswith("(saved)")
+
+
+def test_the_kill_switch_ends_a_recording_early_with_sigint(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(capture_tools.shutil, "which",
+                        lambda name: "/usr/bin/gpu-screen-recorder" if name == "gpu-screen-recorder" else None)
+    _monitors_runner(monkeypatch)
+    procs: list = []
+    _fake_popen(monkeypatch, procs)
+    brain, frame, printed, events, ks = build(dry_run=False)
+    # The stop lands a couple of ticks into the recording: the brain's own
+    # check ends the wait and the recorder still gets the SIGINT that makes
+    # it save what it has.
+    calls = 0
+
+    def stopping():
+        nonlocal calls
+        calls += 1
+        if calls >= 4:
+            ks.trigger("test stop")
+            return True
+        return False
+
+    brain._stopping = stopping
+    dispatch(brain, "record 5")
+    assert len(procs) == 1
+    assert procs[0].signals == [signal.SIGINT]  # stopped early, saved properly
+    assert brain.feedback[-1].startswith(f"record saved {tmp_path / 'Videos' / 'Freefall'}")
+    assert brain.feedback[-1].endswith("(stopped early)")
+    assert brain.confirmed[-1].endswith("(stopped early)")
+
+
+def test_a_failed_capture_is_feedback_never_a_kill(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = []
+    _snap_runner(monkeypatch, calls, grim_rc=1)
+    brain, frame, printed, events, _ = build(dry_run=False)
+    dispatch(brain, "snap 10 20 100 200")
+    assert brain.feedback[-1] == "snap 10 20 100 200 failed: grim failed: unable to capture"
+    assert brain.confirmed[-1].endswith("(capture failed)")
+    # No error in the timing: the server path must not kill the run over a
+    # missing tool (the same split find uses for "find unavailable").
+    timing = brain.timings[-1]
+    assert timing.extra["verdict"] == "allow" and "error" not in timing.extra
+    assert [t for t, _ in events] == ["capture_failed"]
 
 

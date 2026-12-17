@@ -861,6 +861,15 @@ class Brain:
                 assessment.cancel()
             await self._find(cmd, timing, frame)
             return
+        if cmd.verb in ("snap", "record"):
+            # Look, never act (like find): the capture tools run here in a
+            # thread and the saved file's path becomes next-turn feedback;
+            # the gate and the client never see this line, and no input is
+            # ever injected.
+            if assessment is not None:
+                assessment.cancel()
+            await self._capture(cmd, timing, frame)
+            return
         if cmd.verb == "note":
             self.tasks.note(cmd.args["text"])
         elif cmd.verb == "task":
@@ -1300,6 +1309,83 @@ class Brain:
         self.feedback.append(line)
         self.confirmed.append(f"{cmd.as_written} ({summary})")
         self._log("find", query=query, summary=summary)
+        timing.dispatched_t = self.clock.now()
+        self._finish_timing(timing)
+
+    async def _capture(self, cmd: Command, timing: ActionTiming, frame: Frame) -> None:
+        """`snap` and `record` (Linux/Wayland): the capture tools run here, in
+        a thread — a recording blocks for its whole length, to_thread keeps
+        the loop streaming — and the saved file's path goes back as
+        next-turn feedback. Nothing is injected and the line never reaches
+        the client, so dry-run names what would run without touching a tool,
+        another platform is refused without a crash, and the kill switch
+        (checked on entry and polled mid-recording) ends a recording early —
+        the recorder still finalizes on the SIGINT."""
+        from ..act import capture_tools
+        from ..platform import is_linux
+
+        verb = cmd.verb
+        seconds = cmd.args.get("seconds", 0)
+        if not is_linux():
+            timing.extra["verdict"] = "deny"
+            self.confirmed.append(f"{cmd.as_written} (not available: {verb} needs Linux)")
+            self.feedback.append(
+                f"{verb} is not available on this platform: it needs Linux with a Wayland compositor")
+            self.print(f"  UNAVAILABLE {cmd.raw}: {verb} needs Linux")
+            self._log("capture_unavailable", verb=verb)
+            timing.dispatched_t = self.clock.now()
+            self._finish_timing(timing)
+            return
+        if self.cfg.dry_run:
+            timing.extra["verdict"] = "allow"
+            if verb == "snap":
+                path = capture_tools.snap_path()
+                self.print(f"  dry-run snap: grim writes {path}, wl-copy copies it to the clipboard")
+                line = f"snap (dry-run): would save {path} and copy it to the clipboard"
+                summary = "dry-run"
+            else:
+                path = capture_tools.record_path()
+                self.print(f"  dry-run record: gpu-screen-recorder records {seconds} s to {path}")
+                line = f"record (dry-run): would record {seconds} s to {path}"
+                summary = "dry-run"
+            self.confirmed.append(f"{cmd.as_written} ({summary})")
+            self.feedback.append(line)
+            self._log("capture_dry_run", verb=verb, path=path)
+            timing.dispatched_t = self.clock.now()
+            self._finish_timing(timing)
+            return
+        try:
+            if verb == "snap":
+                region = ((cmd.args["x1"], cmd.args["y1"], cmd.args["x2"], cmd.args["y2"])
+                          if "x1" in cmd.args else None)
+                res = await asyncio.to_thread(capture_tools.snap, frame, region)
+                if res.clipboard:
+                    line = (f"snap saved {res.path} and copied to the clipboard: paste with ctrl+v, "
+                            "or attach the file by typing its full path in a file dialog")
+                else:
+                    line = f"snap saved {res.path} (the clipboard copy failed; the file is there)"
+                summary = "saved"
+            else:
+                res = await asyncio.to_thread(capture_tools.record, frame, seconds, stopping=self._stopping)
+                line = (f"record saved {res.path} (stopped early)" if res.stopped_early
+                        else f"record saved {res.path} ({seconds} s)")
+                summary = "saved" if not res.stopped_early else "stopped early"
+        except capture_tools.CaptureError as exc:
+            # A missing tool or a failed capture is feedback, never a kill:
+            # the model reads it next turn and carries on (the same split
+            # find uses for "find unavailable").
+            timing.extra["verdict"] = "allow"
+            self.confirmed.append(f"{cmd.as_written} (capture failed)")
+            self.feedback.append(f"{cmd.as_written} failed: {exc}")
+            self.print(f"  CAPTURE FAILED {cmd.raw}: {exc}")
+            self._log("capture_failed", verb=verb, error=str(exc)[:200])
+            timing.dispatched_t = self.clock.now()
+            self._finish_timing(timing)
+            return
+        timing.extra["verdict"] = "allow"
+        self.confirmed.append(f"{cmd.as_written} ({summary})")
+        self.feedback.append(line)
+        self._log("capture", verb=verb, path=res.path)
         timing.dispatched_t = self.clock.now()
         self._finish_timing(timing)
 

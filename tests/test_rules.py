@@ -94,6 +94,91 @@ def test_sound_rules_snap_and_clap():
     assert parse_utterance("chasquee los dedos") is None
 
 
+# --------------------------------------------- STT-tolerant sound wording
+
+def test_the_exact_stt_transcript_is_a_snap_rule():
+    # Real dry-run: the local STT wrote "Cada vez que chasque los dedos,
+    # pulsa Control Enter." — "chasque" for "chasquee" — and the old exact
+    # vocabulary missed it, so the utterance reached the planner. It must
+    # be a snap rule.
+    p = parse_utterance("Cada vez que chasque los dedos, pulsa Control Enter.")
+    assert p.kind == "set" and p.rule.kind == "snap"
+    assert p.rule.trigger == SOUND_EVENT
+    assert p.rule.action == "pulsa control enter"
+    assert p.rule.family == "snap"
+
+
+def test_any_chasq_form_is_a_snap_trigger():
+    # chasquee / chasque / chasqueé (folded) / chasqueo / chasquear /
+    # chasquido(s): any word starting with "chasq", the fingers phrase
+    # optional ("los dedos" / "con los dedos" / "los dedos de la mano").
+    for utt in ("chasquee los dedos, pulsa enviar",
+                "chasque los dedos, pulsa enviar",
+                "chasqueé los dedos, pulsa enviar",
+                "chasqueo los dedos, pulsa enviar",
+                "chasquear los dedos, pulsa enviar",
+                "chasquido, pulsa enviar",
+                "chasquidos, pulsa enviar",
+                "chasquee con los dedos, pulsa enviar",
+                "chasquee los dedos de la mano, pulsa enviar",
+                "chasqueo, pulsa enviar",
+                "cuando chasque los dedos pulsa enviar"):  # no comma at all
+        p = parse_utterance(utt)
+        assert p is not None and p.kind == "set" and p.rule.kind == "snap", utt
+        assert p.rule.trigger == SOUND_EVENT, utt
+        assert p.rule.family == "snap", utt
+        assert p.rule.action == "pulsa enviar", utt
+    # "haga un chasquido" / "dé un chasquido" (fold: dé -> de)
+    for utt in ("haga un chasquido, pulsa enviar",
+                "dé un chasquido, pulsa enviar",
+                "cuando haga un chasquido pulsa enviar"):
+        p = parse_utterance(utt)
+        assert p is not None and p.rule.kind == "snap", utt
+        assert p.rule.action == "pulsa enviar", utt
+
+
+def test_clap_wording_is_stt_tolerant():
+    for utt in ("palmada, pulsa enviar",
+                "palmadas, pulsa enviar",
+                "aplauda, pulsa enviar",
+                "aplauso, pulsa enviar",
+                "cada vez que dé una palmada, pulsa enviar",  # fold: de
+                "cuando dar una palmada, haz scroll",
+                "palmadas pulsa enviar"):  # comma optional
+        p = parse_utterance(utt)
+        assert p is not None and p.kind == "set" and p.rule.kind == "snap", utt
+        assert p.rule.trigger == SOUND_EVENT, utt
+        assert p.rule.family == "clap", utt
+    # a mid-word form is not a trigger: "aplaudir" is not "aplauda" + action
+    assert parse_utterance("aplaudir el ruido, pulsa enviar") is None
+
+
+def test_en_snap_and_clap_wording_is_stt_tolerant():
+    for utt, family in (("when I snap, hit send", "snap"),
+                        ("every time I snapped my fingers, hit send", "snap"),
+                        ("snap, hit send", "snap"),
+                        ("snaps, hit send", "snap"),
+                        ("snapped my fingers, hit send", "snap"),
+                        ("when I clap, hit send", "clap"),
+                        ("claps, hit send", "clap")):
+        p = parse_utterance(utt)
+        assert p is not None and p.kind == "set" and p.rule.kind == "snap", utt
+        assert p.rule.trigger == SOUND_EVENT, utt
+        assert p.rule.family == family, utt
+        assert p.rule.action == "hit send", utt
+
+
+def test_bare_sound_triggers_are_still_not_rules():
+    # No action after the sound phrase: nothing to fire, not a rule — the
+    # grammar must not manufacture an action from the phrase itself.
+    for utt in ("chasquee los dedos", "chasque los dedos", "chasquido",
+                "chasqueo", "haga un chasquido", "dé un chasquido",
+                "palmada", "palmadas", "aplauda", "aplauso",
+                "snap", "snaps", "snapped", "snap my fingers",
+                "snapped my fingers", "clap", "claps"):
+        assert parse_utterance(utt) is None, utt
+
+
 def test_clear_and_list_utterances():
     for utt in ("olvida las reglas", "borra las reglas", "olvÍda las reglas!",
                "forget the rules", "forget all the rules"):

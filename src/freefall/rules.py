@@ -15,9 +15,13 @@ case/accent/punctuation-insensitive):
     "every time I say <X>, <Y>"
 
   sound rule — a snap/clap fires action Y (one internal event kind "snap";
-  a clap maps onto it):
+  a clap maps onto it). The wording is STT-tolerant: any word starting with
+  "chasq" (chasquee, chasque, chasqueé, chasqueo, chasquear, chasquido(s),
+  optionally followed by "los dedos" / "con los dedos" / "los dedos de la
+  mano"), "haga/dé un chasquido", "palmada(s)" / "aplauda" / "aplauso", EN
+  "snap(s)" / "snapped" ("my fingers" optional) / "clap(s)":
     "... cuando chasquee los dedos, <Y>"
-    "cada vez que chasquee los dedos <Y>"
+    "cada vez que chasque los dedos <Y>"
     "when(ever) I snap my fingers, <Y>"
     "every time I snap my fingers, <Y>"
     "palmada" / "dé una palmada" / "clap" -> sound rule "clap"
@@ -28,8 +32,9 @@ case/accent/punctuation-insensitive):
 The comma between X and Y is OPTIONAL only when X is quoted — otherwise it is
 REQUIRED (the STT puts one there); without it there is no way to tell where X
 ends and Y begins, so the utterance is not a rule. For SOUND rules the comma
-is always optional: the trigger comes from a closed vocabulary, so its end is
-never ambiguous. A bare trigger with no action ("clap") is not a rule.
+is always optional: the sound phrase delimits the trigger from the action
+(STT may drop the comma). A bare trigger with no action ("clap") is not a
+rule.
 
 Firing: a final utterance whose folded text equals a phrase-rule trigger — or
 the trigger plus at most FILLER_MAX filler words ("ya", "venga", "now",
@@ -146,23 +151,36 @@ _PHRASE_EN = re.compile(
     r'(?:"(?P<xq>[^"]+)"\s*,?\s*|(?P<x>[^,]+),\s*)'
     r'(?P<y>.+?)\s*$')
 
-# Sound rule: framing (all optional) + a trigger from a CLOSED vocabulary +
-# action. Because the vocabulary is closed, the comma between the trigger and
-# the action is always optional here (unlike phrase rules):
-#   ES snap: "chasquee los dedos"   ("cuando" / "cada vez que" / "a partir
-#                              de ahora, cuando" / "desde ahora cuando")
-#   ES clap: "palmada" / "una palmada" / "dé una palmada" / "dar una palmada"
-#   EN snap: "snap my fingers"      ("when(ever) I" / "every time I" /
-#                              "from now on, when I")
-#   EN clap: "clap"
-# A bare trigger with no action ("clap", "palmada") is not a rule (there is
-# nothing to fire); every trigger maps to the one internal event SOUND_EVENT.
+# Sound rule: framing (all optional) + a trigger from the sound vocabulary.
+# The local STT writes a finger snap many ways, so the vocabulary is tolerant
+# (folded — accents are gone):
+#   ES snap: ANY word starting with "chasq" (chasquee, chasque, chasqueé,
+#            chasqueo, chasquear, chasquido, chasquidos, ...) optionally
+#            followed by "los dedos" / "con los dedos" / "los dedos de la
+#            mano"; also "haga un chasquido" / "dé un chasquido".
+#   ES clap: "palmada" / "palmadas" / "aplauda" / "aplauso" (and the older
+#            "una palmada" / "dar/de/dé una palmada" forms).
+#   EN snap: "snap" / "snaps" / "snapped", "my fingers" optional.
+#   EN clap: "clap" / "claps".
+# The regex stops AT the sound phrase: the action is whatever follows it
+# (parse_utterance strips an optional comma). Because the vocabulary is
+# closed the phrase delimits trigger from action, so STT may drop the comma
+# before the action. The (?![a-z]) guards stop a mid-word split ("aplaudir"
+# is not "aplauda" + an action). A bare trigger with no action ("clap",
+# "chasque los dedos") is not a rule (nothing to fire); every trigger maps
+# to the one internal event SOUND_EVENT.
 _SND_RE = re.compile(
     r'^(?:a partir de ahora,?\s*)?(?:desde ahora\s+)?(?:cada vez que\s+|cuando\s+)?'
     r'(?:from now on,?\s*)?(?:every time\s+|whenever\s+|when\s+)?(?:i\s+)?'
-    r'(?P<label>chasquee los dedos|snap my fingers|dar una palmada|das una palmada'
-    r'|de una palmada|una palmada|palmada|clap)'
-    r'\s*,?\s*(?P<y>.+?)\s*$')
+    r'(?P<label>(?:haga|de)\s+un\s+chasquido(?![a-z])'
+    r'|chasq\w*(?:\s+(?:con\s+)?los\s+dedos(?:\s+de\s+la\s+mano)?)?(?![a-z])'
+    r'|(?:dar|das|de)\s+una\s+palmadas?(?![a-z])'
+    r'|una\s+palmadas?(?![a-z])'
+    r'|palmadas?(?![a-z])'
+    r'|aplauda(?![a-z])'
+    r'|aplauso(?![a-z])'
+    r'|(?:snapped|snaps?)(?:\s+my\s+fingers)?(?![a-z])'
+    r'|claps?(?![a-z]))')
 
 
 def parse_utterance(text: str) -> Parsed | None:
@@ -177,10 +195,21 @@ def parse_utterance(text: str) -> Parsed | None:
         return Parsed("list")
     m = _SND_RE.match(folded)
     if m:
+        # Two-stage: the regex matched the SOUND PHRASE only — the action is
+        # whatever follows it (the closed vocabulary delimits trigger from
+        # action, so STT may drop the comma). An empty remainder is a bare
+        # trigger: nothing to fire, not a rule. Matching the phrase without
+        # an action requirement inside the regex also avoids the
+        # backtracking that would turn a bare trigger into a rule whose
+        # "action" is its own fingers phrase.
         label = m.group("label")
-        family = "clap" if "palmada" in label or label == "clap" else "snap"
-        return Parsed("set", Rule(kind="snap", trigger=SOUND_EVENT,
-                                  action=m.group("y").strip(), label=label, family=family))
+        rest = re.sub(r'^\s*,?\s*', '', folded[m.end():]).strip()
+        if rest:
+            family = "clap" if any(w in label
+                                   for w in ("palmada", "aplauda", "aplauso", "clap")) else "snap"
+            return Parsed("set", Rule(kind="snap", trigger=SOUND_EVENT,
+                                      action=rest, label=label, family=family))
+        return None
     for rx in (_PHRASE_ES, _PHRASE_EN):
         m = rx.match(folded)
         if m:

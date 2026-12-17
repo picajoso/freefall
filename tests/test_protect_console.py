@@ -71,12 +71,16 @@ def make(script, decider=None, **cfg):
 # ------------------------------------------------------------- is_agent_console
 
 _STAT_RE = re.compile(r"^/proc/(\d+)/stat$")
+_CMDLINE_RE = re.compile(r"^/proc/(\d+)/cmdline$")
 
 
 def _fake_proc(monkeypatch, tree):
-    """Serve /proc from {pid: (comm, ppid)} to _process_tree: the listdir of
-    /proc and the open of /proc/<pid>/stat. Any other path raises OSError, so
-    the code under test can only see the fake tree."""
+    """Serve /proc from {pid: (comm, ppid[, argv])} to _process_tree and the
+    native-messaging cmdline check: the listdir of /proc, the open of
+    /proc/<pid>/stat and the open of /proc/<pid>/cmdline. An entry without
+    argv serves a plain "[comm]" launch; argv None is an unreadable cmdline.
+    Any other path raises OSError, so the code under test can only see the
+    fake tree."""
     def fake_listdir(path):
         if path == "/proc":
             return sorted(str(pid) for pid in tree)
@@ -84,15 +88,26 @@ def _fake_proc(monkeypatch, tree):
 
     def fake_open(file, mode="r", *args, **kwargs):
         m = _STAT_RE.match(file) if isinstance(file, str) else None
-        if not m:
-            raise OSError(2, "no such file or directory", file)
-        pid = int(m.group(1))
-        if pid not in tree:
-            raise OSError(2, "no such file or directory", file)
-        name, ppid = tree[pid]
-        # The real stat's comm is parenthesized and may hold spaces; ppid is
-        # the field after the state, which is all _process_tree parses.
-        return io.BytesIO(f"{pid} ({name}) S {ppid} 0\n".encode())
+        if m:
+            pid = int(m.group(1))
+            if pid not in tree:
+                raise OSError(2, "no such file or directory", file)
+            name, ppid = tree[pid][0], tree[pid][1]
+            # The real stat's comm is parenthesized and may hold spaces; ppid
+            # is the field after the state, which is all _process_tree parses.
+            return io.BytesIO(f"{pid} ({name}) S {ppid} 0\n".encode())
+        m = _CMDLINE_RE.match(file) if isinstance(file, str) else None
+        if m:
+            pid = int(m.group(1))
+            if pid not in tree:
+                raise OSError(2, "no such file or directory", file)
+            entry = tree[pid]
+            argv = entry[2] if len(entry) > 2 else [entry[0]]
+            if argv is None:
+                raise OSError(13, "permission denied", file)
+            # The real cmdline is the argv NUL-separated, with a trailing NUL.
+            return io.BytesIO("\x00".join(argv).encode() + b"\x00")
+        raise OSError(2, "no such file or directory", file)
 
     monkeypatch.setattr(displays_linux.os, "listdir", fake_listdir)
     monkeypatch.setattr(builtins, "open", fake_open)
@@ -166,6 +181,42 @@ def test_agent_console_stops_at_the_process_cap(monkeypatch):
     tree[101 + displays_linux._AGENT_CONSOLE_PROCS + 5] = ("claude", 100)
     _fake_proc(monkeypatch, tree)
     assert displays_linux.is_agent_console(100) is False
+
+
+def test_agent_console_ignores_a_browser_native_messaging_host(monkeypatch):
+    # The live bug's tree: chromium (the window's pid) -> claude
+    # --chrome-native-host. The protected name is the browser's
+    # native-messaging host, not the user's agent console: keys typed into
+    # the browser reach the page, never the agent. Any native-host /
+    # native-messaging argument after argv[0] marks the host.
+    _fake_proc(monkeypatch, {
+        100: ("chromium", 1),
+        101: ("claude", 100, ["/usr/lib/claude-code/claude", "--chrome-native-host"]),
+    })
+    assert displays_linux.is_agent_console(100) is False
+    _fake_proc(monkeypatch, {
+        100: ("chromium", 1),
+        101: ("claude", 100, ["/usr/bin/claude", "--native-messaging-host"]),
+    })
+    assert displays_linux.is_agent_console(100) is False
+
+
+def test_agent_console_native_host_is_an_argument_not_a_path(monkeypatch):
+    # Only the arguments after argv[0] are read: a protected program merely
+    # installed under a native-host path still is the user's console.
+    _fake_proc(monkeypatch, {
+        100: ("foot", 1),
+        101: ("claude", 100, ["/usr/lib/native-host/bin/claude"]),
+    })
+    assert displays_linux.is_agent_console(100) is True
+
+
+def test_agent_console_unreadable_cmdline_still_counts(monkeypatch):
+    # A protected name whose cmdline cannot be read keeps the old behaviour
+    # (counts): the window-class gate in brain/loop already protects browsers,
+    # so this can never unhold one.
+    _fake_proc(monkeypatch, {100: ("foot", 1), 101: ("claude", 100, None)})
+    assert displays_linux.is_agent_console(100) is True
 
 
 # ------------------------------------------------------------- the loop guard
@@ -270,6 +321,26 @@ def test_typing_in_a_browser_is_not_held_by_a_real_agent_in_its_tree(monkeypatch
     assert any(e.kind == "key_down" and e.key == "return" for e in backend.posted)
     assert "agent_console" not in events
     assert not any("(held: the focused window runs an AI agent)" in c for c in brain.confirmed)
+
+
+def test_typing_in_a_browser_with_the_claude_host_is_not_held(monkeypatch):
+    # The live bug, end to end: Chromium focused with the Claude-in-Chrome
+    # native-messaging host in its tree (claude --chrome-native-host). The
+    # browser is not a terminal and the host is not the user's console, so
+    # the URL is typed.
+    _patch_identity(monkeypatch, "chromium", 'chromium "Nueva pestaña"')
+    _fake_proc(monkeypatch, {
+        100: ("chromium", 1),
+        101: ("claude", 100, ["/usr/lib/claude-code/claude", "--chrome-native-host"]),
+    })
+    brain, _, backend, _ = make('type "https://example.com"\npress return\n',
+                                max_turns=1, dry_run=False)
+    events = []
+    brain._log = lambda type_, **fields: events.append(type_)
+    asyncio.run(brain.run("Escribe una URL en el navegador"))
+    assert any(e.kind == "unicode" for e in backend.posted)
+    assert any(e.kind == "key_down" and e.key == "return" for e in backend.posted)
+    assert "agent_console" not in events
 
 
 def test_the_users_terminal_consoles_are_still_held(monkeypatch):

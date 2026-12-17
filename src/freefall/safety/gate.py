@@ -733,40 +733,19 @@ def _write_crop_png(target: ConfirmTarget) -> str:
         return ""
 
 
-async def _gtk_confirm(script: str, body: str, yes: str, no: str, target: ConfirmTarget | None) -> bool:
-    """Ask with the GTK dialog script (tools/confirm-dialog). When the action
-    has a known screen point and a frame, a crop around the point goes to the
-    dialog in a 0600 temp file, removed however the dialog ends (answer,
-    failure, cancellation). Exit 0 is yes; anything else is no."""
-    import os
+async def open_confirm_dialog(cmd: Command, verdict: Verdict, target: ConfirmTarget | None = None):
+    """Start the desktop confirmation dialog and hand the caller the process.
 
-    png_path = ""
-    if target is not None and target.frame is not None and target.point is not None:
-        png_path = _write_crop_png(target)
-    try:
-        argv = ["/usr/bin/python3", script, "--text", body, "--yes", yes, "--no", no]
-        if png_path:
-            argv += ["--image", png_path]
-        argv += ["--timeout", "60"]
-        proc = await asyncio.create_subprocess_exec(
-            *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        return await proc.wait() == 0
-    except Exception:
-        return False
-    finally:
-        if png_path:
-            try:
-                os.unlink(png_path)
-            except OSError:
-                pass
-
-
-async def desktop_confirm(cmd: Command, verdict: Verdict, target: ConfirmTarget | None = None) -> bool:
-    """Ask in a desktop dialog when there is no terminal to ask in, e.g. a
-    run started from a keyboard shortcut. The GTK script is preferred when the
-    system python can show it, and shows a crop of the frame around the point
-    the action will act on; otherwise zenity, text only. No is the default
-    button, and closing the dialog or 60 s without an answer count as no."""
+    The GTK script is preferred when the system python can show it, and shows
+    a crop of the frame around the point the action will act on (a 0600 temp
+    file); otherwise zenity, text only. Returns (proc, cleanup):
+    `await proc.wait() == 0` is the answer (exit 0 is yes; closing the dialog
+    or 60 s without an answer count as no) and cleanup() removes the crop
+    temp file however the dialog ends. Raises when no dialog could be
+    started. desktop_confirm is this plus the wait and the cleanup; a caller
+    that races the dialog against another answer channel (hands-free voice)
+    keeps the handle so it can close the dialog the moment the other channel
+    answers first."""
     import os
 
     lang = os.environ.get("FREEFALL_UI_LANG", "en")[:2]
@@ -778,17 +757,54 @@ async def desktop_confirm(cmd: Command, verdict: Verdict, target: ConfirmTarget 
         text, yes = "{what}", ("Sí" if lang == "es" else "Yes")
     body = text.format(what=what, why=verdict.reason)
     script = _confirm_dialog_script()
-    if script is not None and await _system_python_has_gtk4():
-        return await _gtk_confirm(script, body, yes, no, target)
+    use_gtk = script is not None and await _system_python_has_gtk4()
+    png_path = ""
+    if use_gtk and target is not None and target.frame is not None and target.point is not None:
+        png_path = _write_crop_png(target)
+
+    def cleanup() -> None:
+        if png_path:
+            try:
+                os.unlink(png_path)
+            except OSError:
+                pass
+
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "zenity", "--question", "--no-markup", "--title", "Freefall", "--width", "520",
-            "--text", body, "--ok-label", yes, "--cancel-label", no,
-            "--default-cancel", "--timeout", "60",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        if use_gtk:
+            argv = ["/usr/bin/python3", script, "--text", body, "--yes", yes, "--no", no]
+            if png_path:
+                argv += ["--image", png_path]
+            argv += ["--timeout", "60"]
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                "zenity", "--question", "--no-markup", "--title", "Freefall", "--width", "520",
+                "--text", body, "--ok-label", yes, "--cancel-label", no,
+                "--default-cancel", "--timeout", "60",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    except Exception:
+        cleanup()  # a crop made for a dialog that never started is removed
+        raise
+    return proc, cleanup
+
+
+async def desktop_confirm(cmd: Command, verdict: Verdict, target: ConfirmTarget | None = None) -> bool:
+    """Ask in a desktop dialog when there is no terminal to ask in, e.g. a
+    run started from a keyboard shortcut. The GTK script is preferred when the
+    system python can show it, and shows a crop of the frame around the point
+    the action will act on; otherwise zenity, text only. No is the default
+    button, and closing the dialog or 60 s without an answer count as no."""
+    try:
+        proc, cleanup = await open_confirm_dialog(cmd, verdict, target)
+    except Exception:
+        return False
+    try:
         return await proc.wait() == 0
     except Exception:
         return False
+    finally:
+        cleanup()
 
 
 _ENTRY_TEXT = {

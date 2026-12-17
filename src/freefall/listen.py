@@ -5,7 +5,11 @@ final utterance addressed to the agent is an order, and orders run one after
 another until Ctrl+C or SIGTERM ends the session.
 
   - idle  -> a new task: instant.match first, else brain.run; the order is a
-             TaskStore task, activated before the run and done after it.
+             TaskStore task, activated before the run and done after it. A
+             stop word while idle is a NO-OP ("No estoy haciendo nada"):
+             nothing is running, and a lone "Para." must never become an
+             order (the live failure: the model then clicked the terminal
+             running freefall-listen and pressed ctrl+c in it).
   - busy  -> a stop word ("para", "stop", "detente", "cancela", "basta",
              "cancel") interrupts and stops the running task; anything else
              goes to the decider's `new_request` question: a NEW, different
@@ -413,6 +417,21 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # with the intent that preceded it for the same utterance.)
             expect_final = False
             continue
+        if kind == "final" and is_stop_word(text):
+            # A stop word while IDLE is a no-op (the live failure: "Para."
+            # heard idle became a planner order and the model clicked the
+            # terminal running `freefall-listen` and pressed ctrl+c in
+            # it): nothing is running, there is nothing to stop — say so
+            # and never start an order. (While busy, dispatch_busy stops
+            # the task instead; this only guards the idle path.)
+            say = "No estoy haciendo nada." if lang == "es" else "Nothing to stop."
+            heard("stop_word", text)
+            out(say)
+            try:
+                feed.update(say=say)
+            except Exception:
+                pass
+            continue
         # Idle: this order starts a new task.
         from_partial = kind == "intent"
         awaiting_final = from_partial
@@ -581,6 +600,14 @@ async def run_listen(args, cfg) -> int:
     def on_partial(text: str) -> None:
         feed.update(phase="hearing", partial=text)
 
+    def on_ignored(text: str) -> None:
+        # The 4th real session: a bare "Sí." answering a question was judged
+        # NOT addressed and became kind "ignored" — and ignored finals were
+        # logged nowhere, so the session log showed the timeout but never the
+        # answer that timed out. Every ignored final is on the record now.
+        session.tele.event("heard", kind="ignored", text=text)
+        out(f"heard ignored: {text}")
+
     # Early intent (start the order from a partial while the user is still
     # speaking) is OFF by default: the order starts from the FINAL utterance,
     # which carries the whole request. --early-intent (or
@@ -589,7 +616,13 @@ async def run_listen(args, cfg) -> int:
     pipe = VoicePipeline(stt, session.decider, partial_every_s=cfg.partial_every_s,
                          on_intent=on_intent if early_intent else None, on_final=on_final,
                          on_start=on_start, on_partial=on_partial,
-                         on_vad=snap.set_speech, on_chunk=on_chunk)
+                         on_vad=snap.set_speech, on_chunk=on_chunk,
+                         # While a voice confirmation/ask question is open the
+                         # next final IS the answer: it bypasses the addressed
+                         # decision (and needs no wake word — order_loop feeds
+                         # the answer slot BEFORE the wake-word filter).
+                         bypass_addressed=lambda: slot.pending,
+                         on_ignored=on_ignored)
     if early_intent:
         out("early intent: orders may start from a partial, before the user finishes")
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()

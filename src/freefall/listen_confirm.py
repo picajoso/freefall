@@ -19,10 +19,13 @@ desktop_confirm), which for every confirmation:
      question for `ask` lines, a natural phrase from the action and the
      reason otherwise — never coordinates, it is heard, not read). When the
      action targets a WINDOW (a close/kill bind press, a click on a window's
-     close button), the question NAMES it: "¿Cierro la ventana de Firefox
-     «DuckDuckGo»? Di sí, no, o sí a todas." — app class prettified + a
-     short title (suffixes like " — Mozilla Firefox" stripped, <= 6 words),
-     plus position words when 2+ windows share the class;
+     close button), the question NAMES it — SHORT and human (evidence item
+     3, the old question took ~7 s to speak): the class prettified (terminals
+     -> "terminal", firefox -> "navegador Firefox"), position words relative
+     to the SCREEN ("de abajo a la derecha") as the primary disambiguator,
+     the title only when position does not disambiguate (<= 4 words, never
+     user@host prompts or paths), and the "sí a todas" hint the FIRST time
+     in the session only (later: just the question);
   b. speaks it through the brain's say_command (Piper), registered on the
      brain so the half-duplex gate keeps dropping the mic while it speaks;
   b2. writes the `target` highlight (the window rectangle + label) into the
@@ -36,6 +39,8 @@ desktop_confirm), which for every confirmation:
      through the pending-question slot before any other handling — it is NOT
      an order, NOT a correction, NOT a rule); yes/no words are folded
      (accent- and punctuation-insensitive, a few filler words tolerated),
+     an answer that RE-STATES the pending action (the running order comes
+     back, or a close verb + the target's name) is a YES,
      "sí a todas" / "yes to all" approves this question AND every later
      confirmation of the SAME action kind for the rest of the CURRENT order
      (each then announced briefly by voice with the highlight, no waiting;
@@ -129,6 +134,16 @@ _ALL_PHRASES = {"si a todas", "todas", "si a todo", "yes to all", "all of them"}
 # "don't" folds to "dont").
 _PUNCT = ".,;:!?¡¿\"'`«»()[]{}…·-"
 
+# Evidence item 2 (the 4th real session): answering the confirmation by
+# RE-STATING the pending action ("Cierra la ventana de terminal de abajo a
+# la derecha" to "¿Cierro la ventana …?") is a YES — the user repeating the
+# order is approving it, not an unclear answer. The verb family of a close
+# action: a re-statement carries one of these plus a word of the target.
+_CLOSE_VERBS = {"cierra", "cerrar", "close"}
+# The window classes a user calls "terminal" (the spoken name, item 3): a
+# re-statement may say the family word instead of the app ("Foot").
+_TERMINAL_CLASSES = ("foot", "alacritty", "kitty", "ghostty", "wezterm", "herdr")
+
 
 def _fold(text: str) -> str:
     """Case- and accent-insensitive form (the listen.py fold, reused here)."""
@@ -179,6 +194,47 @@ def parse_answer(text: str) -> tuple[str, list[str]]:
     return "?", []
 
 
+def _action_words(cmd: Command | None, info: dict | None) -> set[str]:
+    """The content words that NAME the pending action: the element a command
+    acts on, the app class (terminals also as "terminal"/"consola" — the word
+    a user says) and the (short) title of the window it acts on. Folded,
+    punctuation-free, words longer than 2 letters."""
+    words: set[str] = set()
+    if cmd is not None:
+        words |= {t for t in _fold_tokens(_spoken_target(cmd)) if len(t) > 2}
+    if info is not None:
+        cls = str(info.get("class", "")).lower()
+        words |= {t for t in _fold_tokens(prettify_class(str(info.get("class", "")))) if len(t) > 2}
+        if any(t in cls for t in _TERMINAL_CLASSES):
+            words |= {"terminal", "consola"}
+        words |= {t for t in _fold_tokens(short_title(str(info.get("title", "")), 4)) if len(t) > 2}
+    return words
+
+
+def restates_action(heard: str, cmd: Command | None = None, info: dict | None = None,
+                    order: str = "") -> bool:
+    """Whether a spoken answer RE-STATES the pending action — a YES (evidence
+    item 2). Two ways, both conservative:
+
+      - the RUNNING ORDER comes back: every content word of the order text
+        (brain.task, the order being run) is in the answer;
+      - a close verb family word (cierra/cerrar/close) PLUS a word that names
+        the target (the element, the app class, the short title): "Cierra la
+        ventana de terminal de abajo a la derecha" to a foot window.
+
+    Anything else stays "?" (unclear): a single generic word is never read as
+    a re-statement."""
+    tokens = set(_fold_tokens(heard))
+    if not tokens:
+        return False
+    order_tokens = {t for t in _fold_tokens(order) if len(t) > 2}
+    if order_tokens and order_tokens <= tokens:
+        return True
+    if not (tokens & _CLOSE_VERBS):
+        return False
+    return bool(tokens & _action_words(cmd, info))
+
+
 def _spoken_target(cmd: Command) -> str:
     """The element a command acts on, as a speakable name: the quoted name of
     `button "Send"` ("Send"), or "" for pixel commands and keys."""
@@ -213,6 +269,29 @@ def prettify_class(cls: str) -> str:
     return " ".join(w[0].upper() + w[1:] for w in words)
 
 
+# The spoken app name of a window class (evidence item 3): the raw class is
+# never read aloud ("Foot", "org.omarchy.herdr" are not what a user calls a
+# window). Terminals are "terminal" in both languages, browsers by name;
+# anything else falls back to the prettified class.
+_TERMINAL_APP_CLASSES = ("foot", "alacritty", "kitty", "ghostty", "wezterm", "herdr")
+
+
+def app_label(cls: str, lang: str) -> str:
+    """The class as the user names the app: 'foot' -> 'terminal',
+    'firefox' -> 'navegador Firefox' / 'Firefox', 'chromium' -> 'Chromium'.
+    A webapp window (chromium, titled by the page) is named by its class
+    here and by its title when the question needs one."""
+    lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
+    c = (cls or "").lower()
+    if any(t in c for t in _TERMINAL_APP_CLASSES):
+        return "terminal"
+    if "firefox" in c:
+        return "navegador Firefox" if lang == "es" else "Firefox"
+    if "chrom" in c:
+        return "Chromium"
+    return prettify_class(cls)
+
+
 def short_title(title: str, max_words: int = 6) -> str:
     """The title as it is spoken: app-name suffixes stripped (" — Mozilla
     Firefox", " - Firefox", …, repeatedly), at most `max_words` words."""
@@ -228,40 +307,62 @@ def short_title(title: str, max_words: int = 6) -> str:
     return " ".join(words)
 
 
-def position_phrase(cx: float, cy: float, peers: list, lang: str) -> str:
-    """The position words of the window at (cx, cy) among `peers` (the
-    centers of the OTHER windows sharing its class): "" when there are no
-    peers (nothing to point at), else "la de arriba a la derecha" / "the top
-    right one" and friends. Sides come from the group's bounding box: a
-    window left of the middle is "the left one", above it "the top one"."""
-    if not peers:
+# Evidence item 3: a terminal's title is a shell prompt ("javipas@omarchy:~")
+# or a path — never read aloud. A title carrying a user@host prompt, a path
+# separator or a ~ is dropped; the question then relies on position.
+_PROMPT_MARKS = ("@", "/", "~", "\\")
+
+
+def spoken_title(info: dict) -> str:
+    """The title a question may say about a window_target row: at most 4
+    words, app suffixes stripped, and NEVER a shell prompt or a path (the
+    7-second question of the 4th session read "javipas@omarchy:~" aloud)."""
+    title = short_title(str(info.get("title", "")), max_words=4)
+    if not title:
         return ""
-    xs = [cx] + [p[0] for p in peers]
-    ys = [cy] + [p[1] for p in peers]
-    xmid, ymid = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
-    hx = "left" if cx < xmid else ("right" if cx > xmid else "")
-    vy = "top" if cy < ymid else ("bottom" if cy > ymid else "")
+    if any(mark in title for mark in _PROMPT_MARKS):
+        return ""
+    words = title.split()
+    while words and not any(ch.isalnum() for ch in words[-1]):
+        words.pop()  # the 4-word cut may end on punctuation alone
+    return " ".join(words).rstrip(" .-—–|:,;")
+
+
+def position_phrase(cx: float, cy: float, screen, lang: str) -> str:
+    """The position words of the point (cx, cy) on the SCREEN: "" when the
+    screen is unknown, else the suffix "de abajo a la derecha" / "at the
+    bottom right" and friends. Evidence item 3: position relative to the
+    SCREEN is the PRIMARY disambiguator of same-named windows (the old
+    peer-group bounding box made the question long and still ambiguous).
+    Sides come from the desktop bounding box (the monitors' union, logical
+    px — the same space at/size live in)."""
+    if not screen:
+        return ""
+    x0, y0, x1, y1 = screen
+    hx = "left" if cx < (x0 + x1) / 2 else ("right" if cx > (x0 + x1) / 2 else "")
+    vy = "top" if cy < (y0 + y1) / 2 else ("bottom" if cy > (y0 + y1) / 2 else "")
+    lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
     if lang == "es":
         table = {
-            ("top", "left"): "la de arriba a la izquierda", ("top", "right"): "la de arriba a la derecha",
-            ("bottom", "left"): "la de abajo a la izquierda", ("bottom", "right"): "la de abajo a la derecha",
+            ("top", "left"): "de arriba a la izquierda", ("top", "right"): "de arriba a la derecha",
+            ("bottom", "left"): "de abajo a la izquierda", ("bottom", "right"): "de abajo a la derecha",
         }
         both = table.get((vy, hx))
         if both:
             return both
-        return {"top": "la de arriba", "bottom": "la de abajo",
-                "left": "la de la izquierda", "right": "la de la derecha"}.get(vy or hx) \
-            or "la del centro"
+        return {"top": "de arriba", "bottom": "de abajo",
+                "left": "de la izquierda", "right": "de la derecha"}.get(vy or hx) \
+            or "del centro"
     table = {
-        ("top", "left"): "the top left one", ("top", "right"): "the top right one",
-        ("bottom", "left"): "the bottom left one", ("bottom", "right"): "the bottom right one",
+        ("top", "left"): "at the top left", ("top", "right"): "at the top right",
+        ("bottom", "left"): "at the bottom left", ("bottom", "right"): "at the bottom right",
     }
     both = table.get((vy, hx))
     if both:
         return both
-    return {"top": "the top one", "bottom": "the bottom one",
-            "left": "the left one", "right": "the right one"}.get(vy or hx) \
-        or "the middle one"
+    return {"top": "at the top", "bottom": "at the bottom",
+            "left": "on the left", "right": "on the right"}.get(vy or hx) \
+        or "in the middle"
 
 
 def window_name(info: dict) -> str:
@@ -272,29 +373,63 @@ def window_name(info: dict) -> str:
     return f"{app} «{title}»" if title else app
 
 
-def window_close_question(lang: str, info: dict, position: str = "") -> str:
-    """The spoken question that NAMES the window a close action acts on:
-    "¿Cierro la ventana de Firefox «DuckDuckGo», la de arriba a la derecha?
-    Di sí, no, o sí a todas." Coordinates are never read."""
+def _position_shared(info: dict, pos: str, lang: str) -> bool:
+    """Whether another visible window of the same class sits at the same
+    place on the screen, so the position words would NOT tell this one
+    apart: the siblings' phrases come from the same screen box and their own
+    geometry (class_rows, the clients geometry window_target resolved). An
+    unknown position is never a disambiguator."""
+    screen = info.get("screen")
+    if not screen or not pos:
+        return True
+    address = str(info.get("address", ""))
+    at = info.get("at")
+    for r in info.get("class_rows") or []:
+        if str(r.get("address", "")) == address and r.get("at") == at:
+            continue  # the window itself
+        ax, ay = r.get("at", (0, 0))
+        w, h = r.get("size", (0, 0))
+        if position_phrase(ax + w / 2, ay + h / 2, screen, lang) == pos:
+            return True
+    return False
+
+
+def close_question(info: dict, lang: str, hint: bool = True, dis: str = "") -> str:
+    """The SHORT spoken question naming the window a close action acts on
+    (evidence item 3: the old question took ~7 s to speak; target <= ~2.5 s,
+    ~12 words). Position relative to the screen is the primary
+    disambiguator ("¿Cierro la ventana de terminal de abajo a la derecha?");
+    the title — <= 4 words, never a prompt or a path — only when position
+    does not tell the windows apart; the ordinal counting same-named windows
+    is the last resort. `dis` forces a disambiguator ("la otra"); `hint`
+    adds the "sí a todas" tail, which the confirmer says only the FIRST time
+    in the session. Coordinates are never read."""
     lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
-    name = window_name(info)
-    if lang == "es":
-        head = f"¿Cierro la ventana de {name}" if name else "¿Cierro la ventana"
-        if position:
-            head += f", {position}"
-        return f"{head}? {_GATE_TAIL['es']}"
-    head = f"Close the {name} window" if name else "Close the window"
-    if position:
-        head += f", {position}"
-    return f"{head}? {_GATE_TAIL['en']}"
-
-
-def _position_for(info: dict, lang: str) -> str:
-    """The position words of a window_target row ("" when no peer window
-    shares its class)."""
+    label = app_label(str(info.get("class", "")), lang)
+    screen = info.get("screen")
     ax, ay = info.get("at", (0, 0))
     w, h = info.get("size", (0, 0))
-    return position_phrase(ax + w // 2, ay + h // 2, info.get("peers") or [], lang)
+    pos = position_phrase(ax + w / 2, ay + h / 2, screen, lang) if screen else ""
+    tail = ""
+    if dis:
+        tail = f", {dis}"
+    elif pos and not _position_shared(info, pos, lang):
+        tail = f" {pos}"  # position alone tells it apart: no title, no ordinal
+    else:
+        title = spoken_title(info)
+        if title:
+            tail = f" «{title}»"
+        else:
+            ordinal = _ordinal_for(info, lang)
+            if ordinal:
+                tail = f", {ordinal}"
+    if lang == "es":
+        head = f"¿Cierro la ventana de {label}" if label else "¿Cierro la ventana"
+        q = f"{head}{tail}?"
+        return f"{q} {_GATE_TAIL['es']}" if hint else q
+    head = f"Close the {label} window" if label else "Close the window"
+    q = f"{head}{tail}?"
+    return f"{q} {_GATE_TAIL['en']}" if hint else q
 
 
 # Ordinal counting words for the windows sharing a speakable name (Task K
@@ -367,7 +502,7 @@ def action_kind(cmd: Command) -> str:
     return f"{cmd.verb}:{name}" if name else cmd.verb
 
 
-def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
+def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es", hint: bool = True) -> str:
     """The short spoken question for a confirmation, in the session language.
 
     For `ask` lines the model's own question is the question (it already
@@ -375,7 +510,8 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
     the reason — a close/quit names the risk in words, an element action
     names the element, anything else stays generic. Coordinates are never
     read aloud: the question is heard, not read. The gate tail documents the
-    "sí a todas" answer the first time it can be given."""
+    "sí a todas" answer — `hint` False leaves it out (the confirmer says it
+    only the FIRST time in the session, evidence item 3)."""
     lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
     if cmd.verb == "ask":
         question = " ".join((cmd.args.get("text") or "").split())
@@ -388,14 +524,14 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
                 else "Run a command that closes windows?")
         return f"{head} {_TAIL[lang]}"
     reason = (verdict.reason or "").lower()
-    if any(hint in reason for hint in _CLOSE_HINTS):
+    if any(hint_word in reason for hint_word in _CLOSE_HINTS):
         head = ("¿Cierro la ventana o la aplicación?" if lang == "es"
                 else "Close the window or quit the app?")
     else:
         target = _spoken_target(cmd)
         head = (f"¿Toco {target}?" if lang == "es" else f"Touch {target}?") if target \
             else _GENERIC_HEAD[lang]
-    return f"{head} {_GATE_TAIL[lang]}"
+    return f"{head} {_GATE_TAIL[lang]}" if hint else head
 
 
 class AnswerSlot:
@@ -478,6 +614,10 @@ class VoiceConfirmer:
         # is continuous even when the orders are not.
         self._last_question: str = ""
         self._last_ident: str = ""
+        # Evidence item 3: the "sí a todas" tail is spoken the FIRST time in
+        # the session only — later questions are just the question. Session
+        # scope on purpose: reset_order (a new order) must NOT bring it back.
+        self._hinted = False
 
     def reset_order(self) -> None:
         """A new order starts (order_loop calls it): the "sí a todas"
@@ -709,13 +849,18 @@ class VoiceConfirmer:
             task.add_done_callback(lambda _t: self._clear_target())
             return True
 
-        # (Task K item 5) The question tells the same-title windows apart:
-        # the ordinal counting the windows sharing its speakable name
-        # ("la segunda de las tres") when there are some, the position
-        # words otherwise. Coordinates are never read.
-        dis = (_ordinal_for(info, lang) or _position_for(info, lang)) if info is not None else ""
-        question = (window_close_question(lang, info, dis)
-                    if info is not None else confirm_question(cmd, verdict, lang))
+        # Evidence item 3: the SHORT question — position relative to the
+        # screen is the primary disambiguator, the title (never a prompt or
+        # a path) only when position does not tell the windows apart, the
+        # ordinal as the last resort. The "sí a todas" tail rides along the
+        # FIRST question of the session only (self._hinted).
+        hint = not self._hinted
+        self._hinted = True
+        # The question BODY (no tail) is what gets compared and remembered:
+        # the tail differs between the first and the later questions, and a
+        # collision must be caught regardless of it.
+        question = (close_question(info, lang, hint=False) if info is not None
+                    else confirm_question(cmd, verdict, lang, hint=False))
         # The guarantee: the same sentence is never asked twice in a row for
         # DIFFERENT windows. An ordinal differs for every window of the
         # group, so a collision means the twin is hidden and no geometry can
@@ -725,8 +870,14 @@ class VoiceConfirmer:
             ident = (str(info.get("address") or "")
                      or f"{info.get('class')}|{info.get('title')}|{info.get('at')}")
             if question == self._last_question and self._last_ident and ident != self._last_ident:
-                question = window_close_question(lang, info, _OTHER[lang])
+                question = close_question(info, lang, hint=False, dis=_OTHER[lang])
         self._last_question, self._last_ident = question, ident
+        # The bulk-answer tail rides gate confirmations only (ask lines and
+        # typed window/process kills carry their own plain yes/no tail).
+        gate = info is not None or (cmd.verb != "ask"
+                                    and not is_kill_reason(verdict.reason))
+        if hint and gate:
+            question = f"{question} {_GATE_TAIL[lang]}"
         self._announce(question)
         self._tele("confirm_asked", line=cmd.as_written, question=question,
                    label=window_name(info) if info is not None else "")
@@ -800,6 +951,13 @@ class VoiceConfirmer:
                 if future in done:
                     heard = future.result()
                     answer, rest = parse_answer(heard)
+                    if answer == "?" and restates_action(
+                            heard, cmd=cmd, info=info,
+                            order=str(getattr(self.brain, "task", "") or "")):
+                        # Evidence item 2: the answer RE-STATES the pending
+                        # action (the user repeated the order or named the
+                        # target with a close verb) — a YES, never unclear.
+                        answer = "yes"
                     if answer in ("yes", "no", "all"):
                         self._close_dialog(dialog_wait, proc, cleanup)
                         self._tele("confirm_answer", heard=heard, result=answer)

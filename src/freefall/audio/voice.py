@@ -61,6 +61,15 @@ class VoicePipeline:
     on_partial: Callable[[str], None] | None = None
     on_vad: Callable[[bool], None] | None = None
     on_chunk: Callable[[bytes, int], None] | None = None
+    # The answer bypass (the 4th real session): while a confirmation/ask
+    # question is open, the user's bare "Sí." / "Vale." was judged NOT
+    # addressed (p < 0.5) and became kind "ignored" — it never reached the
+    # answer slot and timed out. `bypass_addressed()` True makes every final
+    # bypass the addressed decision (listen wires it to the pending answer
+    # slot being open). `on_ignored` receives the finals the decider judged
+    # NOT addressed, so listen can log them (they used to vanish).
+    bypass_addressed: Callable[[], bool] | None = None
+    on_ignored: Callable[[str], None] | None = None
 
     def _hook(self, cb, *args) -> None:
         if cb is None:
@@ -180,13 +189,27 @@ class VoicePipeline:
         if not text:
             return
         fired = self._fired
-        p, dms = (1.0, 0.0) if fired else await self._addressed(text)
+        bypass = False
+        try:
+            bypass = bool(self.bypass_addressed()) if self.bypass_addressed is not None else False
+        except Exception:
+            bypass = False
+        if bypass:
+            # A question is open: the next final IS the answer, addressed or
+            # not — the decider is not even asked (a bare "Sí." used to be
+            # judged NOT addressed and never reached the answer slot).
+            p, dms = 1.0, 0.0
+        else:
+            p, dms = (1.0, 0.0) if fired else await self._addressed(text)
         # p is None only when a configured decider failed or gave no answer:
         # fail closed, so speech nobody judged as addressed never starts a task.
         kind = "final" if (p is not None and p >= 0.5) else "ignored"
         self.events.append(VoiceEvent(kind, text, time.monotonic() - start, p, stt_ms, dms))
-        if kind == "final":
-            if not self._fired:
-                self._fired = True
-                await self._emit(self.on_intent, text)
-            await self._emit(self.on_final, text)
+        if kind == "ignored":
+            # On the record: an ignored final used to vanish without a trace.
+            self._hook(self.on_ignored, text)
+            return
+        if not self._fired:
+            self._fired = True
+            await self._emit(self.on_intent, text)
+        await self._emit(self.on_final, text)

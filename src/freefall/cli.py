@@ -45,6 +45,7 @@ def _config_from_args(args) -> Config:
         "pointer": getattr(args, "pointer", None),
         "listen_early_intent": getattr(args, "early_intent", None),
         "listen_confirm_dialog": getattr(args, "confirm_dialog", None),
+        "listen_half_duplex": getattr(args, "half_duplex", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     if getattr(args, "exclude_app", None):
@@ -989,6 +990,10 @@ def build_parser() -> argparse.ArgumentParser:
     l.add_argument("--confirm-dialog", action="store_true", default=None,
                    help="also show the desktop confirmation dialog for voice confirmations "
                         "(default: voice only — no popups in hands-free mode)")
+    l.add_argument("--half-duplex", choices=["auto", "on", "off"], default=None,
+                   help="while Freefall speaks: drop the microphone (on), keep it open (off), "
+                        "or decide from the default audio sink (auto, the default: open on "
+                        "headphones — no echo there, muted while speaking on speakers)")
     mode = l.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")

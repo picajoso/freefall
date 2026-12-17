@@ -457,6 +457,20 @@ class SafetyGate:
                 return Verdict("confirm", "starts another Freefall agent")
             self.typed = (self.typed + text)[-TYPED_BUFFER:]
             body = text.rstrip("\r\n")
+            # Typed text that closes windows or kills processes (the live
+            # bypass: after the close bind was denied, the model typed
+            # `hyprctl ... dispatch killactive` into a terminal): it asks at
+            # ANY setting, like a close bind — the typed buffer joins it, so
+            # a command split across two `type` lines is caught too. The
+            # newline that runs it is the point: a trailing newline is just
+            # `press return` after the text, so the rule fires on the text
+            # itself, before the multiline check below.
+            from .killcmd import KILL_REASON, kill_command
+
+            if kill_command(self.typed):
+                if body != text:
+                    self.typed = ""  # the trailing newline ran the command: the buffer is stale
+                return Verdict("confirm", KILL_REASON)
             if "\n" in body or "\r" in body:
                 # Typing this presses Return mid-text in whatever app has focus.
                 # A single trailing newline is just `press return` after the
@@ -599,11 +613,18 @@ class SafetyGate:
 
     def closes(self, cmd: Command) -> str | None:
         """The close reason when this line, with the keys held now, quits an
-        app or closes a window or tab (a close combo, or one of this
-        machine's destructive Hyprland binds), else None. Checked on its
-        own, not through rule_check: an earlier rule (a delete combo,
-        multiline text, the agent rule) names the line first, and
-        cmd+delete+q still quits."""
+        app or closes a window or tab (a close combo, one of this machine's
+        destructive Hyprland binds, or typed text running a window/process
+        kill), else None. Checked on its own, not through rule_check: an
+        earlier rule (a delete combo, multiline text, the agent rule) names
+        the line first, and cmd+delete+q still quits."""
+        if cmd.verb in TEXT_VERBS:
+            # Typed text that closes windows or kills processes: the live
+            # bypass the model used after a denied close bind. Like a close
+            # combo, it asks at any setting (ordered_verdict).
+            from .killcmd import KILL_REASON, kill_command
+
+            return KILL_REASON if kill_command(cmd.args["text"]) else None
         if cmd.verb != "press":
             return None
         keys = {_base_key(k) for k in cmd.args["keys"]} | {_base_key(k) for k in self.held - {"mouse"}}

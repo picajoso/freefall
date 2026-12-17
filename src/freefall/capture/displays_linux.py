@@ -492,20 +492,33 @@ def window_target(point: tuple[int, int] | None = None) -> dict | None:
             return None
         row = _window_row(raw)
     peers = []
+    class_rows = []
     try:
         for c in _hyprctl_json(["clients", "-j"]):
             if not isinstance(c, dict) or not _on_screen(c):
                 continue
-            if str(c.get("class", "?")) != row["class"] or str(c.get("address", "")) == row["address"]:
+            if str(c.get("class", "?")) != row["class"]:
                 continue
             box = _client_box(c)
             if box is None:
                 continue
             ax, ay, w, h = box
+            if str(c.get("address", "")) == row["address"]:
+                class_rows.append(row)  # the target itself, geometry included
+                continue
             peers.append((ax + w // 2, ay + h // 2))
+            class_rows.append(_window_row(c))
     except Exception:
         peers = []  # unknown peers: no position words, the name still stands
+        class_rows = []
+    if not any(r.get("address") == row["address"] for r in class_rows):
+        class_rows.insert(0, row)  # the target is always in its own group
     row["peers"] = peers
+    # Every visible window of the same class as rows (geometry included): the
+    # spoken question counts the windows sharing its SPEAKABLE name (Task K
+    # item 5 — "la primera de las tres"); the grouping is the caller's, the
+    # geometry is this module's.
+    row["class_rows"] = class_rows
     return row
 
 

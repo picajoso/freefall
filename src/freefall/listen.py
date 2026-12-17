@@ -98,21 +98,34 @@ def strip_wake(text: str, wake: str | None) -> str | None:
 
 
 def half_duplex(chunks: AsyncIterator[tuple[bytes, int]], speaking: Callable[[], bool],
-                tail_s: float = HALF_DUPLEX_TAIL_S, clock: Callable[[], float] = time.monotonic
-                ) -> AsyncIterator[tuple[bytes, int]]:
+                tail_s: float = HALF_DUPLEX_TAIL_S, clock: Callable[[], float] = time.monotonic,
+                tele=None) -> AsyncIterator[tuple[bytes, int]]:
     """Wrap the microphone source: while Freefall speaks and for `tail_s`
     after it ends, chunks are dropped — the VAD never sees them, so the
-    agent's own voice is never transcribed as an order."""
+    agent's own voice is never transcribed as an order. Every drop window
+    is on the record when `tele` is given (`mic_drop` start/end with the
+    dropped duration): a question that was never heard because the mic was
+    dropped mid-answer shows up here."""
 
     async def gated():
         last_spoke: float | None = None
+        drop_start: float | None = None
         async for pcm, rate in chunks:
             now = clock()
-            if speaking():
-                last_spoke = now
+            is_speaking = speaking()
+            if is_speaking or (last_spoke is not None and now - last_spoke < tail_s):
+                if drop_start is None:
+                    drop_start = now
+                    if tele is not None:
+                        tele.event("mic_drop", phase="start", t=round(now, 3))
+                if is_speaking:
+                    last_spoke = now
                 continue
-            if last_spoke is not None and now - last_spoke < tail_s:
-                continue
+            if drop_start is not None:
+                if tele is not None:
+                    tele.event("mic_drop", phase="end", t=round(now, 3),
+                               dropped_ms=int((now - drop_start) * 1000))
+                drop_start = None
             yield pcm, rate
 
     return gated()
@@ -580,7 +593,8 @@ async def run_listen(args, cfg) -> int:
     if early_intent:
         out("early intent: orders may start from a partial, before the user finishes")
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()
-    gated = half_duplex(source, lambda: session.brain.speaking)
+    gated = half_duplex(source, lambda: session.brain.speaking,
+                        tele=getattr(session, "tele", None))
 
     async def run_pipe() -> None:
         try:

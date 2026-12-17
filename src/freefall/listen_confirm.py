@@ -65,10 +65,23 @@ from typing import Callable
 
 from .commands import Command, element_text
 from .safety.gate import ConfirmTarget, Verdict, _base_key, open_confirm_dialog
+from .safety.killcmd import is_kill_reason
 
 # How long the voice answer gets before No is spoken (the desktop dialog has
-# its own 60 s timeout and races the same question).
+# its own 60 s timeout and races the same question). The window opens when
+# the question FINISHED playing (+ the half-duplex tail), never from the
+# moment it was asked: a question queued behind an announcement used to burn
+# its own answer window before it was even heard. The TOTAL from the moment
+# it was asked is capped (max_total_s), so a stuck say_command cannot hold
+# the order hostage.
 CONFIRM_TIMEOUT_S = 20.0
+# The total cap from confirm_asked, however long the question took to play.
+CONFIRM_MAX_TOTAL_S = 40.0
+# The half-duplex tail: the mic stays dropped this long after speech ends,
+# so the user physically cannot answer before question_end + tail. Mirrors
+# listen.HALF_DUPLEX_TAIL_S (listen_confirm must not import listen: it is
+# imported BY listen, so the value is repeated here).
+CONFIRM_TAIL_S = 0.3
 # How often the killswitch is polled while a question is open (Esc x2 -> No).
 _STOP_POLL_S = 0.2
 # Extra words around the decisive yes/no word that are still filler
@@ -82,6 +95,9 @@ _TAIL = {"es": "Di sí o no.", "en": "Say yes or no."}
 _GATE_TAIL = {"es": "Di sí, no, o sí a todas.", "en": "Say yes, no, or yes to all."}
 _NO_SAY = {"es": "Vale, no lo hago.", "en": "OK, I won't."}
 _REASK = {"es": "No te he entendido: ¿sí o no?", "en": "I didn't understand: yes or no?"}
+# The last resort of (Task K item 5): when no geometry can tell two
+# same-named windows apart (a hidden twin), "the other one" does.
+_OTHER = {"es": "la otra", "en": "the other one"}
 _GENERIC_HEAD = {"es": "¿Hago la acción?", "en": "Run the action?"}
 # The denials for a window that must never be a target (item f): the reason
 # replaces the gate's, so the model sees WHY it was denied and does not try
@@ -281,6 +297,64 @@ def _position_for(info: dict, lang: str) -> str:
     return position_phrase(ax + w // 2, ay + h // 2, info.get("peers") or [], lang)
 
 
+# Ordinal counting words for the windows sharing a speakable name (Task K
+# item 5): "la primera de las tres" / "the first of three". A window past
+# ten gets its number spoken (still never a coordinate).
+_ES_ORDINAL = {1: "primera", 2: "segunda", 3: "tercera", 4: "cuarta", 5: "quinta",
+               6: "sexta", 7: "séptima", 8: "octava", 9: "novena", 10: "décima"}
+_ES_COUNT = {2: "dos", 3: "tres", 4: "cuatro", 5: "cinco", 6: "seis",
+             7: "siete", 8: "ocho", 9: "nueve", 10: "diez"}
+_EN_ORDINAL = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth",
+               6: "sixth", 7: "seventh", 8: "eighth", 9: "ninth", 10: "tenth"}
+_EN_COUNT = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+             7: "seven", 8: "eight", 9: "nine", 10: "ten"}
+
+
+def ordinal_phrase(index: int, total: int, lang: str) -> str:
+    """The counting words of the window at `index` (0-based) among `total`
+    windows sharing its speakable name, counted in reading order: "la
+    primera de las tres" / "the first of three". Coordinates never enter
+    the phrase (it is heard, not read)."""
+    lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
+    n = index + 1
+    if lang == "es":
+        word = _ES_ORDINAL.get(n, f"número {n}")
+        count = _ES_COUNT.get(total, str(total))
+        return f"la {word} de las {count}"
+    word = _EN_ORDINAL.get(n, f"number {n}")
+    count = _EN_COUNT.get(total, str(total))
+    return f"the {word} of {count}"
+
+
+def _ordinal_for(info: dict, lang: str) -> str:
+    """The counting words of a window_target row among the windows sharing
+    its SPEAKABLE name (the grouping window_name does: class plus short
+    title — two raw titles that shorten alike are the same name), from the
+    clients geometry window_target resolved. Reading order (top to bottom,
+    left to right) with the address as the tie-break, so stacked windows
+    still get different ordinals. "" when no sibling shares the name: the
+    name alone tells the windows apart and there is nothing to count."""
+    rows = info.get("class_rows") or []
+    if len(rows) < 2:
+        return ""
+    name = window_name(info)
+    group = [r for r in rows if window_name(r) == name]
+    if len(group) < 2:
+        return ""
+
+    def key(row):
+        ax, ay = row.get("at", (0, 0))
+        w, h = row.get("size", (0, 0))
+        return (ay + h // 2, ax + w // 2, str(row.get("address", "")))
+
+    group.sort(key=key)
+    address = str(info.get("address", ""))
+    index = next((i for i, r in enumerate(group) if str(r.get("address", "")) == address), None)
+    if index is None:
+        return ""
+    return ordinal_phrase(index, len(group), lang)
+
+
 def action_kind(cmd: Command) -> str:
     """The kind of action a "sí a todas" approves in bulk: the same key combo
     (`press super+w` on window after window is ONE kind), the same verb +
@@ -306,6 +380,13 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
     if cmd.verb == "ask":
         question = " ".join((cmd.args.get("text") or "").split())
         return f"{question} {_TAIL[lang]}" if question else _TAIL[lang]
+    if is_kill_reason(verdict.reason):
+        # Typed text running a window/process kill (Task K item 3): the
+        # question names it a terminal command, never the command itself
+        # (it is heard, not read) and never a window (there is none yet).
+        head = ("¿Ejecuto un comando que cierra ventanas?" if lang == "es"
+                else "Run a command that closes windows?")
+        return f"{head} {_TAIL[lang]}"
     reason = (verdict.reason or "").lower()
     if any(hint in reason for hint in _CLOSE_HINTS):
         head = ("¿Cierro la ventana o la aplicación?" if lang == "es"
@@ -369,6 +450,7 @@ class VoiceConfirmer:
     def __init__(self, *, brain, feed=None, out: Callable[[str], None] | None = None,
                  lang: str = "es", slot: AnswerSlot | None = None,
                  killswitch=None, timeout_s: float = CONFIRM_TIMEOUT_S,
+                 tail_s: float = CONFIRM_TAIL_S, max_total_s: float = CONFIRM_MAX_TOTAL_S,
                  gate=None, dialog: bool = False, tele=None):
         self.brain = brain
         self.feed = feed
@@ -377,6 +459,10 @@ class VoiceConfirmer:
         self.slot = slot if slot is not None else AnswerSlot()
         self.killswitch = killswitch
         self.timeout_s = timeout_s
+        # The answer window opens when the question FINISHED playing (+ tail);
+        # the total from confirm_asked is capped (max_total_s).
+        self.tail_s = tail_s
+        self.max_total_s = max_total_s
         # The gate: its closes(cmd) is the authoritative "this press closes a
         # window" check (it knows the held modifiers and the machine's binds).
         self.gate = gate
@@ -385,6 +471,13 @@ class VoiceConfirmer:
         self.tele = tele
         # The action kinds approved by "sí a todas" in the CURRENT order.
         self._approved: set[str] = set()
+        # (Task K item 5) The last question spoken and the window it named
+        # (address): the same sentence must never be asked twice in a row
+        # for DIFFERENT windows — the ordinal (or the position words) tell
+        # the same-title windows apart. Kept across reset_order: the speech
+        # is continuous even when the orders are not.
+        self._last_question: str = ""
+        self._last_ident: str = ""
 
     def reset_order(self) -> None:
         """A new order starts (order_loop calls it): the "sí a todas"
@@ -406,14 +499,27 @@ class VoiceConfirmer:
                 pass
         self.out(f"confirm (voice): {text}")
 
-    async def _speak(self, text: str) -> None:
-        """Speak through the brain's say_command (Piper), queued after any
-        speech already running and registered on the brain, so the
-        half-duplex gate drops the microphone while Freefall speaks."""
+    async def _speak(self, text: str, urgent: bool = False) -> None:
+        """Speak through the brain's say_command (Piper), registered on the
+        brain so the half-duplex gate drops the microphone while Freefall
+        speaks. A QUESTION is urgent (Task K item 1): it pre-empts whatever
+        is running or queued — the real session asked its confirmation
+        questions queued behind announcements, heard seconds late, an order
+        lost. The brief announcement of an auto-approved action stays
+        queued: it is an announcement, never a question."""
         cfg = getattr(self.brain, "cfg", None)
         if not getattr(cfg, "say_command", "") or getattr(cfg, "dry_run", False):
             return
-        prev = getattr(self.brain, "_speech", None)
+        if urgent:
+            preempt = getattr(self.brain, "preempt_speech", None)
+            if callable(preempt):
+                try:
+                    preempt()
+                except Exception:
+                    pass
+            prev = None  # never wait for the queue: the question speaks NOW
+        else:
+            prev = getattr(self.brain, "_speech", None)
         task = asyncio.create_task(self.brain._speak(text, prev))
         self.brain._speech = task  # brain.speaking -> half_duplex drops the mic
         try:
@@ -572,7 +678,10 @@ class VoiceConfirmer:
         if self.killswitch is not None and self.killswitch.stopped:
             return False  # Esc x2 already landed: the order is stopping anyway
         kind = action_kind(cmd)
-        closing = self._closing(cmd, verdict)
+        # A typed window/process kill (Task K item 3) targets no window: the
+        # question is the terminal-command one, and neither the window
+        # resolution nor the console guard applies to it.
+        closing = (not is_kill_reason(verdict.reason)) and self._closing(cmd, verdict)
         info = await self._window_info(cmd, target, closing)
 
         # (f) Freefall's own console (or the user's agent console) is never a
@@ -600,17 +709,39 @@ class VoiceConfirmer:
             task.add_done_callback(lambda _t: self._clear_target())
             return True
 
-        question = (window_close_question(lang, info, _position_for(info, lang))
+        # (Task K item 5) The question tells the same-title windows apart:
+        # the ordinal counting the windows sharing its speakable name
+        # ("la segunda de las tres") when there are some, the position
+        # words otherwise. Coordinates are never read.
+        dis = (_ordinal_for(info, lang) or _position_for(info, lang)) if info is not None else ""
+        question = (window_close_question(lang, info, dis)
                     if info is not None else confirm_question(cmd, verdict, lang))
+        # The guarantee: the same sentence is never asked twice in a row for
+        # DIFFERENT windows. An ordinal differs for every window of the
+        # group, so a collision means the twin is hidden and no geometry can
+        # tell them apart: "the other one" does.
+        ident = ""
+        if info is not None:
+            ident = (str(info.get("address") or "")
+                     or f"{info.get('class')}|{info.get('title')}|{info.get('at')}")
+            if question == self._last_question and self._last_ident and ident != self._last_ident:
+                question = window_close_question(lang, info, _OTHER[lang])
+        self._last_question, self._last_ident = question, ident
         self._announce(question)
         self._tele("confirm_asked", line=cmd.as_written, question=question,
                    label=window_name(info) if info is not None else "")
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.timeout_s
+        asked_t = loop.time()
+        # The TOTAL cap from confirm_asked, however long the question takes
+        # to play (a stuck say_command cannot hold the order hostage).
+        hard_deadline = asked_t + self.max_total_s
 
-        # (a) speak the question; half-duplex keeps the mic dropped while it
-        #     plays, so the answer is only ever the user's own voice.
-        asyncio.ensure_future(self._speak(question))
+        # (a) speak the question — URGENT (it pre-empts any queued speech):
+        #     half-duplex keeps the mic dropped while it plays, so the
+        #     answer is only ever the user's own voice. The task is tracked:
+        #     the answer window opens when the question FINISHES playing.
+        speak_task = asyncio.ensure_future(self._speak(question, urgent=True))
+        question_end_t: float | None = None
 
         # (b2) the highlight: the window the question names, in the status
         #     file while the question is open.
@@ -638,13 +769,30 @@ class VoiceConfirmer:
         reasked = False
         try:
             while True:
+                # The answer window opens when the question FINISHED playing
+                # (+ the half-duplex tail, the mic stays dropped then), never
+                # from confirm_asked; the total is capped at hard_deadline.
+                # While the question plays the deadline is the cap: the mic is
+                # dropped, no answer can arrive before the question ends.
+                if question_end_t is None:
+                    deadline = hard_deadline
+                else:
+                    deadline = min(question_end_t + self.tail_s + self.timeout_s,
+                                   hard_deadline)
                 wait_for = [future]
                 if dialog_wait is not None:
                     wait_for.append(dialog_wait)
                 if stop_task is not None:
                     wait_for.append(stop_task)
+                if not speak_task.done():
+                    wait_for.append(speak_task)
                 done, _ = await asyncio.wait(wait_for, timeout=deadline - loop.time(),
                                              return_when=asyncio.FIRST_COMPLETED)
+                if speak_task.done() and question_end_t is None:
+                    # The question finished playing: the answer window opens
+                    # now (20 s from here, capped at hard_deadline).
+                    question_end_t = loop.time()
+                    continue
                 if stop_task is not None and stop_task in done:
                     # (e) Esc x2: No.
                     self._close_dialog(dialog_wait, proc, cleanup)
@@ -675,7 +823,11 @@ class VoiceConfirmer:
                     reasked = True
                     say = _REASK[lang]
                     self._announce(say)
-                    asyncio.ensure_future(self._speak(say))
+                    # The re-asked question is a new spoken prompt: the answer
+                    # window opens when IT finishes playing (the total is still
+                    # capped at hard_deadline from the first question).
+                    speak_task = asyncio.ensure_future(self._speak(say, urgent=True))
+                    question_end_t = None
                     future = self.slot.open()
                     continue
                 if dialog_wait is not None and dialog_wait in done:
@@ -692,7 +844,7 @@ class VoiceConfirmer:
                 say = _NO_SAY[lang]
                 self._announce(say)
                 try:
-                    await asyncio.wait_for(self._speak(say), 5.0)
+                    await asyncio.wait_for(self._speak(say, urgent=True), 5.0)
                 except Exception:
                     pass  # a broken say_command must not block the No
                 return False

@@ -152,6 +152,16 @@ FIND_SNAP_TURNS = 2
 CLARIFY_AFTER_ACTING = ("clarify is only for a misheard word, before acting; "
                         "now look at the screen or try another way")
 
+# Task K item 4 (respect a NO): the planner feedback after the user answered
+# NO (or timed out) to a destructive action. The model is told the effect is
+# dead for this order — no terminal commands, no other shortcut, no menus —
+# and the brain enforces it (a later line of the same effect is denied
+# without asking). {action} is the line the user said no to.
+NO_RETRY_FEEDBACK = ("The user did NOT approve {action}. Do not achieve the "
+                     "same effect another way (no terminal commands, no other "
+                     "shortcut, no menus): stop and say so with done, or ask "
+                     "the user.")
+
 
 @dataclass
 class BrainConfig:
@@ -346,6 +356,12 @@ class Brain:
         # _gate_context): a repeat of an action the user already approved is
         # weighed by the judge, never confirmed or skipped by code.
         self._ask_approvals: list[str] = []
+        # Destructive effect classes the user said NO to (a close bind, a
+        # destructive bind, a close button, or a typed window/process kill)
+        # THIS order (Task K item 4): a later line of the same effect is
+        # denied WITHOUT asking. Close and kill are one effect family — the
+        # real bypass was a denied close bind, then a typed kill command.
+        self._denied_effects: set[str] = set()
         self._seen_clicks: list[tuple[int, int]] = []  # live pixel clicks of earlier turns
         self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
         self._after_reject = False  # the verifier just rejected the model's done
@@ -380,6 +396,7 @@ class Brain:
         # the next screenshot (draw_click_mark). Consumed by the next _turn.
         self._pending_mark: tuple[int, int] | None = None
         self._speech: asyncio.Task | None = None  # the last queued say_command run
+        self._speech_proc: asyncio.subprocess.Process | None = None  # the say_command running NOW (pre-emption kills it)
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -506,6 +523,7 @@ class Brain:
         self.timings.clear()
         self.extra_images.clear()
         self._ask_approvals.clear()
+        self._denied_effects.clear()
         self._seen_clicks.clear()
         self._toggles_pressed.clear()
         self._no_effect.clear()
@@ -722,6 +740,25 @@ class Brain:
         if self._ask_approvals:
             context += "\n" + "\n".join(f"The user already approved: {q}" for q in self._ask_approvals[-3:])
         return context
+
+    def _effect_class(self, cmd: Command) -> str | None:
+        """The destructive effect class of a line (Task K item 4): "close"
+        (a close bind, one of the machine's destructive Hyprland binds, a
+        window's close button) or "kill" (typed text running a window/process
+        kill), else None. The gate's closes() is the single source — it knows
+        the held modifiers and the machine's binds — so a line the gate would
+        confirm as a close/kill has a class here too."""
+        if self.gate is None:
+            return None
+        try:
+            reason = self.gate.closes(cmd)
+        except Exception:
+            return None
+        if not reason:
+            return None
+        from ..safety.killcmd import is_kill_reason
+
+        return "kill" if is_kill_reason(reason) else "close"
 
     async def _dispatch(self, cmd: Command, timing: ActionTiming, frame: Frame, assessment: asyncio.Task | None = None) -> None:
         if self._stopping():
@@ -990,6 +1027,29 @@ class Brain:
             # last expect of a turn wins; it is checked next turn and at done.
             self._turn_expect = cmd.args["text"]
 
+        # (Task K item 4) Respect a NO: the user already said NO to a
+        # destructive effect this order (a close bind, a destructive bind, a
+        # close button, or a typed window/process kill — close and kill are
+        # one effect family: the real bypass was a denied close bind, then a
+        # typed kill command). A later line aiming at the same effect is
+        # DENIED WITHOUT asking, with the feedback: no terminal commands, no
+        # other shortcut, no menus. Checked before the gate so no question is
+        # even asked.
+        if self._denied_effects:
+            effect = self._effect_class(cmd)
+            if effect is not None:
+                if assessment is not None:
+                    assessment.cancel()
+                timing.dispatched_t = self.clock.now()
+                timing.extra["verdict"] = "deny"
+                self.confirmed.append(f"{cmd.as_written} (denied: user did not approve this effect)")
+                self.feedback.append(NO_RETRY_FEEDBACK.format(action=cmd.as_written))
+                self.print(f"  DENIED {cmd.raw}: user did not approve this effect")
+                self._log("denied_effect", line=cmd.raw, effect=effect)
+                self._trouble = True
+                self._finish_timing(timing)
+                return
+
         if assessment is None:
             context = self._gate_context()
             assessment = asyncio.ensure_future(self.gate.assess(cmd, frame, context))
@@ -1021,6 +1081,16 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
+            # (Task K item 4) A confirmation the user answered NO to (or let
+            # time out) on a destructive effect: record the effect class so a
+            # later line of the same effect is denied WITHOUT asking, and tell
+            # the planner the effect is dead for this order.
+            if verdict.reason.endswith("(not confirmed)"):
+                effect = self._effect_class(cmd)
+                if effect is not None:
+                    self._denied_effects.add(effect)
+                    self.feedback.append(NO_RETRY_FEEDBACK.format(action=cmd.as_written))
+                    self._log("user_denied_effect", line=cmd.raw, effect=effect)
             # A denial (a denied confirmation included) means the plan went
             # wrong: the next turn thinks (fast mode).
             self._trouble = True
@@ -2303,18 +2373,58 @@ class Brain:
         self._log("ask", question=question, answer=answer)
 
     async def _speak(self, text: str, prev: asyncio.Task | None) -> None:
-        """Run say_command with the text on stdin, after the previous line."""
+        """Run say_command with the text on stdin, after the previous line.
+
+        Every run is on the record (`speech`: the text truncated to 80
+        chars, when it was queued, when it started after waiting for the
+        previous line, when the process ended, and the two durations): the
+        late confirmation questions of the real session were speech queued
+        behind announcements, and the log now shows exactly that."""
         import shlex
 
+        t_queued = self.clock.now()
         if prev is not None:
             await asyncio.gather(prev, return_exceptions=True)
+        t_start = self.clock.now()
+        t_proc = t_start
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *shlex.split(self.cfg.say_command), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            self._speech_proc = proc
+            t_proc = self.clock.now()
             await proc.communicate(text.encode())
         except Exception as exc:
             self._log("say_failed", error=str(exc)[:200])
+        finally:
+            if proc is not None and self._speech_proc is proc:
+                self._speech_proc = None
+        t_end = self.clock.now()
+        self._log("speech", text=text[:80], queued_t=round(t_queued, 3),
+                  start_t=round(t_start, 3), end_t=round(t_end, 3),
+                  wait_prev_ms=int((t_start - t_queued) * 1000),
+                  proc_ms=int((t_end - t_proc) * 1000))
+
+    def preempt_speech(self) -> None:
+        """Stop whatever say_command is running or queued right now, so an
+        urgent line (a confirmation question) speaks immediately: the real
+        session asked its questions queued behind announcements — a question
+        heard seconds late is an order lost. The running process is killed
+        (Piper stops mid-line) and the queued task is cancelled (a queued
+        line waiting for its predecessor dies with the whole chain: gather
+        cancels its children). A task mid-spawn is the narrow race left:
+        the process it spawns may finish the line, never the queue."""
+        proc = self._speech_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        task = self._speech
+        if task is not None and not task.done():
+            task.cancel()
+        self._log("speech_preempted")
 
     async def _clarify(self, cmd: Command) -> None:
         """A free-text question to the user (spell a misheard word). Only
@@ -2716,8 +2826,14 @@ class Brain:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
         if self._speech is not None:
             # Let the last spoken lines finish (bounded) before the run ends.
+            # A pre-empted line (a confirmation question killed the queue)
+            # is CANCELLED, not spoken: waiting for it must not break the
+            # run — but a cancellation of the run itself still propagates.
             try:
                 await asyncio.wait_for(asyncio.shield(self._speech), 30)
+            except asyncio.CancelledError:
+                if self._speech is not None and not self._speech.cancelled():
+                    raise
             except Exception:
                 pass
         result.timings = self.timings

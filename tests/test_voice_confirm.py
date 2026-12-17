@@ -404,7 +404,12 @@ def test_the_answer_is_consumed_and_never_starts_an_order(tmp_path):
 
     code = asyncio.run(main())
     assert code == 0
-    assert lines == ["order: cierra firefox"]  # the answer never started an order
+    # ff/listen-robust logs every heard event ("heard order: ...", "heard
+    # correction: ..."); this check is about orders, so only the lines that
+    # start with "order:" are compared — and none may carry the answer text.
+    order_lines = [ln for ln in lines if ln.startswith("order:")]
+    assert order_lines == ["order: cierra firefox"]  # the answer never started an order
+    assert not any("sí" in ln for ln in order_lines)  # the answer text is in no order line
     assert len(session.provider.calls) == 1  # the model ran once
     # the answer was consumed: it is not in the transcript as a correction;
     # the utterance heard with NO question open still is

@@ -2675,12 +2675,17 @@ async def _focused_identity() -> dict | None:
 
 
 async def _agent_console_focused() -> bool:
-    """Linux/Hyprland: whether the focused window's process tree runs an AI
-    agent or agent multiplexer (displays_linux.is_agent_console), so keys
-    typed into it would reach the agent as user messages instead of a shell.
-    False wherever it cannot be known (not Linux, hyprctl failed, no pid,
-    /proc unreadable): the agent-console guard must never hold typing on a
-    guess."""
+    """Linux/Hyprland: whether the focused window is a TERMINAL whose process
+    tree runs an AI agent or agent multiplexer (displays_linux.is_agent_console),
+    so keys typed into it would reach the agent as user messages instead of a
+    shell. Only a terminal window can be the user's agent console: a browser
+    window can hold the same protected process names (Chromium spawns the
+    Claude-in-Chrome native messaging host as a child named claude) while the
+    keys typed into it reach the page, never an agent. False wherever it cannot
+    be known (not Linux, hyprctl failed, no pid, class is not a terminal, /proc
+    unreadable): the agent-console guard must never hold typing on a guess.
+    The class gate also guards the prompt note in _focus_state: the verifier is
+    told a window "runs an AI agent" only when that window is a terminal."""
     if not sys.platform.startswith("linux"):
         return False
     from ..capture.displays_linux import focused_identity, is_agent_console
@@ -2691,7 +2696,12 @@ async def _agent_console_focused() -> bool:
         except Exception:
             return False  # focus unknown: never block on a guess
         pid = int(ident.get("pid", 0) or 0) if ident else 0
-        return pid > 0 and is_agent_console(pid)
+        if pid <= 0:
+            return False
+        cls = str(ident.get("class", "") or "").lower()
+        if not any(c in cls for c in _AGENT_CONSOLE_TERMINALS):
+            return False  # not a terminal: typed keys never reach an agent
+        return is_agent_console(pid)
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(check), 1.0)
@@ -2743,6 +2753,16 @@ def _focus_class(focus: str) -> str:
 
 
 _TERMINALS = ("foot", "alacritty", "kitty", "ghostty", "wezterm")
+
+# The window classes (lowercase substrings) that can BE the user's agent
+# console: terminals, plus herdr — the user's multiplexer window (class
+# org.omarchy.herdr) runs Claude Code, so _agent_console_focused must keep
+# holding typing there. herdr stays OUT of _TERMINALS on purpose: that tuple
+# feeds _wrong_focus ("the focused window is a terminal and the task is not
+# about a terminal"), and a task that names the agent console itself ("habla
+# con herdr") must be able to type there — with herdr in _TERMINALS that very
+# task would be held as "the task is not about a terminal".
+_AGENT_CONSOLE_TERMINALS = _TERMINALS + ("herdr",)
 
 
 def _mentions_terminal(task: str) -> bool:

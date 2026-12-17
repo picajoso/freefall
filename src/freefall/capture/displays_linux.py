@@ -238,6 +238,10 @@ def _running_in(pid: int, children: dict[int, list[int]], names: dict[int, str],
 # model typed mkdir into the foot terminal where herdr and Claude Code run,
 # and Claude received it as a chat message). A window whose process tree
 # contains one of these is protected — Freefall opens a NEW terminal instead.
+# The one exception is a browser's native-messaging host (Chromium spawns
+# Claude-in-Chrome as a child: claude --chrome-native-host): is_agent_console
+# reads the candidate's cmdline and skips it — the browser is not the user's
+# console (brain/loop.py's window-class gate keeps browsers out too).
 PROTECTED_PROGRAMS = {"claude", "herdr", "opencode", "codex", "hermes", "aider"}
 
 # is_agent_console's walk limits. A terminal's tree is shallow (window ->
@@ -247,15 +251,40 @@ _AGENT_CONSOLE_DEPTH = 8
 _AGENT_CONSOLE_PROCS = 200
 
 
+def _native_messaging_host(pid: int) -> bool:
+    """Whether the process was launched as a browser native-messaging host.
+    The live bug: Chromium spawns the Claude-in-Chrome host as a child
+    (claude --chrome-native-host), so a BROWSER window's tree held a name
+    from PROTECTED_PROGRAMS and the agent-console guard held every type and
+    Enter while the browser was focused — the model could never type a URL.
+    The host is not the user's agent console: keys typed into the browser
+    reach the page, never the agent. Reads /proc/<pid>/cmdline only for
+    candidates already named in PROTECTED_PROGRAMS (cheap); an argument
+    after argv[0] carrying "native-host"/"native-messaging" marks the host
+    (argv[0] is a path the distro chose, not what the process was asked to
+    do). An unreadable cmdline answers False — the caller then keeps the
+    candidate as before; the window-class gate in brain/loop already keeps
+    browsers out, so this can never unhold one."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return False
+    argv = [a for a in raw.decode(errors="replace").split("\x00") if a]
+    return any("native-host" in arg or "native-messaging" in arg for arg in argv[1:])
+
+
 def is_agent_console(pid: int) -> bool:
     """Whether the process of a window (the "pid" of hyprctl clients /
     activewindow) has an AI agent or agent multiplexer among its DESCENDANTS:
     the window is then the user's agent console and typing into it reaches
     the agent, not a shell. Only descendants count — the window process
     itself (foot, alacritty, ...) is the terminal; the agent runs inside it.
-    Reuses _process_tree() (the same /proc walk window_list's "running prog"
-    uses); any read error answers False, because the guard must never hold
-    typing just because /proc could not be read."""
+    A protected name that is a browser's native-messaging host
+    (_native_messaging_host) does not count. Reuses _process_tree() (the
+    same /proc walk window_list's "running prog" uses); any read error
+    answers False, because the guard must never hold typing just because
+    /proc could not be read."""
     if pid <= 0:
         return False
     try:
@@ -271,7 +300,8 @@ def is_agent_console(pid: int) -> bool:
                 seen += 1
                 if seen > _AGENT_CONSOLE_PROCS:
                     return False  # too big a tree: stop looking, never block
-                if names.get(child) in PROTECTED_PROGRAMS:
+                if names.get(child) in PROTECTED_PROGRAMS \
+                        and not _native_messaging_host(child):
                     return True
                 nxt.append(child)
         if not nxt:

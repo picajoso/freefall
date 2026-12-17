@@ -1,13 +1,16 @@
 """The agent-console guard: never type into the terminal where the user's
 own AI agent runs (the live failure: the model typed mkdir into the foot
 terminal where herdr and Claude Code run, and Claude got it as a chat
-message).
+message), and never mistake a browser for it (the follow-up live failure:
+Chromium spawns the Claude-in-Chrome native messaging host — a child named
+claude — so the guard held every type and Enter while the browser was
+focused, and the model could never type a URL).
 
 No real desktop anywhere: the /proc tree is faked (listdir/open) for
 is_agent_console, and the loop tests monkeypatch loop._focused_window /
-loop._agent_console_focused like test_brain.py does with the other focus
-helpers (tests/conftest.py already neutralizes the helper for every other
-test)."""
+loop._agent_console_focused / displays_linux.focused_identity like
+test_brain.py does with the other focus helpers (tests/conftest.py already
+neutralizes the helpers for every other test)."""
 from __future__ import annotations
 
 import asyncio
@@ -68,12 +71,16 @@ def make(script, decider=None, **cfg):
 # ------------------------------------------------------------- is_agent_console
 
 _STAT_RE = re.compile(r"^/proc/(\d+)/stat$")
+_CMDLINE_RE = re.compile(r"^/proc/(\d+)/cmdline$")
 
 
 def _fake_proc(monkeypatch, tree):
-    """Serve /proc from {pid: (comm, ppid)} to _process_tree: the listdir of
-    /proc and the open of /proc/<pid>/stat. Any other path raises OSError, so
-    the code under test can only see the fake tree."""
+    """Serve /proc from {pid: (comm, ppid[, argv])} to _process_tree and the
+    native-messaging cmdline check: the listdir of /proc, the open of
+    /proc/<pid>/stat and the open of /proc/<pid>/cmdline. An entry without
+    argv serves a plain "[comm]" launch; argv None is an unreadable cmdline.
+    Any other path raises OSError, so the code under test can only see the
+    fake tree."""
     def fake_listdir(path):
         if path == "/proc":
             return sorted(str(pid) for pid in tree)
@@ -81,15 +88,26 @@ def _fake_proc(monkeypatch, tree):
 
     def fake_open(file, mode="r", *args, **kwargs):
         m = _STAT_RE.match(file) if isinstance(file, str) else None
-        if not m:
-            raise OSError(2, "no such file or directory", file)
-        pid = int(m.group(1))
-        if pid not in tree:
-            raise OSError(2, "no such file or directory", file)
-        name, ppid = tree[pid]
-        # The real stat's comm is parenthesized and may hold spaces; ppid is
-        # the field after the state, which is all _process_tree parses.
-        return io.BytesIO(f"{pid} ({name}) S {ppid} 0\n".encode())
+        if m:
+            pid = int(m.group(1))
+            if pid not in tree:
+                raise OSError(2, "no such file or directory", file)
+            name, ppid = tree[pid][0], tree[pid][1]
+            # The real stat's comm is parenthesized and may hold spaces; ppid
+            # is the field after the state, which is all _process_tree parses.
+            return io.BytesIO(f"{pid} ({name}) S {ppid} 0\n".encode())
+        m = _CMDLINE_RE.match(file) if isinstance(file, str) else None
+        if m:
+            pid = int(m.group(1))
+            if pid not in tree:
+                raise OSError(2, "no such file or directory", file)
+            entry = tree[pid]
+            argv = entry[2] if len(entry) > 2 else [entry[0]]
+            if argv is None:
+                raise OSError(13, "permission denied", file)
+            # The real cmdline is the argv NUL-separated, with a trailing NUL.
+            return io.BytesIO("\x00".join(argv).encode() + b"\x00")
+        raise OSError(2, "no such file or directory", file)
 
     monkeypatch.setattr(displays_linux.os, "listdir", fake_listdir)
     monkeypatch.setattr(builtins, "open", fake_open)
@@ -165,6 +183,42 @@ def test_agent_console_stops_at_the_process_cap(monkeypatch):
     assert displays_linux.is_agent_console(100) is False
 
 
+def test_agent_console_ignores_a_browser_native_messaging_host(monkeypatch):
+    # The live bug's tree: chromium (the window's pid) -> claude
+    # --chrome-native-host. The protected name is the browser's
+    # native-messaging host, not the user's agent console: keys typed into
+    # the browser reach the page, never the agent. Any native-host /
+    # native-messaging argument after argv[0] marks the host.
+    _fake_proc(monkeypatch, {
+        100: ("chromium", 1),
+        101: ("claude", 100, ["/usr/lib/claude-code/claude", "--chrome-native-host"]),
+    })
+    assert displays_linux.is_agent_console(100) is False
+    _fake_proc(monkeypatch, {
+        100: ("chromium", 1),
+        101: ("claude", 100, ["/usr/bin/claude", "--native-messaging-host"]),
+    })
+    assert displays_linux.is_agent_console(100) is False
+
+
+def test_agent_console_native_host_is_an_argument_not_a_path(monkeypatch):
+    # Only the arguments after argv[0] are read: a protected program merely
+    # installed under a native-host path still is the user's console.
+    _fake_proc(monkeypatch, {
+        100: ("foot", 1),
+        101: ("claude", 100, ["/usr/lib/native-host/bin/claude"]),
+    })
+    assert displays_linux.is_agent_console(100) is True
+
+
+def test_agent_console_unreadable_cmdline_still_counts(monkeypatch):
+    # A protected name whose cmdline cannot be read keeps the old behaviour
+    # (counts): the window-class gate in brain/loop already protects browsers,
+    # so this can never unhold one.
+    _fake_proc(monkeypatch, {100: ("foot", 1), 101: ("claude", 100, None)})
+    assert displays_linux.is_agent_console(100) is True
+
+
 # ------------------------------------------------------------- the loop guard
 
 def _patch_focus(monkeypatch, focus, agent):
@@ -232,6 +286,84 @@ def test_a_dry_run_never_holds_on_the_agent_console(monkeypatch):
     assert any(e.kind == "unicode" for e in backend.posted)
 
 
+def _patch_identity(monkeypatch, cls, focus):
+    """End-to-end focus sources for the REAL _agent_console_focused: the
+    focused-window string, the focused identity (class + pid) it reads, and
+    loop.sys as linux. The /proc tree the real is_agent_console walks is faked
+    with _fake_proc; the conftest stub of loop._agent_console_focused is
+    replaced with the real helper captured at import time."""
+    monkeypatch.setattr(loop, "_agent_console_focused", _REAL_AGENT_CONSOLE_FOCUSED)
+    monkeypatch.setattr(loop, "sys", SimpleNamespace(platform="linux"))
+
+    async def focused():
+        return focus
+
+    monkeypatch.setattr(loop, "_focused_window", focused)
+    monkeypatch.setattr(displays_linux, "focused_identity",
+                        lambda: {"pid": 100, "class": cls})
+
+
+def test_typing_in_a_browser_is_not_held_by_a_real_agent_in_its_tree(monkeypatch):
+    # The live bug held every type and Enter while Chromium was focused: the
+    # browser's tree can hold a protected name (Chromium spawns the
+    # Claude-in-Chrome native messaging host as a child named claude), but a
+    # browser is not a terminal — typed keys reach the page, never an agent.
+    # Even a real claude descendant does not make a chromium window the
+    # user's console: the class gate stops the false positive first.
+    _patch_identity(monkeypatch, "chromium", 'chromium "Nueva pestaña"')
+    _fake_proc(monkeypatch, {100: ("chromium", 1), 101: ("claude", 100)})
+    brain, _, backend, _ = make('type "https://example.com"\npress return\n',
+                                max_turns=1, dry_run=False)
+    events = []
+    brain._log = lambda type_, **fields: events.append(type_)
+    asyncio.run(brain.run("Escribe una URL en el navegador"))
+    assert any(e.kind == "unicode" for e in backend.posted)
+    assert any(e.kind == "key_down" and e.key == "return" for e in backend.posted)
+    assert "agent_console" not in events
+    assert not any("(held: the focused window runs an AI agent)" in c for c in brain.confirmed)
+
+
+def test_typing_in_a_browser_with_the_claude_host_is_not_held(monkeypatch):
+    # The live bug, end to end: Chromium focused with the Claude-in-Chrome
+    # native-messaging host in its tree (claude --chrome-native-host). The
+    # browser is not a terminal and the host is not the user's console, so
+    # the URL is typed.
+    _patch_identity(monkeypatch, "chromium", 'chromium "Nueva pestaña"')
+    _fake_proc(monkeypatch, {
+        100: ("chromium", 1),
+        101: ("claude", 100, ["/usr/lib/claude-code/claude", "--chrome-native-host"]),
+    })
+    brain, _, backend, _ = make('type "https://example.com"\npress return\n',
+                                max_turns=1, dry_run=False)
+    events = []
+    brain._log = lambda type_, **fields: events.append(type_)
+    asyncio.run(brain.run("Escribe una URL en el navegador"))
+    assert any(e.kind == "unicode" for e in backend.posted)
+    assert any(e.kind == "key_down" and e.key == "return" for e in backend.posted)
+    assert "agent_console" not in events
+
+
+def test_the_users_terminal_consoles_are_still_held(monkeypatch):
+    # Regression for the live failure the guard exists for: foot -> zsh ->
+    # herdr -> claude, and the herdr window itself (class org.omarchy.herdr)
+    # running claude. Both are terminals running an agent: typing is held.
+    for cls, tree in (
+        ("foot", {100: ("foot", 1), 101: ("zsh", 100),
+                  102: ("herdr", 101), 103: ("claude", 102)}),
+        ("org.omarchy.herdr", {100: ("herdr", 1), 101: ("claude", 100)}),
+    ):
+        _patch_identity(monkeypatch, cls, f'{cls} "zsh"')
+        _fake_proc(monkeypatch, tree)
+        brain, _, backend, _ = make('type "mkdir /tmp/x"\n', max_turns=1, dry_run=False)
+        events = []
+        brain._log = lambda type_, **fields: events.append(type_)
+        asyncio.run(brain.run("Abre una terminal y ejecuta ls"))
+        assert not any(e.kind == "unicode" for e in backend.posted), cls
+        assert any("NOT run" in f and "never type into it" in f
+                   for f in brain.feedback), cls
+        assert "agent_console" in events, cls
+
+
 # ------------------------------------------------- the helper's own wiring
 
 def test_agent_console_focused_uses_the_focused_window_pid(monkeypatch):
@@ -270,6 +402,27 @@ def test_agent_console_focused_is_false_when_it_cannot_know(monkeypatch):
     assert asyncio.run(_REAL_AGENT_CONSOLE_FOCUSED()) is False
 
 
+def test_agent_console_focused_needs_a_terminal_window(monkeypatch):
+    # Only terminal windows can be the user's agent console: the class gate
+    # answers False before the process tree is even consulted, so a browser
+    # window (whose tree can hold a protected name — Chromium spawns the
+    # Claude-in-Chrome native messaging host as a child named claude) is never
+    # held. The herdr window (class org.omarchy.herdr) counts as a terminal —
+    # it runs the agent — and a foot window counts like any terminal.
+    monkeypatch.setattr(loop, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(displays_linux, "is_agent_console", lambda pid: True)
+
+    def ident(cls):
+        return lambda: {"pid": 100, "class": cls}
+
+    monkeypatch.setattr(displays_linux, "focused_identity", ident("chromium"))
+    assert asyncio.run(_REAL_AGENT_CONSOLE_FOCUSED()) is False
+    monkeypatch.setattr(displays_linux, "focused_identity", ident("foot"))
+    assert asyncio.run(_REAL_AGENT_CONSOLE_FOCUSED()) is True
+    monkeypatch.setattr(displays_linux, "focused_identity", ident("org.omarchy.herdr"))
+    assert asyncio.run(_REAL_AGENT_CONSOLE_FOCUSED()) is True
+
+
 def test_mentions_agent_console_whole_words_only():
     from freefall.brain.loop import _mentions_agent_console
 
@@ -295,6 +448,18 @@ def test_the_verifier_is_told_when_the_focus_runs_an_agent(monkeypatch):
 
 def test_no_agent_note_for_a_plain_terminal(monkeypatch):
     _patch_focus(monkeypatch, 'foot "zsh"', agent=False)
+    brain, _, backend, decider = make(['done "ok"\n'], max_turns=1, dry_run=False)
+    asyncio.run(brain.run("test"))
+    assert any("Focused window now" in call["text"] for call in decider.calls)
+    assert not any(AGENT_NOTE in call["text"] for call in decider.calls)
+
+
+def test_the_verifier_note_needs_a_terminal_window(monkeypatch):
+    # _focus_state feeds the same helper into the prompt: a chromium window
+    # with a real claude child gets no "this terminal runs an AI agent" note
+    # (its keys reach the page, not an agent); the focus is still reported.
+    _patch_identity(monkeypatch, "chromium", 'chromium "Nueva pestaña"')
+    _fake_proc(monkeypatch, {100: ("chromium", 1), 101: ("claude", 100)})
     brain, _, backend, decider = make(['done "ok"\n'], max_turns=1, dry_run=False)
     asyncio.run(brain.run("test"))
     assert any("Focused window now" in call["text"] for call in decider.calls)

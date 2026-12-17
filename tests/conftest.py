@@ -54,6 +54,13 @@ def _no_real_hyprland_focus(monkeypatch):
 
     monkeypatch.setattr(loop, "_agent_console_focused", not_an_agent_console)
 
+    async def not_own_console(*a):
+        return False  # Freefall's own console is never seen: the own-console
+                      # guard never holds on the real desktop
+
+    monkeypatch.setattr(loop, "_own_console_focused", not_own_console)
+    monkeypatch.setattr(loop, "_own_console_at", not_own_console)
+
     async def no_dialog_at(*a):
         return None  # Freefall dialogs unknown: the click guard never blocks
     monkeypatch.setattr(loop, "_freefall_dialog_at", no_dialog_at)

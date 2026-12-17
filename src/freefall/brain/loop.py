@@ -111,6 +111,16 @@ FREEFALL_DIALOG_CLICK = (
     "that window is Freefall's own question to the user: never click it; wait for the user's answer"
 )
 
+# The own-console guard (live only, Linux): the terminal this Freefall process
+# itself runs in — its process is an ANCESTOR of ours (displays_linux.
+# is_own_console). Keys pressed there reach Freefall's own shell and can end
+# the session (the live failure: the model clicked the terminal running
+# `freefall listen` and pressed ctrl+c in it). Held for every type, press and
+# pointer action that lands in it — while it has the focus or the point.
+OWN_CONSOLE = (
+    "that window is Freefall's own console: never type or press keys there"
+)
+
 # The burst cap of a think turn in fast mode: the "at most 6" the planner
 # prompt has always said, now enforced in code. A fast turn may chain up to
 # BrainConfig.fast_burst_max lines instead (one capture at the end of the
@@ -821,6 +831,24 @@ class Brain:
                     self._note_stuck(timing.turn)
                     self._finish_timing(timing)
                     return
+                if await _own_console_at(int(round(gx)), int(round(gy))):
+                    # The point lands on Freefall's own console (the live
+                    # failure: the model clicked the terminal running
+                    # `freefall listen`): the click would focus it and the
+                    # keys that follow would reach Freefall's own shell.
+                    if assessment is not None:
+                        assessment.cancel()
+                    timing.dispatched_t = self.clock.now()
+                    timing.extra["verdict"] = "deny"
+                    self.confirmed.append(
+                        f"{cmd.as_written} (held: Freefall's own console under the point)")
+                    self.feedback.append(f"{cmd.as_written} NOT run: {OWN_CONSOLE}")
+                    self.print(f"  HELD {cmd.raw}: Freefall's own console under the point")
+                    self._log("own_console_click", line=cmd.raw)
+                    self._trouble = True
+                    self._note_stuck(timing.turn)
+                    self._finish_timing(timing)
+                    return
         if not self.cfg.dry_run and not self.cfg.guide and cmd.verb in MUTATING:
             # Repeat cap (DeskDive's RepeatGuard): the Nth identical mutating
             # action in a row is held whatever the screen did, because the
@@ -894,6 +922,26 @@ class Brain:
                     self._note_stuck(timing.turn)
                     self._finish_timing(timing)
                     return
+        if not self.cfg.dry_run and (cmd.verb == "type" or cmd.verb == "press") \
+                and await _own_console_focused():
+            # Freefall's own console (the terminal this very process runs in,
+            # its process an ancestor of ours): ANY key pressed there — the
+            # live failure: ctrl+c in the terminal running freefall-listen —
+            # reaches Freefall's own shell and can end the session. Held for
+            # every key, typing included, with no mention exemption: no task
+            # justifies killing Freefall.
+            if assessment is not None:
+                assessment.cancel()
+            timing.dispatched_t = self.clock.now()
+            timing.extra["verdict"] = "deny"
+            self.confirmed.append(f"{cmd.as_written} (held: Freefall's own console has the focus)")
+            self.feedback.append(f"{cmd.as_written} NOT run: {OWN_CONSOLE}")
+            self.print(f"  HELD {cmd.raw}: Freefall's own console has the focus")
+            self._log("own_console", line=cmd.raw)
+            self._trouble = True
+            self._note_stuck(timing.turn)
+            self._finish_timing(timing)
+            return
         if not self.cfg.dry_run and _types_or_submits(cmd):
             focus = await _focused_window()
             if focus is not None and not focus:
@@ -3071,6 +3119,61 @@ async def _agent_console_focused() -> bool:
         if not any(c in cls for c in _AGENT_CONSOLE_TERMINALS):
             return False  # not a terminal: typed keys never reach an agent
         return is_agent_console(pid)
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(check), 1.0)
+    except Exception:
+        return False
+
+
+async def _own_console_focused() -> bool:
+    """Linux/Hyprland: whether the focused window IS the terminal this
+    Freefall process runs in (its process is an ancestor of ours —
+    displays_linux.is_own_console): keys pressed there reach Freefall's own
+    shell and can end the session. No class gate — the process ancestry is
+    exact, unlike the name-based agent detection. False wherever it cannot be
+    known (not Linux, hyprctl failed, no pid, /proc unreadable): the guard
+    never holds typing on a guess."""
+    if not sys.platform.startswith("linux"):
+        return False
+    from ..capture.displays_linux import focused_identity, is_own_console
+
+    def check():
+        try:
+            ident = focused_identity()
+        except Exception:
+            return False  # focus unknown: never block on a guess
+        pid = int(ident.get("pid", 0) or 0) if ident else 0
+        if pid <= 0:
+            return False
+        return is_own_console(pid)
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(check), 1.0)
+    except Exception:
+        return False
+
+
+async def _own_console_at(gx: int, gy: int) -> bool:
+    """Linux/Hyprland: whether the window covering the global point (gx, gy)
+    IS Freefall's own console (its process is an ancestor of ours): a pointer
+    action landing there presses keys in Freefall's own shell — the live
+    failure was a click plus ctrl+c in the terminal running freefall-listen.
+    False wherever it cannot be known (not Linux, hyprctl failed, no window
+    at the point, no pid, /proc unreadable): never holds on a guess."""
+    if not sys.platform.startswith("linux"):
+        return False
+    from ..capture.displays_linux import is_own_console, window_at
+
+    def check():
+        try:
+            win = window_at(gx, gy)
+        except Exception:
+            return False  # unknown window: never block on a guess
+        pid = int(win.get("pid", 0) or 0) if win else 0
+        if pid <= 0:
+            return False
+        return is_own_console(pid)
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(check), 1.0)

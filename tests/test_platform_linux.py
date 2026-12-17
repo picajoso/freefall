@@ -71,6 +71,8 @@ def test_linux_prompt_says_linux_and_ctrl(monkeypatch):
     # The Windows delete-semantics sentence, in the Linux prompt too.
     assert "Delete removes the next character, backspace the previous one." in text
     assert "alt+tab is NOT reliable" in text
+    # "open X" once: launching a second window is never the answer.
+    assert '"open X" means bring X up ONCE' in text
     assert "cmd" not in text and "Mac" not in text and "macOS" not in text
 
 
@@ -82,6 +84,7 @@ def test_linux_prompt_is_selected_only_on_linux(monkeypatch):
     monkeypatch.setattr(sys, "platform", "darwin")
     mac = _platform_prompt()
     assert "macOS" in mac and "Linux" not in mac
+    assert '"open X" means bring X up ONCE' not in mac  # the rule is Linux-only
 
 
 def test_build_context_reports_px_on_linux_and_pt_on_mac(monkeypatch):

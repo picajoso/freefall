@@ -65,17 +65,18 @@ def test_the_bulk_answer_approves_the_later_confirmations_of_the_same_kind():
         first = await asyncio.wait_for(task, 5)
         # the same bind on the next window: ONE kind, no second question
         second = await asyncio.wait_for(confirmer(CLOSE_CMD, close_verdict(CLOSE_CMD)), 5)
-        # the auto-approved action is announced briefly (a background task)
-        await wait_until(lambda: any(s.startswith("Cierro «") for s in brain.spoken),
+        # the auto-approved action is announced briefly (a background task):
+        # the RIGHT thing named (Task O item 3) — super+w is a WINDOW
+        await wait_until(lambda: any(s.startswith("Cierro la ventana «") for s in brain.spoken),
                          "the auto-approved action was never announced")
         return first, second
 
     assert asyncio.run(main()) == (True, True)
     # announced briefly by voice, never asked: the slot never reopened
     assert not slot.pending
-    assert any(s.startswith("Cierro «DuckDuckGo") for s in brain.spoken)
+    assert any(s.startswith("Cierro la ventana «DuckDuckGo") for s in brain.spoken)
     # the auto-approved action is still named in the highlight
-    assert any(u.get("say", "").startswith("Cierro «") for u in feed.updates)
+    assert any(u.get("say", "").startswith("Cierro la ventana «") for u in feed.updates)
     kinds = [e for e in events if e[0] == "confirm_auto"]
     assert len(kinds) == 1
     assert kinds[0][1]["kind"].startswith("press:")  # super+w: one kind

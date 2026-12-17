@@ -99,6 +99,10 @@ _STOP_POLL_S = 0.2
 # Extra words around the decisive yes/no word that are still filler
 # ("sí, ciérrala" = yes; "no, la otra" = no + a correction).
 MAX_FILLER = 3
+# (Task O item 6) the model's `ask` text is capped to this many words FOR
+# SPEECH (cut at the first "(" as well): the spoken question stays short,
+# the bar shows the full text.
+ASK_SPEAK_WORDS = 15
 
 # The tail of an `ask` line: the model's own question, yes/no only.
 _TAIL = {"es": "Di sí o no.", "en": "Say yes or no."}
@@ -407,7 +411,8 @@ def _position_shared(info: dict, pos: str, lang: str) -> bool:
     return False
 
 
-def close_question(info: dict, lang: str, hint: bool = True, dis: str = "") -> str:
+def close_question(info: dict, lang: str, hint: bool = True, dis: str = "",
+                   want: str | None = None) -> str:
     """The SHORT spoken question naming the window a close action acts on
     (evidence item 3: the old question took ~7 s to speak; target <= ~2.5 s,
     ~12 words). Position relative to the screen is the primary
@@ -416,8 +421,16 @@ def close_question(info: dict, lang: str, hint: bool = True, dis: str = "") -> s
     does not tell the windows apart; the ordinal counting same-named windows
     is the last resort. `dis` forces a disambiguator ("la otra"); `hint`
     adds the "sí a todas" tail, which the confirmer says only the FIRST time
-    in the session. Coordinates are never read."""
+    in the session. Coordinates are never read.
+
+    `want` (Task O item 3) names the RIGHT thing: a tab close (ctrl+w /
+    ctrl+F4) is "la pestaña «title»" — the focused window's title IS the
+    active tab, so the title is the disambiguator, never the window's
+    position; a window close (super+w / super+q) is "la ventana …"."""
     lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
+    is_tab = want == "tab"
+    noun_es = "pestaña" if is_tab else "ventana"
+    noun_en = "tab" if is_tab else "window"
     label = app_label(str(info.get("class", "")), lang)
     screen = info.get("screen")
     ax, ay = info.get("at", (0, 0))
@@ -426,7 +439,7 @@ def close_question(info: dict, lang: str, hint: bool = True, dis: str = "") -> s
     tail = ""
     if dis:
         tail = f", {dis}"
-    elif pos and not _position_shared(info, pos, lang):
+    elif pos and not is_tab and not _position_shared(info, pos, lang):
         tail = f" {pos}"  # position alone tells it apart: no title, no ordinal
     else:
         title = spoken_title(info)
@@ -437,10 +450,10 @@ def close_question(info: dict, lang: str, hint: bool = True, dis: str = "") -> s
             if ordinal:
                 tail = f", {ordinal}"
     if lang == "es":
-        head = f"¿Cierro la ventana de {label}" if label else "¿Cierro la ventana"
+        head = f"¿Cierro la {noun_es} de {label}" if label else f"¿Cierro la {noun_es}"
         q = f"{head}{tail}?"
         return f"{q} {_GATE_TAIL['es']}" if hint else q
-    head = f"Close the {label} window" if label else "Close the window"
+    head = f"Close the {label} {noun_en}" if label else f"Close the {noun_en}"
     q = f"{head}{tail}?"
     return f"{q} {_GATE_TAIL['en']}" if hint else q
 
@@ -545,6 +558,79 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es", hint: boo
         head = (f"¿Toco {target}?" if lang == "es" else f"Touch {target}?") if target \
             else _GENERIC_HEAD[lang]
     return f"{head} {_GATE_TAIL[lang]}" if hint else head
+
+
+# ------------------------------------------------- the order is the approval
+# (Task O item 2) An order is its own approval: when the RUNNING order
+# explicitly asks for the action the gate wants to confirm, the question is
+# skipped and the action is only announced. The action KIND a press closes
+# (evidence item 2: the user ordered closing a TAB, the gate asked to confirm
+# ctrl+w): ctrl+w / ctrl+F4 close the focused window's active TAB, super+w /
+# super+q close the WINDOW. Typed kills are never auto-approved.
+_TAB_CLOSE_KEYS = {frozenset({"control", "w"}), frozenset({"control", "f4"})}
+_WINDOW_CLOSE_KEYS = {frozenset({"cmd", "w"}), frozenset({"cmd", "q"})}
+# The close-verb family of the order text: the infinitive "cerrar" (cerr-)
+# and its conjugated forms "cierra/cierres/cierre" (cierr-), plus quit/salir
+# and the English close. Matched by stem so "quiero que CIERRES" counts.
+_ORDER_CLOSE_STEMS = ("cierr", "cerr", "quit", "salir")
+_ORDER_CLOSE_EXACT = {"close"}
+# The noun that must accompany the verb, per action kind (folded: accents
+# and case stripped, so "pestaña" reads "pestana").
+_TAB_NOUNS = {"tab", "tabs", "pestana", "pestanas"}
+_WINDOW_NOUNS = {"ventana", "ventanas", "window", "windows", "app", "apps",
+                 "aplicacion", "aplicaciones"}
+
+
+def press_target_kind(cmd: Command, gate=None) -> str | None:
+    """The kind of action a close press performs: "tab" for ctrl+w / ctrl+F4
+    (the focused window's title is the active tab), "window" for super+w /
+    super+q, None for anything else (a typed kill, another combo). Keys held
+    at confirm time count too, exactly as the gate's closes() unions them."""
+    if cmd.verb != "press":
+        return None
+    keys = {_base_key(k) for k in cmd.args["keys"]}
+    if gate is not None:
+        try:
+            keys |= {_base_key(k) for k in gate.held - {"mouse"}}
+        except Exception:
+            pass
+    fs = frozenset(keys)
+    if fs in _TAB_CLOSE_KEYS:
+        return "tab"
+    if fs in _WINDOW_CLOSE_KEYS:
+        return "window"
+    return None
+
+
+def order_requests(order: str, want: str | None) -> bool:
+    """True when the RUNNING order explicitly asks for the action kind `want`
+    (Task O item 2): it carries a close verb (cierra/cerrar/quit/salir/close)
+    AND the noun matching the kind — a tab word for a tab close, a
+    window/app word for a window close. `want` None (not a tab/window press)
+    is never auto-approved. A destructive action the order did NOT ask for
+    still confirms."""
+    if want not in ("tab", "window"):
+        return False
+    tokens = _fold_tokens(order)
+    if not tokens:
+        return False
+    if not any(t.startswith(_ORDER_CLOSE_STEMS) or t in _ORDER_CLOSE_EXACT
+               for t in tokens):
+        return False
+    nouns = _TAB_NOUNS if want == "tab" else _WINDOW_NOUNS
+    return any(t in nouns for t in tokens)
+
+
+def _speech_ask(text: str, lang: str) -> str:
+    """The model's `ask` text as spoken (Task O item 6): cut at the first "("
+    and capped at ASK_SPEAK_WORDS words. The bar shows the full text."""
+    body = " ".join((text or "").split())
+    if "(" in body:
+        body = body.split("(", 1)[0].strip()
+    words = body.split()
+    if len(words) > ASK_SPEAK_WORDS:
+        words = words[:ASK_SPEAK_WORDS]
+    return " ".join(words)
 
 
 class AnswerSlot:
@@ -825,17 +911,23 @@ class VoiceConfirmer:
         except Exception:
             pass
 
-    def _brief(self, lang: str, info: dict | None) -> str:
-        """The brief announcement of an auto-approved action ("sí a todas"):
-        "Cierro «DuckDuckGo»" — the window is still named, without asking."""
+    def _brief(self, lang: str, info: dict | None, want: str | None = None) -> str:
+        """The brief announcement of an auto-approved action ("sí a toutes",
+        Task O item 2): "Cierro la pestaña «DuckDuckGo»" — the window is
+        still named (and the RIGHT thing named, item 3: a tab close says
+        pestaña, a window close ventana), without asking."""
+        is_tab = want == "tab"
+        noun_es = "pestaña" if is_tab else "ventana"
+        noun_en = "tab" if is_tab else "window"
         if info is not None:
             title = short_title(str(info.get("title", "")))
             if title:
-                return f"Cierro «{title}»" if lang == "es" else f"Closing «{title}»"
+                return (f"Cierro la {noun_es} «{title}»" if lang == "es"
+                        else f"Closing the {noun_en} «{title}»")
             app = prettify_class(str(info.get("class", "")))
             if lang == "es":
-                return f"Cierro la ventana de {app}" if app else "Cierro."
-            return f"Closing the {app} window" if app else "Closing."
+                return f"Cierro la {noun_es} de {app}" if app else "Cierro."
+            return f"Closing the {app} {noun_en}" if app else "Closing."
         return "Cierro." if lang == "es" else "Closing."
 
     # ------------------------------------------------------------ the flow
@@ -850,6 +942,12 @@ class VoiceConfirmer:
         # resolution nor the console guard applies to it.
         closing = (not is_kill_reason(verdict.reason)) and self._closing(cmd, verdict)
         info = await self._window_info(cmd, target, closing)
+        # (Task O items 2-3) the kind of thing this close acts on: a TAB
+        # (ctrl+w / ctrl+F4) or a WINDOW (super+w / super+q). None for
+        # anything else (a typed kill, another combo): never auto-approved,
+        # never renamed.
+        want = press_target_kind(cmd, self.gate)
+        order = str(getattr(self.brain, "task", "") or "")
 
         # (f) Freefall's own console (or the user's agent console) is never a
         #     target: denied WITHOUT asking, the reason replaces the gate's
@@ -863,11 +961,26 @@ class VoiceConfirmer:
                 self.out(f"confirm: {cmd.raw} refused: {why}")
                 return False
 
+        # (Task O item 2) AN ORDER IS ITS OWN APPROVAL: when the running
+        # order explicitly asks for this action (a close verb + the noun
+        # matching the press's kind — the user ordered closing the TAB and
+        # the line is ctrl+w), the confirmation is SKIPPED and the action is
+        # only ANNOUNCED in the status bar — no spoken question. A
+        # destructive action the order did NOT ask for still confirms.
+        if closing and want is not None and order_requests(order, want):
+            brief = self._brief(lang, info, want)
+            self._set_target(info, say=brief)
+            self.out(f"confirm (order approval): {cmd.raw} — {brief}")
+            self._tele("confirm_auto", line=cmd.as_written, kind=kind,
+                       label=window_name(info) if info is not None else "",
+                       reason="order approval")
+            return True
+
         # (4) "Sí a todas" was heard for this action kind in this order: the
         #     action runs without asking — announced briefly by voice with
         #     the highlight, which clears when the announcement ends.
         if kind in self._approved:
-            brief = self._brief(lang, info)
+            brief = self._brief(lang, info, want)
             self._set_target(info, say=brief)
             self.out(f"confirm (auto, approved by 'sí a todas'): {cmd.raw} — {brief}")
             self._tele("confirm_auto", line=cmd.as_written, kind=kind,
@@ -886,7 +999,7 @@ class VoiceConfirmer:
         # The question BODY (no tail) is what gets compared and remembered:
         # the tail differs between the first and the later questions, and a
         # collision must be caught regardless of it.
-        question = (close_question(info, lang, hint=False) if info is not None
+        question = (close_question(info, lang, hint=False, want=want) if info is not None
                     else confirm_question(cmd, verdict, lang, hint=False))
         # The guarantee: the same sentence is never asked twice in a row for
         # DIFFERENT windows. An ordinal differs for every window of the
@@ -897,7 +1010,7 @@ class VoiceConfirmer:
             ident = (str(info.get("address") or "")
                      or f"{info.get('class')}|{info.get('title')}|{info.get('at')}")
             if question == self._last_question and self._last_ident and ident != self._last_ident:
-                question = close_question(info, lang, hint=False, dis=_OTHER[lang])
+                question = close_question(info, lang, hint=False, dis=_OTHER[lang], want=want)
         self._last_question, self._last_ident = question, ident
         # The bulk-answer tail rides gate confirmations only (ask lines and
         # typed window/process kills carry their own plain yes/no tail).
@@ -905,6 +1018,13 @@ class VoiceConfirmer:
                                     and not is_kill_reason(verdict.reason))
         if hint and gate:
             question = f"{question} {_GATE_TAIL[lang]}"
+        # (Task O item 6) a spoken `ask` question is TRIMMED: cut at the
+        # first "(" and capped at ASK_SPEAK_WORDS words. The bar (and the
+        # log) still show the FULL text above; only the spoken form trims.
+        spoken = question
+        if cmd.verb == "ask":
+            spoken = _speech_ask(cmd.args.get("text") or "", lang)
+            spoken = f"{spoken} {_TAIL[lang]}" if spoken else _TAIL[lang]
         # The bar's answer prompt: what the user may say while the question
         # is open. The bulk answer is offered exactly when it works (the gate
         # confirmations), whether or not the voice tail names it.
@@ -929,7 +1049,7 @@ class VoiceConfirmer:
         #     it OFF (headphones) the user may answer even mid-question. The
         #     task is tracked: the answer WINDOW opens when the question
         #     FINISHES playing (+ the tail), capped at hard_deadline.
-        speak_task = asyncio.ensure_future(self._speak(question, urgent=True))
+        speak_task = asyncio.ensure_future(self._speak(spoken, urgent=True))
         question_end_t: float | None = None
 
         # (b2) the highlight: the window the question names, in the status

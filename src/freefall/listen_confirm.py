@@ -35,9 +35,12 @@ desktop_confirm), which for every confirmation:
      means the voice question only): `dialog=True` (config
      listen_confirm_dialog / CLI --confirm-dialog) opens it again, FIRST
      answer wins (voice or click), the other channel is cancelled;
-  d. takes the NEXT final utterance as the answer (order_loop feeds it
-     through the pending-question slot before any other handling — it is NOT
-     an order, NOT a correction, NOT a rule); yes/no words are folded
+  d. takes the NEXT final utterance as the answer — the slot opens
+     IMMEDIATELY at confirm_asked, so an answer heard while the question is
+     still being spoken counts (the user reads it in the bar, and on
+     headphones the mic stays open); order_loop feeds it through the
+     pending-question slot before any other handling — it is NOT an order,
+     NOT a correction, NOT a rule; yes/no words are folded
      (accent- and punctuation-insensitive, a few filler words tolerated),
      an answer that RE-STATES the pending action (the running order comes
      back, or a close verb + the target's name) is a YES,
@@ -46,8 +49,9 @@ desktop_confirm), which for every confirmation:
      (each then announced briefly by voice with the highlight, no waiting;
      order_loop resets at the next order), an unclear answer is re-asked
      once, then counts as No;
-  e. times out after 20 s with a spoken "Vale, no lo hago." / "OK, I won't.",
-     and Esc x2 (the killswitch) is an immediate No;
+  e. times out 30 s after the question finished playing (hard cap 60 s from
+     confirm_asked) with a spoken "Vale, no lo hago." / "OK, I won't.", and
+     Esc x2 (the killswitch) is an immediate No;
   f. NEVER targets Freefall's own console: a window whose process is an
      ancestor of this Freefall process (or runs the user's AI agent) is
      denied without asking, with model feedback and a print line;
@@ -72,16 +76,19 @@ from .commands import Command, element_text
 from .safety.gate import ConfirmTarget, Verdict, _base_key, open_confirm_dialog
 from .safety.killcmd import is_kill_reason
 
-# How long the voice answer gets before No is spoken (the desktop dialog has
-# its own 60 s timeout and races the same question). The window opens when
-# the question FINISHED playing (+ the half-duplex tail), never from the
-# moment it was asked: a question queued behind an announcement used to burn
-# its own answer window before it was even heard. The TOTAL from the moment
-# it was asked is capped (max_total_s), so a stuck say_command cannot hold
-# the order hostage.
-CONFIRM_TIMEOUT_S = 20.0
+# How long the voice answer gets AFTER the question finished playing before
+# No is spoken (the desktop dialog has its own 60 s timeout and races the
+# same question). The answer SLOT opens IMMEDIATELY at confirm_asked — an
+# answer heard while the question is still being spoken counts (the user
+# reads it in the bar; on headphones the mic stays open) — but the WINDOW
+# is counted from when the question FINISHED playing (+ the half-duplex
+# tail), never from the moment it was asked: a question queued behind an
+# announcement used to burn its own answer window before it was even heard.
+# The TOTAL from the moment it was asked is capped (max_total_s), so a stuck
+# say_command cannot hold the order hostage.
+CONFIRM_TIMEOUT_S = 30.0
 # The total cap from confirm_asked, however long the question took to play.
-CONFIRM_MAX_TOTAL_S = 40.0
+CONFIRM_MAX_TOTAL_S = 60.0
 # The half-duplex tail: the mic stays dropped this long after speech ends,
 # so the user physically cannot answer before question_end + tail. Mirrors
 # listen.HALF_DUPLEX_TAIL_S (listen_confirm must not import listen: it is
@@ -98,6 +105,12 @@ _TAIL = {"es": "Di sí o no.", "en": "Say yes or no."}
 # The tail of every GATE question: the "all" answer is documented here, the
 # first time, so "sí a todas" is discoverable by voice.
 _GATE_TAIL = {"es": "Di sí, no, o sí a todas.", "en": "Say yes, no, or yes to all."}
+# The status file's `prompt` while a question is open: what the bar asks the
+# user to say. The bulk answer rides the GATE confirmations only (the same
+# gate the "sí a todas" tail rides): an `ask` line or a typed window/process
+# kill has no bulk answer, so it is plain yes/no. Bounded to PROMPT_MAX.
+_PROMPT = {"es": "sí / no", "en": "yes / no"}
+_PROMPT_ALL = {"es": "sí / no / sí a todas", "en": "yes / no / yes to all"}
 _NO_SAY = {"es": "Vale, no lo hago.", "en": "OK, I won't."}
 _REASK = {"es": "No te he entendido: ¿sí o no?", "en": "I didn't understand: yes or no?"}
 # The last resort of (Task K item 5): when no geometry can tell two
@@ -629,12 +642,16 @@ class VoiceConfirmer:
     def _lang(self) -> str:
         return "es" if (self.lang or "es").strip().lower().startswith("es") else "en"
 
-    def _announce(self, text: str) -> None:
-        """Status phase "confirming" with the question as `say`, plus the
-        session log line."""
+    def _announce(self, text: str, prompt: str | None = None) -> None:
+        """Status phase "confirming" with the question as `say` and the
+        answer prompt (what the bar asks the user to say) while the question
+        is open, plus the session log line."""
         if self.feed is not None:
             try:
-                self.feed.update(phase="confirming", say=text)
+                fields = {"phase": "confirming", "say": text}
+                if prompt is not None:
+                    fields["prompt"] = prompt
+                self.feed.update(**fields)
             except Exception:
                 pass
         self.out(f"confirm (voice): {text}")
@@ -790,6 +807,16 @@ class VoiceConfirmer:
         except Exception:
             pass
 
+    def _clear_prompt(self) -> None:
+        """The answer prompt is gone: the question is answered or the session
+        gave up on it (the contract: key absent or null)."""
+        if self.feed is None:
+            return
+        try:
+            self.feed.update(prompt=None)
+        except Exception:
+            pass
+
     def _tele(self, type_: str, **fields) -> None:
         if self.tele is None:
             return
@@ -878,7 +905,10 @@ class VoiceConfirmer:
                                     and not is_kill_reason(verdict.reason))
         if hint and gate:
             question = f"{question} {_GATE_TAIL[lang]}"
-        self._announce(question)
+        # The bar's answer prompt: what the user may say while the question
+        # is open. The bulk answer is offered exactly when it works (the gate
+        # confirmations), whether or not the voice tail names it.
+        self._announce(question, prompt=(_PROMPT_ALL if gate else _PROMPT)[lang])
         self._tele("confirm_asked", line=cmd.as_written, question=question,
                    label=window_name(info) if info is not None else "")
         loop = asyncio.get_running_loop()
@@ -887,10 +917,18 @@ class VoiceConfirmer:
         # to play (a stuck say_command cannot hold the order hostage).
         hard_deadline = asked_t + self.max_total_s
 
-        # (a) speak the question — URGENT (it pre-empts any queued speech):
-        #     half-duplex keeps the mic dropped while it plays, so the
-        #     answer is only ever the user's own voice. The task is tracked:
-        #     the answer window opens when the question FINISHES playing.
+        # (d) the voice answer slot opens IMMEDIATELY at confirm_asked —
+        #     before the question starts playing and before the dialog is
+        #     opened: an answer heard while the question is still being
+        #     spoken counts (the user reads it in the bar; with the
+        #     half-duplex policy OFF on headphones the mic stays open).
+        future = self.slot.open()
+
+        # (a) speak the question — URGENT (it pre-empts any queued speech).
+        #     With half-duplex ON the mic stays dropped while it plays; with
+        #     it OFF (headphones) the user may answer even mid-question. The
+        #     task is tracked: the answer WINDOW opens when the question
+        #     FINISHES playing (+ the tail), capped at hard_deadline.
         speak_task = asyncio.ensure_future(self._speak(question, urgent=True))
         question_end_t: float | None = None
 
@@ -911,20 +949,20 @@ class VoiceConfirmer:
             except Exception:
                 proc = dialog_wait = None
 
-        # (d) the voice answer: the next final order_loop feeds the slot is
-        #     consumed as the answer, before any other handling.
-        future = self.slot.open()
         stop_task = None
         if self.killswitch is not None:
             stop_task = asyncio.ensure_future(self._wait_stop())
         reasked = False
         try:
             while True:
-                # The answer window opens when the question FINISHED playing
-                # (+ the half-duplex tail, the mic stays dropped then), never
-                # from confirm_asked; the total is capped at hard_deadline.
-                # While the question plays the deadline is the cap: the mic is
-                # dropped, no answer can arrive before the question ends.
+                # The answer WINDOW is counted from when the question
+                # FINISHED playing (+ the half-duplex tail, the mic stays
+                # dropped then), never from confirm_asked; the total is
+                # capped at hard_deadline. The SLOT is open from
+                # confirm_asked: while the question plays the deadline is
+                # the cap, and an answer that arrives then (the user reads
+                # the bar; on headphones the mic stays open) is consumed as
+                # the answer.
                 if question_end_t is None:
                     deadline = hard_deadline
                 else:
@@ -941,7 +979,7 @@ class VoiceConfirmer:
                                              return_when=asyncio.FIRST_COMPLETED)
                 if speak_task.done() and question_end_t is None:
                     # The question finished playing: the answer window opens
-                    # now (20 s from here, capped at hard_deadline).
+                    # now (timeout_s from here, capped at hard_deadline).
                     question_end_t = loop.time()
                     continue
                 if stop_task is not None and stop_task in done:
@@ -1010,10 +1048,12 @@ class VoiceConfirmer:
             if stop_task is not None:
                 stop_task.cancel()
             self.slot.close()
-            # The highlight is cleared as soon as the question is answered
-            # (or the session gave up on it): the contract keeps `target`
-            # only while the action is really waiting.
+            # The highlight and the answer prompt are cleared as soon as the
+            # question is answered (or the session gave up on it): the
+            # contract keeps `target` and `prompt` only while the question is
+            # really open.
             self._clear_target()
+            self._clear_prompt()
 
 
 def _dialog_available() -> bool:
@@ -1025,7 +1065,8 @@ def _dialog_available() -> bool:
             and shutil.which("zenity") is not None)
 
 
-def install_voice_confirm(session, feed, out, lang: str, dialog: bool = False) -> AnswerSlot:
+def install_voice_confirm(session, feed, out, lang: str, dialog: bool = False,
+                          timeout_s: float = CONFIRM_TIMEOUT_S) -> AnswerSlot:
     """Swap the gate's confirmer for the voice one and hand back the
     pending-question slot order_loop must feed. The gate is the ask path too
     (brain._ask goes through gate.confirm), so one install covers every
@@ -1034,14 +1075,18 @@ def install_voice_confirm(session, feed, out, lang: str, dialog: bool = False) -
 
     `dialog` re-enables the desktop dialog racing the voice question (OFF by
     default: hands-free is the voice question only; config
-    listen_confirm_dialog / CLI --confirm-dialog). The gate itself travels
-    along so the confirmer can ask it which presses close a window, and the
-    session's telemetry logs every question and answer."""
+    listen_confirm_dialog / CLI --confirm-dialog). `timeout_s` is how long
+    the answer gets AFTER the question finished playing (config
+    listen_answer_timeout_s; the slot itself opens at confirm_asked). The
+    gate itself travels along so the confirmer can ask it which presses
+    close a window, and the session's telemetry logs every question and
+    answer."""
     slot = AnswerSlot()
     session.gate.confirm = VoiceConfirmer(brain=session.brain, feed=feed, out=out,
                                           lang=lang, slot=slot,
                                           killswitch=getattr(session, "killswitch", None),
                                           gate=session.gate, dialog=dialog,
+                                          timeout_s=timeout_s,
                                           tele=getattr(session, "tele", None))
     return slot
 

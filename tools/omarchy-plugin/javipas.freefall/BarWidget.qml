@@ -41,6 +41,20 @@ BarWidget {
   readonly property var status: source.status
   readonly property string phase: source.phase
 
+  // The bar's character budget: the button elides barText() to this width so
+  // the bar stays a bar. A confirming question's answer prompt shares it —
+  // the question is the part that gives way, the short prompt is always
+  // fully visible.
+  readonly property int barBudget: 60
+
+  // The answer hint speaks the SESSION's language, not the Omarchy UI
+  // language: the prompt words it prefixes come from the status file's `lang`
+  // (the session), so the hint must match them or the bar mixes languages
+  // (system English + session Spanish showed «— respond: sí / no»). This one
+  // string is deliberately off the Omarchy catalog; everything else stays on
+  // it. Freefall's sessions are es or en, so two strings cover it.
+  readonly property var respondHint: ({ es: "— responde: ", en: "— say: " })
+
   // Stale when the writer stopped refreshing (a crash without a clean exit),
   // or the file is missing, unreadable, or not the shape of the contract.
   readonly property bool stale: source.stale
@@ -95,6 +109,15 @@ BarWidget {
     if (root.phase === "hearing") text = s.partial
     else if (root.phase === "thinking" || root.phase === "acting") text = s.task
     else if (root.phase === "speaking") text = s.say
+    else if (root.phase === "confirming" && s.prompt !== "") {
+      // A question is open and the file says what to answer: the question,
+      // elided to leave room, plus the hint in the SESSION's language
+      // («— responde: sí / no»). The prompt is short and always fully
+      // visible; the question is what gives way.
+      var hint = root.respondHint[s.lang === "es" ? "es" : "en"] + s.prompt
+      var room = root.barBudget - hint.length - 1  // the space between them
+      return root.elide(s.say, Math.max(room, 8)) + " " + hint
+    }
     if (text === "") text = root.phaseName()
     return text
   }
@@ -117,9 +140,9 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    // Glyph plus label, elided to ~60 chars so the bar stays a bar; the pair
-    // is markup-neutralized because the button owns the label's format.
-    text: root.neutralize(root.glyph + " " + root.elide(root.barText(), 60))
+    // Glyph plus label, elided to the bar budget so the bar stays a bar; the
+    // pair is markup-neutralized because the button owns the label's format.
+    text: root.neutralize(root.glyph + " " + root.elide(root.barText(), root.barBudget))
     active: root.phase === "confirming"
     dimmed: root.phase === "stopped"
     tooltipText: root.tooltipText()
@@ -155,6 +178,7 @@ BarWidget {
       { label: strings.t("popup.task"), value: s.task },
       { label: strings.t("popup.action"), value: s.action },
       { label: strings.t("popup.say"), value: s.say },
+      { label: strings.t("popup.prompt"), value: s.prompt },
       { label: strings.t("popup.result"), value: root.resultText() },
       { label: strings.t("popup.lang"), value: s.lang }
     ]

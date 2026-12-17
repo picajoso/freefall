@@ -20,7 +20,11 @@ another until Ctrl+C or SIGTERM ends the session.
     re-arms the switch and keeps listening.
   - half-duplex: while Freefall speaks (a say_command process is alive) mic
     chunks are dropped, plus a short tail, so Piper's voice is never
-    transcribed as an order.
+    transcribed as an order — UNLESS the policy says the mic stays open:
+    "auto" (the default) keeps it open when the default PipeWire sink is a
+    headset (the user wears headphones: no echo, and an answer heard while
+    the question is still being spoken counts), "on"/"off" force it
+    (resolve_half_duplex, config listen_half_duplex, CLI --half-duplex).
   - confirmations (closing a window, the gate's always-ask, the model's
     `ask "...?"`) are asked BY VOICE (src/freefall/listen_confirm.py): the
     next final utterance is consumed as the answer, never run as an order or
@@ -49,8 +53,11 @@ live for the session only.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import signal
+import subprocess
 import time
 import unicodedata
 from collections import deque
@@ -63,6 +70,10 @@ from .status import result_word
 
 STOP_WORDS = frozenset({"para", "stop", "detente", "cancela", "basta", "cancel"})
 HALF_DUPLEX_TAIL_S = 0.3  # keep dropping this long after speech ends
+# The half-duplex policy of a listen session (config listen_half_duplex, CLI
+# --half-duplex): "auto" decides from the default audio sink, "on"/"off"
+# force the policy. See resolve_half_duplex below.
+HALF_DUPLEX_MODES = ("auto", "on", "off")
 # An utterance heard while the agent works and the decider's `new_request`
 # question rates a NEW, different request with p >= NEW_REQUEST_P: the task
 # is interrupted (like a stop word) and the words run as the next order.
@@ -133,6 +144,100 @@ def half_duplex(chunks: AsyncIterator[tuple[bytes, int]], speaking: Callable[[],
             yield pcm, rate
 
     return gated()
+
+
+# ------------------------------------------------------- the half-duplex policy
+# The 5th real session (.session-5.jsonl): the user wears Bluetooth
+# headphones (Sony WH-1000XM4). Opening the mic (pw-record) switches the
+# headset to the HFP profile and grows the playback latency (~3 s measured
+# with the mic open vs ~0.5 s closed), and half-duplex DROPS the mic while
+# Freefall speaks — so the answer window closed before the user even heard
+# the question. With HEADPHONES there is no echo, so dropping the mic is
+# pointless: the policy keeps it OPEN on a headset sink and an answer heard
+# while the question is still being spoken counts (the user reads it in the
+# bar). On speakers the echo is real and the gate stays.
+
+# PipeWire device.form-factor values that mean the user wears the device.
+_HEADSET_FORM_FACTORS = frozenset({"headset", "headphone", "hands-free"})
+# A Bluetooth sink whose node.name starts with this IS the headset itself
+# (the WH-1000XM4's sink: bluez_output.94_DB_56_F7_68_B0.1).
+_BLUEZ_SINK_PREFIX = "bluez_output"
+
+
+def _default_runner(cmd: list[str], timeout: float = 5.0) -> str:
+    """The command's stdout — the default `runner` of the sink inspection.
+    Tests inject their own runner; nothing here is ever run against a live
+    microphone (the inspection only reads node properties)."""
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} exited {proc.returncode}")
+    return proc.stdout
+
+
+def _sink_props(text: str) -> dict[str, str]:
+    """The properties of a `wpctl inspect` document: the human-readable
+    `key = "value"` lines wireplumber prints today, or the JSON form (a props
+    table or a list of {key, value} objects) other versions emit."""
+    props: dict[str, str] = {}
+    if text.lstrip().startswith("{"):
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return props
+        raw = doc.get("props", doc) if isinstance(doc, dict) else {}
+        if isinstance(raw, dict):
+            items = list(raw.items())
+        elif isinstance(raw, list):
+            items = [(str(i.get("key")), i.get("value")) for i in raw if isinstance(i, dict)]
+        else:
+            items = []
+        for key, value in items:
+            if isinstance(key, str):
+                props[key] = "" if value is None else str(value)
+        return props
+    for match in re.finditer(r'^\s*\*?\s*([\w.\-]+)\s*=\s*"(.*)"\s*$', text, re.MULTILINE):
+        props[match.group(1)] = match.group(2)
+    return props
+
+
+def default_sink_is_headset(runner=_default_runner) -> bool:
+    """Whether the default PipeWire sink is a headset/headphones the user
+    wears (Task M): a Bluetooth sink (node.name starts with "bluez_output")
+    or a device whose form-factor is headset/headphone/hands-free. False
+    when the sink cannot be read — the caller then keeps the microphone
+    dropped (half-duplex ON), the safe default against echo."""
+    try:
+        text = runner(["wpctl", "inspect", "@DEFAULT_AUDIO_SINK@"])
+    except Exception:
+        return False
+    props = _sink_props(text)
+    if props.get("node.name", "").startswith(_BLUEZ_SINK_PREFIX):
+        return True
+    return props.get("device.form-factor", "") in _HEADSET_FORM_FACTORS
+
+
+def resolve_half_duplex(mode: str = "auto", runner=_default_runner) -> bool:
+    """The session's half-duplex decision: True = the microphone is dropped
+    while Freefall speaks (its own voice is never an order), False = it stays
+    open. "on"/"off" force the policy; "auto" (the default, anything unknown
+    reads as it) keeps it OPEN on a headset sink and ON everywhere else — and
+    ON on any inspection failure."""
+    mode = (mode or "auto").strip().lower()
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    return not default_sink_is_headset(runner)
+
+
+def mic_gate(source, speaking: Callable[[], bool], mic_open: bool, tele=None):
+    """The microphone source the pipeline sees: half-duplex ON drops the
+    chunks while Freefall speaks (and for the tail, so the agent's own voice
+    is never transcribed); OFF — headphones, no echo — every chunk passes,
+    including the ones that arrive while the question is being spoken."""
+    if not mic_open:
+        return source
+    return half_duplex(source, speaking, tele=tele)
 
 
 async def _process_order(session, text: str, from_partial: bool, feed, out) -> str:
@@ -552,23 +657,44 @@ async def run_listen(args, cfg) -> int:
     # desktop dialog is OFF by default here: hands-free means the voice
     # question only (--confirm-dialog or listen_confirm_dialog = true turn
     # the dialog back on, racing the voice answer).
-    from .listen_confirm import install_voice_confirm
+    from .listen_confirm import CONFIRM_TIMEOUT_S, install_voice_confirm
     confirm_dialog = (bool(getattr(cfg, "listen_confirm_dialog", False))
                       or bool(getattr(args, "confirm_dialog", False)))
-    slot = install_voice_confirm(session, feed, out, lang, dialog=confirm_dialog)
+    # The answer window AFTER the question finished playing (config
+    # listen_answer_timeout_s); a non-positive config reads as the default.
+    answer_timeout = float(getattr(cfg, "listen_answer_timeout_s", 0.0) or 0.0)
+    if answer_timeout <= 0:
+        answer_timeout = CONFIRM_TIMEOUT_S
+    slot = install_voice_confirm(session, feed, out, lang, dialog=confirm_dialog,
+                                 timeout_s=answer_timeout)
     stt = make_stt(cfg.stt, cfg, language=lang)
     out(f"listen: mic open, lang={lang}" + (f", wake={wake!r}" if wake else "") + f" | status: {feed.path}")
     out("Esc x2 stops the current order; Ctrl+C ends the session")
     if lang == "es":
         out("Confirmaciones por voz: Freefall pregunta «¿...? Di sí, no, o sí a todas.» y responde "
-            "tu por voz; 20 s sin respuesta es un NO"
+            "tu por voz; 30 s sin respuesta tras la pregunta es un NO"
             + (" (también hay diálogo del escritorio)" if confirm_dialog else ""))
     else:
         out("Voice confirmations: Freefall asks «...? Say yes, no, or yes to all.» and you answer "
-            "by voice; no answer in 20 s is a NO"
+            "by voice; no answer 30 s after the question is a NO"
             + (" (the desktop dialog is shown too)" if confirm_dialog else ""))
     out('Voice rules (session-only): "a partir de ahora, cuando diga X, Y" / '
         '"from now on, when I say X, Y"; "qué reglas hay" lists, "olvida las reglas" clears')
+
+    # Half-duplex policy (Task M): read the default sink ONCE at startup.
+    # "auto" keeps the mic OPEN when the default sink is a headset (the user
+    # wears headphones: no echo, and an answer heard while the question is
+    # still being spoken counts); ON elsewhere and on any inspection failure.
+    # --half-duplex / listen_half_duplex force the policy for the session.
+    half_mode = str(getattr(args, "half_duplex", "")
+                    or getattr(cfg, "listen_half_duplex", "") or "auto")
+    mic_open = not resolve_half_duplex(half_mode)
+    if lang == "es":
+        out("micro siempre abierto (auriculares)" if mic_open
+            else "micro silenciado mientras hablo (altavoces)")
+    else:
+        out("mic always open (headphones)" if mic_open
+            else "mic muted while I speak (speakers)")
 
     orders: asyncio.Queue = asyncio.Queue()
     # Standing voice rules: session-only (nothing is persisted). The snap
@@ -626,8 +752,8 @@ async def run_listen(args, cfg) -> int:
     if early_intent:
         out("early intent: orders may start from a partial, before the user finishes")
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()
-    gated = half_duplex(source, lambda: session.brain.speaking,
-                        tele=getattr(session, "tele", None))
+    gated = mic_gate(source, lambda: session.brain.speaking, mic_open,
+                     tele=getattr(session, "tele", None))
 
     async def run_pipe() -> None:
         try:

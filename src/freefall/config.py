@@ -197,6 +197,21 @@ class Config:
     # while the agent works). The listen CLI flag --confirm-dialog turns it
     # back on per session. `run` is unaffected: it keeps its own dialogs.
     listen_confirm_dialog: bool = False
+    # Hands-free mode (freefall listen): the half-duplex policy — whether the
+    # microphone is dropped while Freefall speaks (so its own voice is never
+    # transcribed as an order). "auto" (default): OFF when the default
+    # PipeWire sink is a headset/headphones (the user wears them; with
+    # headphones there is no echo, the mic can stay open and an answer heard
+    # while the question is still being spoken counts), ON elsewhere; a sink
+    # that cannot be read keeps it ON (the safe default). "on"/"off" force
+    # the policy. The listen CLI flag --half-duplex overrides it per session.
+    listen_half_duplex: str = "auto"
+    # Hands-free mode (freefall listen): how long the voice answer to a
+    # confirmation gets AFTER the question finished playing (the answer slot
+    # itself opens at confirm_asked — an answer heard while the question is
+    # still being spoken counts). The hard cap from confirm_asked lives in
+    # listen_confirm (CONFIRM_MAX_TOTAL_S).
+    listen_answer_timeout_s: float = 30.0
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

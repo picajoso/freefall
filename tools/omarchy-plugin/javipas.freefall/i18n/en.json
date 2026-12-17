@@ -11,6 +11,7 @@
   "popup.task": "Task",
   "popup.action": "Action",
   "popup.say": "Said",
+  "popup.prompt": "Respond",
   "popup.result": "Result",
   "popup.lang": "Language",
   "result.done": "Done",

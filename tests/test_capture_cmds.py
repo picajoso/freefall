@@ -76,8 +76,9 @@ def _fake_popen(monkeypatch, holder):
     the MP4 file behind, which is what record() checks before reporting."""
 
     class FakeProc:
-        def __init__(self, argv):
+        def __init__(self, argv, **kwargs):
             self.argv = argv
+            self.kwargs = kwargs
             self.signals = []
             holder.append(self)
 
@@ -287,6 +288,9 @@ def test_record_runs_gpu_screen_recorder_with_the_omarchy_flags(tmp_path, monkey
     assert argv == ["/usr/bin/gpu-screen-recorder", "-w", "DP-1", "-s", "1920x1080",
                     "-k", "auto", "-f", "60", "-fm", "cfr", "-fallback-cpu-encoding", "yes",
                     "-o", res.path]  # monitor capture, no audio: the omarchy flags
+    # The recorder is chatty: its pipes go to DEVNULL instead of flooding
+    # Freefall's log.
+    assert procs[0].kwargs == {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
     assert len(slept) == 30  # 3 s waited in 0.1 s ticks before the SIGINT
     assert procs[0].signals == [signal.SIGINT]  # the signal the recorder saves on
     assert res.path.startswith(str(tmp_path / "Videos" / "Freefall" / "rec-"))
@@ -356,6 +360,57 @@ def test_monitor_target_raises_when_hyprctl_cannot_answer():
 
     with pytest.raises(capture_tools.CaptureError, match="hyprctl failed: bad request"):
         capture_tools.monitor_target(_frame(), runner=run_bad)
+
+
+def test_a_hung_tool_becomes_capture_error_never_a_crash(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def hung(argv, *, input=None, timeout=None, capture=True):
+        raise subprocess.TimeoutExpired(argv, timeout or 0)
+
+    # A hung grim is a failed snap ...
+    with pytest.raises(capture_tools.CaptureError, match="grim hung"):
+        capture_tools.snap(_frame(), None, runner=hung)
+    # ... and so is a hung hyprctl inside record's monitor lookup: the brain
+    # turns CaptureError into feedback, so a hung tool can never crash the run.
+    with pytest.raises(capture_tools.CaptureError, match="hyprctl hung"):
+        capture_tools.monitor_target(_frame(), runner=hung)
+    # wl-copy is best-effort by design (the saved file is the result): a hang
+    # there degrades to "no clipboard" instead of failing the whole snap.
+    def hung_after_grim(argv, *, input=None, timeout=None, capture=True):
+        if argv[0] == "grim":
+            Path(argv[-1]).write_bytes(PNG)
+            return _Proc()
+        assert argv[0] == "wl-copy", f"unexpected command {argv}"
+        raise subprocess.TimeoutExpired(argv, timeout or 0)
+
+    res = capture_tools.snap(_frame(), None, runner=hung_after_grim)
+    assert not res.clipboard and Path(res.path).exists()
+
+
+def test_a_tool_that_cannot_even_start_is_capture_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def os_error(argv, **kwargs):
+        # A plain OSError (no errno: the constructor would map it to a
+        # subclass like FileNotFoundError and take the "not found" branch).
+        raise OSError("the tool could not be spawned")
+
+    with pytest.raises(capture_tools.CaptureError, match="grim could not run"):
+        capture_tools.snap(_frame(), None, runner=os_error)
+    with pytest.raises(capture_tools.CaptureError, match="hyprctl could not run"):
+        capture_tools.monitor_target(_frame(), runner=os_error)
+    # The recorder itself: a start that fails (it vanished between `which`
+    # and the spawn) is feedback, not a crash of the run.
+    monkeypatch.setattr(capture_tools.shutil, "which",
+                        lambda name: "/usr/bin/gpu-screen-recorder" if name == "gpu-screen-recorder" else None)
+    _monitors_runner(monkeypatch)
+
+    def dead_popen(argv, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    with pytest.raises(capture_tools.CaptureError, match="recorder could not start"):
+        capture_tools.record(_frame(), 1, popen=dead_popen, sleep=lambda s: None)
 
 
 # ------------------------------------------------------------ brain dispatch

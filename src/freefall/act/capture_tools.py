@@ -136,6 +136,10 @@ def snap(frame: Frame, region: tuple[int, int, int, int] | None = None, *, runne
         proc = run(["grim", "-g", geom, str(path)], timeout=SNAP_TIMEOUT_S)
     except FileNotFoundError as exc:
         raise CaptureError("grim not found: install grim (the Wayland screenshot tool)") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CaptureError(f"grim hung: no screenshot within {SNAP_TIMEOUT_S} s") from exc
+    except OSError as exc:
+        raise CaptureError(f"grim could not run: {exc}") from exc
     if proc.returncode != 0:
         detail = _detail(proc)
         raise CaptureError(f"grim failed: {detail}")
@@ -145,8 +149,12 @@ def snap(frame: Frame, region: tuple[int, int, int, int] | None = None, *, runne
         # pipes and hang the call (see _default_run). Its output is not read.
         cp = run(["wl-copy", "--type", "image/png"], input=path.read_bytes(),
                  timeout=SNAP_TIMEOUT_S, capture=False)
-    except FileNotFoundError:
-        cp = None  # no clipboard tool: the saved file is still the result
+    except (OSError, subprocess.TimeoutExpired):
+        # Missing, broken, or hung clipboard tool: best-effort by design, so
+        # the saved file is still the result and the brain reports the copy
+        # failed. (FileNotFoundError is an OSError; wl-copy hanging would
+        # otherwise crash the run instead of feeding back.)
+        cp = None
     if cp is not None and cp.returncode == 0:
         clipboard = True
     return SnapResult(path=str(path), clipboard=clipboard)
@@ -170,6 +178,10 @@ def monitor_target(frame: Frame, *, runner=None) -> tuple[str, int, int]:
         proc = run(["hyprctl", "monitors", "-j"], timeout=5)
     except FileNotFoundError as exc:
         raise CaptureError("hyprctl not found: record needs a running Hyprland session") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CaptureError("hyprctl hung: no monitor list within 5 s") from exc
+    except OSError as exc:
+        raise CaptureError(f"hyprctl could not run: {exc}") from exc
     if proc.returncode != 0:
         raise CaptureError(f"hyprctl failed: {_detail(proc)}")
     monitors = json.loads(proc.stdout)
@@ -227,7 +239,15 @@ def record(frame: Frame, seconds: int, *, runner=None, popen=None, stopping=None
     else:
         raise CaptureError("no screen recorder installed: need gpu-screen-recorder (or wf-recorder)")
     start = popen or subprocess.Popen
-    proc = start(argv)
+    try:
+        # The recorder is chatty (frame counts, encoder stats) and would
+        # flood Freefall's log, so both pipes go to DEVNULL: the video file
+        # it writes is all anyone needs from it. A start that fails (the
+        # recorder vanished between `which` and the spawn) is feedback, not
+        # a crash of the run.
+        proc = start(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise CaptureError(f"the recorder could not start: {exc}") from exc
     stopped_early = False
     waited = 0.0
     while waited < seconds:

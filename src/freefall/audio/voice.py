@@ -52,10 +52,15 @@ class VoicePipeline:
     on_final: Callable[[str], Awaitable[None] | None] | None = None
     # Optional hooks for hands-free mode (freefall listen): on_start fires
     # when the VAD opens an utterance, on_partial with every partial
-    # transcript. Both are fire-and-forget: an exception in one never stops
-    # the pipeline.
+    # transcript, on_vad(True/False) while the VAD is active (the snap
+    # detector skips those frames: a snap inside voiced speech is never a
+    # snap), on_chunk with every gated chunk BEFORE the VAD sees it (the snap
+    # detector is fed the same gated stream). All are fire-and-forget: an
+    # exception in one never stops the pipeline.
     on_start: Callable[[], None] | None = None
     on_partial: Callable[[str], None] | None = None
+    on_vad: Callable[[bool], None] | None = None
+    on_chunk: Callable[[bytes, int], None] | None = None
 
     def _hook(self, cb, *args) -> None:
         if cb is None:
@@ -135,20 +140,24 @@ class VoicePipeline:
             async for pcm, rate in chunks:
                 if vad is None:
                     vad = EnergyVAD(rate=rate)
+                self._hook(self.on_chunk, pcm, rate)
                 for ev in vad.feed(pcm):
                     if ev.kind == "start":
                         last_partial = time.monotonic()
                         self._fired = False
                         self._hook(self.on_start)
+                        self._hook(self.on_vad, True)
                     elif ev.kind == "speech":
                         if time.monotonic() - last_partial >= self.partial_every_s and (pending is None or pending.done()):
                             last_partial = time.monotonic()
                             pending_fired = False
                             pending = asyncio.create_task(partial(ev.pcm, rate))
                     elif ev.kind == "end":
+                        self._hook(self.on_vad, False)
                         await finish_utterance(ev.pcm, rate)
             if vad is not None:
                 for ev in vad.flush():
+                    self._hook(self.on_vad, False)
                     await finish_utterance(ev.pcm, rate)
             if pending is not None:
                 await pending

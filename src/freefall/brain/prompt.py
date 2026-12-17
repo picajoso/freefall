@@ -43,7 +43,7 @@ expect "observable effect"     (right after the commands that change the screen:
                                 saying what the next screenshot must show, e.g. expect "a
                                 terminal window is open and focused"; a turn that acted must
                                 write it before done)
-done "summary"            (the whole task is complete){find_cmd}
+done "summary"            (the whole task is complete){find_cmd}{capture_cmd}
 
 How to work:
 - Start with the single most useful command immediately; speed matters.
@@ -68,10 +68,19 @@ How to work:
 _FIND_CMD = """
 find "text"               (locate text on the screen with OCR: the next turn lists up to 8 verified centers of that text. Before clicking a small or text-labelled target you are unsure about, use find, then click the center find gives you)"""
 
-_MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, find_cmd="")
-_WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, find_cmd="")
+# `snap` and `record` are Linux-only (grim + gpu-screen-recorder); elsewhere
+# the lines stay out of the prompt (they would answer "not available on this
+# platform"). The file-dialog tip is in the feedback too: the saved path is
+# only useful if the model can hand it to an app that asks for a file.
+_CAPTURE_CMD = """
+snap X1 Y1 X2 Y2          (save a PNG of that screen region and copy it to the clipboard; bare `snap` captures the whole display. The feedback names the saved file: paste it with ctrl+v, or attach it anywhere by typing its full path in a file dialog — in a GTK chooser press ctrl+L, type the path, press return)
+record N                  (record the display for N seconds (1-30) and save an MP4; the feedback names the file. A recording blocks until it is saved, so plan around it)"""
+
+_MAC_PROMPT = _TEMPLATE.format(os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, find_cmd="", capture_cmd="")
+_WINDOWS_PROMPT = _TEMPLATE.format(os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, find_cmd="",
+                                   capture_cmd="")
 _LINUX_PROMPT = _TEMPLATE.format(os_name="Linux (Omarchy, Hyprland)", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS,
-                                 find_cmd=_FIND_CMD)
+                                 find_cmd=_FIND_CMD, capture_cmd=_CAPTURE_CMD)
 
 
 _HYPR_MODS = ((64, "super"), (4, "ctrl"), (8, "alt"), (1, "shift"))

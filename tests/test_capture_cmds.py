@@ -24,6 +24,7 @@ from freefall.act.executor import Executor
 from freefall.act.mapping import Mapping
 from freefall.act.quartz import DryRunBackend
 from freefall.brain import Brain, BrainConfig
+from freefall.brain.prompt import system_prompt
 from freefall.capture.ring import FrameRing
 from freefall.clock import ActionTiming, SessionClock
 from freefall.commands import Command, Rejected, format_command, parse_all, parse_line
@@ -486,3 +487,16 @@ def test_a_failed_capture_is_feedback_never_a_kill(tmp_path, monkeypatch):
     assert [t for t, _ in events] == ["capture_failed"]
 
 
+# ------------------------------------------------------------------ prompts
+
+
+def test_the_linux_prompt_documents_snap_and_record_with_the_attach_tip(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("HYPRLAND_INSTANCE_SIGNATURE", raising=False)
+    prompt = system_prompt()
+    assert "snap X1 Y1 X2 Y2" in prompt
+    assert "record N" in prompt
+    assert "ctrl+L, type the path, press return" in prompt  # the file-dialog tip
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac = system_prompt()
+    assert "snap X1" not in mac and "record N" not in mac

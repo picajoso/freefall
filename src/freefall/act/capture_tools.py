@@ -9,7 +9,9 @@ any monitor at any scale. Every subprocess call goes through an injectable
 runner/popen, so the offline tests never spawn a real tool.
 
 - `snap`: grim writes the PNG to ~/Pictures/Freefall, wl-copy puts the same
-  bytes on the Wayland clipboard.
+  bytes on the Wayland clipboard. wl-copy's output is not captured: its
+  clipboard daemon inherits the pipes and would hang the call (see
+  _default_run's `capture` flag).
 - `record`: gpu-screen-recorder with the flags omarchy's own
   omarchy-capture-screenrecording uses (monitor capture, no audio);
   wf-recorder (CPU encoded) only when that is the one installed. The
@@ -79,8 +81,21 @@ def record_path(now: datetime | None = None) -> str:
     return str(Path.home() / "Videos" / "Freefall" / f"rec-{(now or datetime.now()).strftime('%Y%m%d-%H%M%S')}.mp4")
 
 
-def _default_run(argv: list[str], *, input: bytes | None = None, timeout: float | None = None):
-    return subprocess.run(argv, input=input, capture_output=True, timeout=timeout)
+def _default_run(argv: list[str], *, input: bytes | None = None, timeout: float | None = None,
+                 capture: bool = True):
+    """Run one capture tool and wait for it to finish.
+
+    `capture` reads the tool's stdout/stderr into pipes: grim's stderr is
+    the failure detail the brain feeds back. wl-copy is the one exception —
+    it forks a background daemon that keeps serving the clipboard and
+    inherits the pipes, so captured output never sees EOF and the call hangs
+    until the timeout (a real run proved it). For wl-copy the pipes go to
+    DEVNULL and only stdin stays a pipe: the daemon keeps the clipboard
+    alive, nobody here needs its output."""
+    if capture:
+        return subprocess.run(argv, input=input, capture_output=True, timeout=timeout)
+    return subprocess.run(argv, input=input, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=timeout)
 
 
 def region_geometry(mapping: Mapping, x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int]:
@@ -126,7 +141,10 @@ def snap(frame: Frame, region: tuple[int, int, int, int] | None = None, *, runne
         raise CaptureError(f"grim failed: {detail}")
     clipboard = False
     try:
-        cp = run(["wl-copy", "--type", "image/png"], input=path.read_bytes(), timeout=SNAP_TIMEOUT_S)
+        # capture=False: wl-copy's clipboard daemon would inherit captured
+        # pipes and hang the call (see _default_run). Its output is not read.
+        cp = run(["wl-copy", "--type", "image/png"], input=path.read_bytes(),
+                 timeout=SNAP_TIMEOUT_S, capture=False)
     except FileNotFoundError:
         cp = None  # no clipboard tool: the saved file is still the result
     if cp is not None and cp.returncode == 0:

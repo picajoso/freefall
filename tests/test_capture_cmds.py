@@ -97,10 +97,11 @@ def _fake_popen(monkeypatch, holder):
 
 def _snap_runner(monkeypatch, calls, *, grim_rc=0, wl_rc=0, grim_missing=False):
     """A runner answering grim and wl-copy: grim writes the PNG file the real
-    tool would write, wl-copy receives the same bytes on stdin."""
+    tool would write, wl-copy receives the same bytes on stdin. Each call is
+    recorded as (argv, input, capture) so the tests can check the pipes."""
 
-    def run(argv, *, input=None, timeout=None):
-        calls.append((argv, input))
+    def run(argv, *, input=None, timeout=None, capture=True):
+        calls.append((argv, input, capture))
         if argv[0] == "grim":
             if grim_missing:
                 raise FileNotFoundError(2, "No such file or directory")
@@ -205,15 +206,17 @@ def test_snap_runs_grim_on_the_geometry_then_wl_copy_the_bytes(tmp_path, monkeyp
     _snap_runner(monkeypatch, calls)
     frame = _frame()  # no display: the shot is 1:1 with logical pixels
     res = capture_tools.snap(frame, (10, 20, 100, 200), runner=capture_tools._default_run)
-    grim_argv, _ = calls[0]
+    grim_argv, _, grim_capture = calls[0]
     assert grim_argv[:2] == ["grim", "-g"]
     assert grim_argv[2] == "10,20 91x181"  # both edges inclusive: 91 x 181 px
     assert grim_argv[3] == res.path
+    assert grim_capture  # grim's stderr is the failure detail: captured
     assert res.path.startswith(str(tmp_path / "Pictures" / "Freefall" / "snap-"))
     assert res.path.endswith(".png") and Path(res.path).read_bytes() == PNG
-    wl_argv, wl_input = calls[1]
+    wl_argv, wl_input, wl_capture = calls[1]
     assert wl_argv == ["wl-copy", "--type", "image/png"]
     assert wl_input == PNG  # the clipboard gets the very bytes on disk
+    assert not wl_capture  # wl-copy's daemon would hang captured pipes
     assert res.clipboard
 
 
@@ -242,6 +245,31 @@ def test_snap_survives_a_missing_clipboard_and_reports_a_missing_grim(tmp_path, 
     _snap_runner(monkeypatch, calls3, grim_rc=1)
     with pytest.raises(capture_tools.CaptureError, match="grim failed: unable to capture"):
         capture_tools.snap(_frame(), None, runner=capture_tools._default_run)
+
+
+def test_the_default_runner_gives_wl_copy_no_pipes_to_wait_on(monkeypatch):
+    # The bug a real run found: wl-copy forks a daemon that keeps serving the
+    # clipboard and inherits the pipes, so capture_output=True never sees EOF
+    # and the call hangs until the timeout. The default runner must give it
+    # DEVNULL pipes (only stdin stays a pipe) and capture for everyone else.
+    seen: list[tuple[list, dict]] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return _Proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    capture_tools._default_run(["grim", "-g", "0,0 1x1"], timeout=10)
+    capture_tools._default_run(["wl-copy", "--type", "image/png"], input=PNG,
+                               timeout=10, capture=False)
+    grim_argv, grim_kwargs = seen[0]
+    wl_argv, wl_kwargs = seen[1]
+    assert grim_argv == ["grim", "-g", "0,0 1x1"]
+    assert grim_kwargs == {"input": None, "capture_output": True, "timeout": 10}
+    assert wl_argv == ["wl-copy", "--type", "image/png"]
+    assert wl_kwargs == {"input": PNG, "stdout": subprocess.DEVNULL,
+                         "stderr": subprocess.DEVNULL, "timeout": 10}
+    assert "capture_output" not in wl_kwargs  # the pipes that hung the run are gone
 
 
 def test_record_runs_gpu_screen_recorder_with_the_omarchy_flags(tmp_path, monkeypatch):

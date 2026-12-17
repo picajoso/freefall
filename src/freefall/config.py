@@ -191,6 +191,14 @@ class Config:
     # user never touches mouse or keyboard, so the screen moves on the
     # agent's own account far more often than the plan goes stale.
     listen_replan_watch: bool = False
+    # Hands-free mode (freefall listen): sentence continuation — a final is
+    # NOT dispatched immediately; consecutive finals separated by less than
+    # this many seconds are merged into ONE utterance (joined with a space)
+    # before any handling. The 7th real session split one order in two at a
+    # short pause ("Quiero que cierres la pestaña." + "De YouTube, ...") and
+    # the second half was consumed as the answer to a confirmation. 0
+    # disables the merge (every final is dispatched as it arrives).
+    listen_merge_s: float = 1.2
     # Hands-free mode (freefall listen): the desktop confirmation dialog
     # racing the voice question. False (default): the dialog is OFF — a
     # hands-free session asks BY VOICE only (the user does not want popups

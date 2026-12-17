@@ -8,7 +8,6 @@
   "phase.idle": "Idle",
   "phase.stopped": "Stopped",
   "tooltip.action": "Action: %1",
-  "bar.respond": "— respond: %1",
   "popup.task": "Task",
   "popup.action": "Action",
   "popup.say": "Said",

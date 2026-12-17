@@ -47,6 +47,14 @@ BarWidget {
   // fully visible.
   readonly property int barBudget: 60
 
+  // The answer hint speaks the SESSION's language, not the Omarchy UI
+  // language: the prompt words it prefixes come from the status file's `lang`
+  // (the session), so the hint must match them or the bar mixes languages
+  // (system English + session Spanish showed «— respond: sí / no»). This one
+  // string is deliberately off the Omarchy catalog; everything else stays on
+  // it. Freefall's sessions are es or en, so two strings cover it.
+  readonly property var respondHint: ({ es: "— responde: ", en: "— say: " })
+
   // Stale when the writer stopped refreshing (a crash without a clean exit),
   // or the file is missing, unreadable, or not the shape of the contract.
   readonly property bool stale: source.stale
@@ -103,9 +111,10 @@ BarWidget {
     else if (root.phase === "speaking") text = s.say
     else if (root.phase === "confirming" && s.prompt !== "") {
       // A question is open and the file says what to answer: the question,
-      // elided to leave room, plus «— responde: sí / no». The prompt is
-      // short and always fully visible; the question is what gives way.
-      var hint = strings.t("bar.respond").arg(s.prompt)
+      // elided to leave room, plus the hint in the SESSION's language
+      // («— responde: sí / no»). The prompt is short and always fully
+      // visible; the question is what gives way.
+      var hint = root.respondHint[s.lang === "es" ? "es" : "en"] + s.prompt
       var room = root.barBudget - hint.length - 1  // the space between them
       return root.elide(s.say, Math.max(room, 8)) + " " + hint
     }

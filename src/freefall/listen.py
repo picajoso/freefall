@@ -38,7 +38,7 @@ from collections import deque
 from contextlib import aclosing
 from typing import AsyncIterator, Callable
 
-from .rules import RuleBook, ack_text, list_text, parse_utterance
+from .rules import RuleBook, ack_text, list_text, might_be_rule, parse_utterance
 from .status import result_word
 
 STOP_WORDS = frozenset({"para", "stop", "detente", "cancela", "basta", "cancel"})
@@ -136,8 +136,10 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
     listing rules is acknowledged and NEVER run as an order; a trigger that
     matches a rule becomes the rule's action as an order — idle -> run,
     busy -> queued after the current order (never a correction). A "snap"
-    detection fires the sound rule's action the same way. Returns the exit
-    code."""
+    detection fires the sound rule's action the same way. An INTENT a rule
+    may claim (rules.might_be_rule: it parses as a rule utterance, fires a
+    trigger, or merely starts like one) never starts an order — it is held
+    back and the FINAL decides. Returns the exit code."""
     brain = session.brain
     killswitch = session.killswitch
     awaiting_final = False  # the running order started from a partial: its final is coming
@@ -277,6 +279,16 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # so a fired trigger there is queued after the current order).
             text = order_text(text)
             if text is None:
+                continue
+            if kind == "intent" and rules is not None and might_be_rule(text, rules):
+                # A partial a voice rule may claim: NEVER start an order from
+                # it. A rule utterance is acknowledged, never run, and a
+                # trigger must fire its action exactly once — the FINAL does
+                # it. Reset any pending final-state so this utterance's final
+                # is processed as a fresh idle final, not as the confirmation
+                # of an order that never started.
+                awaiting_final = False
+                expect_final = False
                 continue
             if kind == "final" and rules is not None:
                 if handle_rule_utterance(text):

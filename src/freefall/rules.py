@@ -245,6 +245,34 @@ class RuleBook:
         return len(self.rules)
 
 
+# The folded intros that START a rule utterance. The listen loop holds back
+# an INTENT (a partial transcript) that may be the beginning of a rule
+# utterance: a partial must never start an order, the final decides.
+_RULE_INTROS = (
+    "a partir de ahora", "desde ahora", "cada vez que",
+    "from now on", "every time", "whenever",
+    "olvida", "borra las reglas", "forget",
+    "que reglas", "what rules",
+)
+
+
+def might_be_rule(text: str, book: RuleBook | None = None) -> bool:
+    """True when `text` could be a rule utterance: it parses as one, it fires
+    a trigger of `book`, or it merely STARTS like a rule command (one of the
+    folded intros above — a partial heard only halfway, like "desde ahora
+    cuando", parses as nothing yet but must still be held back). The listen
+    loop asks this of every INTENT: a partial a rule may claim never starts
+    an order. The prefix check is deliberately conservative — an ordinary
+    order that happens to start with e.g. "olvída ..." waits for its final,
+    a few hundred ms, and never runs the wrong thing."""
+    folded = fold(text)
+    if folded.startswith(_RULE_INTROS):
+        return True
+    if parse_utterance(text) is not None:
+        return True
+    return book is not None and book.match(text) is not None
+
+
 def ack_text(rule: Rule, lang: str) -> str:
     """The status `say` text that acknowledges a newly set rule (ES or EN by
     lang; the session also prints `rule: when "X" -> Y`)."""

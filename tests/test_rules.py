@@ -15,6 +15,7 @@ from freefall.rules import (
     RuleBook,
     ack_text,
     list_text,
+    might_be_rule,
     parse_utterance,
 )
 from freefall.listen import order_loop
@@ -400,3 +401,111 @@ def test_a_snap_event_fires_the_sound_rule(tmp_path):
 def test_rules_are_session_only(tmp_path):
     # A fresh session starts with an empty book: nothing is persisted.
     assert len(RuleBook()) == 0
+
+
+# ------------------------------------------- intents never start rule orders
+
+def test_a_rule_utterance_intent_never_starts_an_order(tmp_path):
+    # Real dry-run log (voice-file through Piper): the PARTIAL of a rule
+    # utterance started a planner order ("order: A partir de ahora, cuando
+    # diga enviar, pulsa Control Enter.") and the final then added the rule
+    # — the rule utterance ran as an order AND was acked. A rule utterance
+    # is NEVER run as an order: the intent is held back, the final
+    # acknowledges the rule, zero orders run (NoModel fails on any call).
+    session = make_session(tmp_path, None, provider=NoModel())
+    book = RuleBook()
+    orders: asyncio.Queue = asyncio.Queue()
+    utterance = "A partir de ahora, cuando diga enviar, pulsa Control Enter"
+    orders.put_nowait(("intent", utterance))
+    orders.put_nowait(("final", utterance + "."))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append,
+                       rules=book, lang="es"))
+        await wait_until(lambda: any("rule:" in ln for ln in lines),
+                         "the rule was never acknowledged")
+        await asyncio.sleep(0.05)  # let the queue drain before stopping
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert lines == ['rule: when "enviar" -> pulsa control enter']  # no "order:" line
+    assert session.provider.calls == 0  # zero orders ran
+    assert len(book) == 1
+
+
+def test_a_truncated_rule_partial_is_held_back_by_its_intro(tmp_path):
+    # A partial heard only halfway ("desde ahora cuando") parses as nothing
+    # yet and matches no trigger: the intro prefix alone must hold it back —
+    # no order may start from it; the full final still adds the rule.
+    assert not parse_utterance("desde ahora cuando")  # the partial alone is no rule
+    session = make_session(tmp_path, None, provider=NoModel())
+    book = RuleBook()
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("intent", "desde ahora cuando"))
+    orders.put_nowait(("final", "desde ahora cuando diga hola, buenos dias"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append,
+                       rules=book, lang="es"))
+        await wait_until(lambda: any("rule:" in ln for ln in lines),
+                         "the rule was never acknowledged")
+        await asyncio.sleep(0.05)
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert lines == ['rule: when "hola" -> buenos dias']
+    assert session.provider.calls == 0
+    assert len(book) == 1
+
+
+def test_a_trigger_partial_fires_the_rule_once_not_twice(tmp_path):
+    # Real dry-run log: the intent "Enviar." ran a planner order (it clicked
+    # a terminal) and the final then matched the rule and queued the action
+    # — the trigger ran TWICE. The intent fires a rule, so it is held back:
+    # exactly one order runs, the rule's action (instant: no model call).
+    session = make_session(tmp_path, None, provider=NoModel())
+    book = RuleBook()
+    book.add(phrase("enviar", "pulsa control enter"))
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("intent", "Enviar."))
+    orders.put_nowait(("final", "Enviar."))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append, rules=book))
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the fired order never finished")
+        await asyncio.sleep(0.05)
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert lines == ["order: pulsa control enter", "instant: press control+return"]
+    assert session.provider.calls == 0  # the action is instant: no planner call
+
+
+def test_might_be_rule_holds_back_partials_a_rule_may_claim():
+    book = RuleBook()
+    book.add(phrase("enviar", "pulsa control enter"))
+    # (a) parses as a rule utterance
+    assert might_be_rule("a partir de ahora, cuando diga enviar, pulsa control enter")
+    # (b) fires a trigger of the book
+    assert might_be_rule("Enviar.", book)
+    # (c) merely starts like a rule command (folded prefixes)
+    for partial in ("a partir de ahora", "desde ahora", "cada vez que",
+                    "from now on", "every time", "whenever", "olvida",
+                    "borra las reglas", "forget", "que reglas", "what rules"):
+        assert might_be_rule(partial), partial
+    # ordinary orders are NOT held back
+    assert not might_be_rule("abre firefox", book)
+    assert not might_be_rule("busca gatitos en internet")

@@ -155,6 +155,22 @@ _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
+# Tool-call markup some models emit instead of plain command lines. The real
+# log (session 2, turn 14) carried exactly this:
+#   <tool_call>
+#   <function=say "Voy a cerrar las ventanas..."
+#   </parameter>
+#   </function>
+#   </tool_call>
+# The parser reads the command inside the scaffolding: a line that is ONLY
+# one of these tags is dropped, and `<function=VERB ARGS` (with or without
+# the closing `>` after the name) becomes `VERB ARGS`. The converted line
+# then goes through the exact same parse_line validation as any other line:
+# anything that does not parse to a valid command is prose or rejected, and
+# is never executed.
+_TOOL_TAG_LINE = re.compile(r"^\s*</?(?:tool_call|tool_calls|invoke|function|parameters?|parameter)[^>]*>\s*$", re.I)
+_FUNCTION_CALL = re.compile(r"^\s*<function\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*>?\s*(.*)$", re.I | re.S)
+
 
 def _unquote(text: str) -> str:
     s = text.strip()
@@ -192,6 +208,18 @@ def _unterminated_quote(text: str) -> bool:
 
 def _clean(line: str) -> str:
     s = line.translate(_SMART).strip()
+    m = _FUNCTION_CALL.match(s)
+    if m:
+        # `<function=say "text">` / `<function=say>"text"` / `<function=say "text"`
+        # all become `say "text"`: the name and any `>` right after it leave,
+        # a `>` closing the arguments leaves too. Checked BEFORE the bare-tag
+        # line pattern, which would otherwise swallow the whole line.
+        rest = m.group(2).strip()
+        if rest.endswith(">"):
+            rest = rest[:-1].rstrip()
+        s = f"{m.group(1)} {rest}".strip()
+    elif _TOOL_TAG_LINE.match(s):
+        return ""  # a line of tool-call scaffolding: not a command, not prose
     s = _PREFIX.sub("", s, count=1)
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20

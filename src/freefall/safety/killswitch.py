@@ -25,6 +25,14 @@ class KillSwitch:
             self.reason = reason
             self._stopped.set()
 
+    def reset(self) -> None:
+        """Re-arm after a stop. Hands-free mode (freefall listen) keeps the
+        session alive across orders: Esc x2 stops the CURRENT task only, and
+        the session re-arms the switch before the next order runs."""
+        self._stopped.clear()
+        self._last_esc = None
+        self.reason = None
+
     @property
     def stopped(self) -> bool:
         return self._stopped.is_set()

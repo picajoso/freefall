@@ -178,6 +178,9 @@ class Config:
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"
     partial_every_s: float = 1.0
+    # Hands-free mode (freefall listen): the language sent to the STT server
+    # and exported as FREEFALL_UI_LANG for the TTS voice. "" = "es".
+    listen_lang: str = ""
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

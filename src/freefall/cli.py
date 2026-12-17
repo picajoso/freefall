@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import aclosing
 from pathlib import Path
+from types import SimpleNamespace
 
 from . import __version__
 from . import instant
@@ -535,10 +536,16 @@ async def _run_instant(brain, intent, task_text: str, out) -> "RunResult":
     return result
 
 
-async def _run_async(args, cfg: Config) -> int:
+async def _open_session(args, cfg: Config):
+    """The setup `run` and `listen` share: clock, telemetry, provider,
+    decider, capture, brain, safety gate and the input monitor. Returns a
+    namespace with every piece (live, clock, out, tele, provider, decider,
+    display, backend, capturer, ring, killswitch, executor, gate, tasks,
+    brain, monitor), or None when the session could not open: it has
+    already printed why and cleaned up, and callers exit with 2."""
     from .act.backend import make_input_backend
     from .act.executor import Executor
-    from .brain import Brain, BrainConfig, Printer, timing_table
+    from .brain import Brain, BrainConfig, Printer
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
     from .capture.displays import cursor_position, pick_display
@@ -575,7 +582,7 @@ async def _run_async(args, cfg: Config) -> int:
     except Exception as exc:
         out(f"capture unavailable: {exc}")
         tele.close()
-        return 2
+        return None
     ring = FrameRing(cfg.ring_size)
     capturer = Capturer(
         backend, display, clock, ring, fps=cfg.fps, max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality,
@@ -608,7 +615,7 @@ async def _run_async(args, cfg: Config) -> int:
     brain.ask_text = pick_ask_text() if live else None
 
     monitor = None
-    if not args.no_tap:
+    if not getattr(args, "no_tap", False):
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
@@ -627,19 +634,74 @@ async def _run_async(args, cfg: Config) -> int:
                 tele.close()
                 await aclose_all()
                 capturer.stop()
-                return 2
+                return None
         else:
             if is_linux():
                 out("Esc x2 stops everything (Hyprland bind); pausing on mouse/keyboard use is not available on Linux")
             else:
                 out("input tap on: Esc twice within 1 s stops everything" + ("; your input pauses the agent" if live else ""))
 
+    return SimpleNamespace(live=live, clock=clock, out=out, tele=tele, provider=provider, decider=decider,
+                           display=display, backend=backend, capturer=capturer, ring=ring, killswitch=killswitch,
+                           executor=executor, gate=gate, tasks=tasks, brain=brain, monitor=monitor)
+
+
+async def _close_session(session, voice_task=None) -> None:
+    """The teardown `run` and `listen` share: release held input, stop the
+    capture and the monitor, close the provider clients."""
+    from .providers._http import aclose_all
+
+    session.executor.release_all()
+    session.capturer.stop()
+    if session.monitor:
+        session.monitor.stop()
+    if voice_task:
+        voice_task.cancel()
+    await aclose_all()
+
+
+def _live_gate(args, cfg: Config) -> int | None:
+    """The --live confirmation `run` and `listen` share: None = proceed, an
+    int = the exit code to return instead."""
+    if not args.live:
+        return None
+    if split_spec(cfg.provider)[0] == "fake":
+        print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
+              "so it runs in dry-run only. Pick a real model for --live.")
+        return 2
+    if sys.platform == "win32" and getattr(args, "no_tap", False):
+        print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
+        return 2
+    cfg.dry_run = False
+    if not args.yes_live:
+        print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
+        try:
+            answer = input("Type 'live' to continue: ")
+        except EOFError:
+            print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
+            return 2
+        if answer.strip() != "live":
+            print("aborted")
+            return 2
+    return None
+
+
+async def _run_async(args, cfg: Config) -> int:
+    from .brain import timing_table
+
+    session = await _open_session(args, cfg)
+    if session is None:
+        return 2
+    out, tele, tasks = session.out, session.tele, session.tasks
+    brain, capturer = session.brain, session.capturer
+    live = session.live
+
     task_text = args.text
     voice_task = None
     try:
         if args.voice or args.voice_file:
             try:
-                task_text = await _voice_start(args, cfg, decider, brain, out)
+                task_text = await _voice_start(args, cfg, session.decider, brain, out)
             except Exception as exc:
                 out(f"voice input unavailable: {exc}")
                 return 2
@@ -660,7 +722,7 @@ async def _run_async(args, cfg: Config) -> int:
             # is planned against the newest frame and its lines run through
             # the same safe path the server uses. --text and voice share this
             # point, so both get the instant path.
-            intent = instant.match(task_text, now=clock.now())
+            intent = instant.match(task_text, now=session.clock.now())
             if intent is not None:
                 result = await _run_instant(brain, intent, task_text, out)
             else:
@@ -670,16 +732,10 @@ async def _run_async(args, cfg: Config) -> int:
             # later run carries the whole backlog of old orders in its context.
             tasks.done(store_task.id)
     except KeyboardInterrupt:
-        killswitch.trigger("Ctrl+C")
+        session.killswitch.trigger("Ctrl+C")
         raise
     finally:
-        executor.release_all()
-        capturer.stop()
-        if monitor:
-            monitor.stop()
-        if voice_task:
-            voice_task.cancel()
-        await aclose_all()
+        await _close_session(session, voice_task)
 
     if result.status == "unverified":
         out(f"result: unverified after {result.turns} turn(s), {result.commands} command(s); "
@@ -751,29 +807,30 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
-    if args.live:
-        if split_spec(cfg.provider)[0] == "fake":
-            print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
-                  "so it runs in dry-run only. Pick a real model for --live.")
-            return 2
-        if sys.platform == "win32" and args.no_tap:
-            print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
-            return 2
-        cfg.dry_run = False
-        if not args.yes_live:
-            print("LIVE mode moves your mouse and types on this computer. Esc twice stops it.")
-            try:
-                answer = input("Type 'live' to continue: ")
-            except EOFError:
-                print("aborted: no terminal to type the confirmation in; use --yes-live to skip it")
-                return 2
-            if answer.strip() != "live":
-                print("aborted")
-                return 2
+    code = _live_gate(args, cfg)
+    if code is not None:
+        return code
     try:
         return asyncio.run(_run_async(args, cfg))
     except KeyboardInterrupt:
         print("\nstopped (Ctrl+C); held keys released")
+        return 130
+
+
+def cmd_listen(args) -> int:
+    from .listen import run_listen
+
+    cfg = _config_from_args(args)
+    code = _live_gate(args, cfg)
+    if code is not None:
+        return code
+    # --lang wins; else the config's listen_lang; else Spanish (the user's).
+    lang = (getattr(args, "lang", "") or getattr(cfg, "listen_lang", "") or "es").strip().lower()
+    args.lang = lang if lang in ("es", "en") else "es"
+    try:
+        return asyncio.run(run_listen(args, cfg))
+    except KeyboardInterrupt:
+        print("\nsession stopped (Ctrl+C); held keys released")
         return 130
 
 
@@ -912,6 +969,29 @@ def build_parser() -> argparse.ArgumentParser:
                    help="never ask before sending, deleting, paying or entering credentials")
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
+
+    l = sub.add_parser("listen", help="hands-free: keep the microphone open and run every order heard, one after another")
+    common(l)
+    l.add_argument("--provider", help="vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite")
+    l.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev")
+    l.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe")
+    l.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone instead of the live mic")
+    l.add_argument("--lang", choices=["es", "en"], help="STT and TTS language (default: config listen_lang, else es)")
+    l.add_argument("--wake", metavar="WORD",
+                   help="only utterances starting with this word are orders; the word is stripped "
+                        "(e.g. --wake freefall for \u00abfreefall, abre Firefox\u00bb)")
+    mode = l.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
+    mode.add_argument("--live", action="store_true", help="inject real input")
+    l.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
+    l.add_argument("--max-turns", type=int)
+    l.add_argument("--fps", type=float)
+    l.add_argument("--runs-dir")
+    l.add_argument("--no-tap", action="store_true", help="disable the input monitor (Esc x2 and user-input interruption)")
+    l.add_argument("--no-confirm", action="store_true",
+                   help="never ask before sending, deleting, paying or entering credentials")
+    l.add_argument("--quiet", action="store_true", help="hide mapped OS events")
+    l.set_defaults(func=cmd_listen)
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)

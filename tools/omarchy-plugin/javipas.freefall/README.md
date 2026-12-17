@@ -164,7 +164,7 @@ omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
 ```
 
 `omarchy agent look plugin` solo dibuja el widget de barra (`entryPoints.barWidget`):
-nunca carga `Service.qml` ni `FreefallGlowWindow.qml`, así que el resaltado no
+nunca carga `Service.qml`, así que el resaltado no
 se puede previsualizar con agent look. Para verlo hay que instalar el plugin
 (pasos de «Instalar»), ejecutar `fake-status.sh confirming-target` y mirar el
 halo alrededor de la ventana enfocada.

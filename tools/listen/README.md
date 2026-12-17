@@ -95,6 +95,39 @@ chasquidos. El log de cada detección te dice qué medida se acercó.
   las reglas de la sesión.
 - «Qué reglas hay» / «what rules»: las imprime y las escribe en `say`.
 
+## Confirmaciones por voz
+
+En modo hands-free **ninguna pregunta termina en un prompt `[y/N]` en el
+terminal** (el usuario está en otra parte de la casa). Cuando el gate
+confirma (cierre de ventana, `cmd+q`, riesgo alto) o el modelo pregunta
+`ask "..."`, Freefall:
+
+1. **pregunta por voz** en el idioma de la sesión («¿Cierro la ventana o la
+   aplicación? Di sí o no.»; para un `ask`, la pregunta del modelo tal cual).
+   Nunca lee coordenadas: es oído, no leído;
+2. **abre además el diálogo del escritorio** (el mismo de siempre, con el
+   recorte de la pantalla cuando hay un punto conocido) cuando hay uno
+   disponible (Wayland + zenity). **Gana la primera respuesta**: si
+   contestas por voz, el diálogo se cierra; si haces clic, la espera de voz
+   se cancela;
+3. espera tu respuesta **por voz**: la siguiente frase que oye es la
+   respuesta — **no** es una orden, **no** es una corrección, **no** es una
+   regla. Sí: «sí», «vale», «venga», «adelante», «hazlo», «confirmo»,
+   «correcto», «claro», «ok», «yes», «yeah», «yep», «sure», «go ahead»,
+   «do it». No: «no», «nope», «cancela», «cancelar», «para», «espera»,
+   «mejor no», «déjalo», «don't», «stop», «cancel». Tolerantes a mayúsculas,
+   acentos y puntuación, y a hasta 3 palabras de relleno: «sí, ciérrala» es
+   un sí; «no, la otra» es un no **y** «la otra» pasa como corrección de la
+   orden en curso;
+4. si no te entiende, **lo vuelve a preguntar una vez** («No te he
+   entendido: ¿sí o no?») y al segundo intento sin respuesta clara cuenta
+   como **NO**;
+5. **20 s sin respuesta** -> NO, dicho en voz alta («Vale, no lo hago.» /
+   «OK, I won't.»). **Esc dos veces** -> NO inmediato.
+
+El estado compartido marca `phase: "confirming"` y `say` con la pregunta,
+para que el overlay la muestre.
+
 ## Estado compartido (para el overlay)
 
 Mientras corre, Freefall escribe `$XDG_RUNTIME_DIR/freefall/status.json`

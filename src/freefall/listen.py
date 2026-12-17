@@ -17,6 +17,10 @@ another until Ctrl+C or SIGTERM ends the session.
   - half-duplex: while Freefall speaks (a say_command process is alive) mic
     chunks are dropped, plus a short tail, so Piper's voice is never
     transcribed as an order.
+  - confirmations (closing a window, the gate's always-ask, the model's
+    `ask "...?"`) are asked BY VOICE and in the desktop dialog in parallel
+    (src/freefall/listen_confirm.py): the next final utterance is consumed
+    as the answer, never run as an order or taken as a correction.
 
 The status file (src/freefall/status.py) is written for the whole session:
 VAD start -> hearing, partial -> partial text, idle -> listening, and the
@@ -139,13 +143,19 @@ async def _process_order(session, text: str, from_partial: bool, feed, out) -> s
 
 
 async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
-                     rules: RuleBook | None = None, lang: str = "es") -> int:
+                     rules: RuleBook | None = None, lang: str = "es",
+                     answers=None) -> int:
     """Consume orders one at a time, serially: never two brain.run at once.
 
     `orders` carries (kind, text) pairs — "intent" (a partial judged
     addressed, may start a task only when idle), "final" (a full
     utterance), "snap" (a finger-snap/clap detection), plus the control
     pairs "stop" (Ctrl+C/SIGTERM) and "dead" (the microphone stopped).
+
+    `answers` (an `AnswerSlot`, the pending-question slot of a voice
+    confirmation): while a question is open, EVERY final fed to the slot is
+    the answer and is consumed before any other handling — it is never an
+    order, never a correction, never a rule.
 
     With `rules` (the session's voice rules) every FINAL utterance is also
     matched against the rule grammar, idle or busy: setting, clearing or
@@ -333,6 +343,10 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             if kind == "dead":
                 exit_code = 2
             break
+        if answers is not None and answers.feed(kind, text):
+            # The answer to an open voice confirmation: consumed here, before
+            # any other handling — never an order, a correction or a rule.
+            continue
         if kind == "snap":
             # A finger-snap/clap detection: fire the sound rule's action (no
             # model call recognized it). At the top of the loop the agent is
@@ -412,6 +426,11 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                     # Heard in the instant the order ended: a new order.
                     held = (kind2, text2)
                     break
+                if answers is not None and answers.feed(kind2, text2):
+                    # The voice confirmation's answer arrived while the order
+                    # runs (it always does: a confirmation lives inside the
+                    # run): consumed, never a rule match or a correction.
+                    continue
                 # Rules match while busy too: a rule utterance is
                 # acknowledged, a fired trigger or a snap is queued after
                 # the current order; only ordinary words reach dispatch_busy
@@ -486,9 +505,18 @@ async def run_listen(args, cfg) -> int:
     feed = StatusFeed(lang=lang)
     feed.start()
     session.brain.on_status = feed.apply
+    # Confirmations BY VOICE: the gate's confirmer (and the ask path, which
+    # goes through the same gate.confirm) never falls back to the terminal
+    # [y/N] prompt in a listen session — the user is across the room.
+    from .listen_confirm import install_voice_confirm
+    slot = install_voice_confirm(session, feed, out, lang)
     stt = make_stt(cfg.stt, cfg, language=lang)
     out(f"listen: mic open, lang={lang}" + (f", wake={wake!r}" if wake else "") + f" | status: {feed.path}")
     out("Esc x2 stops the current order; Ctrl+C ends the session")
+    out("Confirmaciones por voz: Freefall pregunta «¿...? Di sí o no.» y responde tu por voz "
+        "(o con el diálogo del escritorio); 20 s sin respuesta es un NO" if lang == "es" else
+        "Voice confirmations: Freefall asks «...? Say yes or no.» and you answer by voice "
+        "(or with the desktop dialog); no answer in 20 s is a NO")
     out('Voice rules (session-only): "a partir de ahora, cuando diga X, Y" / '
         '"from now on, when I say X, Y"; "qué reglas hay" lists, "olvida las reglas" clears')
 
@@ -574,7 +602,7 @@ async def run_listen(args, cfg) -> int:
     exit_code = 0
     try:
         exit_code = await order_loop(session, orders, wake=wake, feed=feed, out=out,
-                                     rules=book, lang=lang)
+                                     rules=book, lang=lang, answers=slot)
     finally:
         pipe_task.cancel()
         await asyncio.gather(pipe_task, return_exceptions=True)

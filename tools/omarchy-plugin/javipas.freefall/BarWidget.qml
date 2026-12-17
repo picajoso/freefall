@@ -118,6 +118,15 @@ BarWidget {
       var room = root.barBudget - hint.length - 1  // the space between them
       return root.elide(s.say, Math.max(room, 8)) + " " + hint
     }
+    if (s.hint !== "") {
+      // A wake-word miss is visible (Task N): the heard words (in partial)
+      // plus the hint the writer sent in the session's language
+      // («empieza con «Freefall»»), ~4 s after the miss. The hint is short
+      // and always fully visible; the words are what gives way.
+      var words = s.partial !== "" ? s.partial : text
+      var room2 = root.barBudget - s.hint.length - 1
+      return root.elide(words, Math.max(room2, 8)) + " " + s.hint
+    }
     if (text === "") text = root.phaseName()
     return text
   }
@@ -179,6 +188,7 @@ BarWidget {
       { label: strings.t("popup.action"), value: s.action },
       { label: strings.t("popup.say"), value: s.say },
       { label: strings.t("popup.prompt"), value: s.prompt },
+      { label: strings.t("popup.hint"), value: s.hint },
       { label: strings.t("popup.result"), value: root.resultText() },
       { label: strings.t("popup.lang"), value: s.lang }
     ]

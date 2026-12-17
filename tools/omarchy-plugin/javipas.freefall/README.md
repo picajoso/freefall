@@ -53,9 +53,10 @@ vivo:
 
 El texto de la barra se recorta a ~60 caracteres. Con una pregunta abierta,
 esa misma cota se reparte: la pregunta es lo que cede primero (se recorta con
-elipsis) y el `prompt` —corto— se ve siempre entero. Si el archivo falta, no
-se puede leer o su `ts` envejece (más de 30 s fuera de `idle`/`listening`,
-más de 120 s dentro), el widget se oculta por completo.
+elipsis) y el `prompt` —corto— se ve siempre entero. Igual con el `hint` de
+una palabra clave faltante: las palabras oídas ceden y el hint se ve entero.
+Si el archivo falta, no se puede leer o su `ts` envejece (más de 30 s fuera de
+`idle`/`listening`, más de 120 s dentro), el widget se oculta por completo.
 
 ## Resaltado de la ventana objetivo
 
@@ -110,7 +111,8 @@ Lo escribe Freefall (rama `ff/*` del cerebro) y lo lee este widget:
  "action": "última línea ejecutada, p.ej. click 950 57", "say": "última frase dicha",
  "result": "done|failed|stopped|unverified|",
  "target": {"x": 12, "y": 56, "w": 1261, "h": 1372, "label": "Firefox"},
- "prompt": "sí / no"}
+ "prompt": "sí / no",
+ "hint": "empieza con «Freefall»"}
 ```
 
 Escritura atómica (`status.json.tmp` + `os.replace`), UTF-8, como máximo
@@ -132,6 +134,14 @@ corta de texto no confiable (≤40 caracteres) que se dibuja con
 `Text.PlainText`; Freefall la escribe junto a `say` mientras la pregunta está
 abierta y la borra en cuanto se oye una respuesta (la clave sale del
 documento, no queda en `null`).
+
+`hint` es opcional (la versión del esquema sigue siendo 1): lo que la barra
+muestra DESPUÉS de unas palabras que le faltaron la palabra clave — las
+palabras oídas (en `partial`, fase `listening`) más un hint en el idioma de
+la sesión («empieza con «Freefall»»; EN «start with «Freefall»»). Misma
+cota que `prompt` (≤40 caracteres, texto no confiable, `Text.PlainText`);
+Freefall lo escribe ~4 s tras el fallo y lo borra solo (con las palabras,
+salvo que el micrófono ya haya escrito un `partial` más nuevo).
 
 ## Texto no confiable
 
@@ -155,6 +165,8 @@ como no confiable:
 - El `prompt` de la barra se valida como cadena y se acota a 40 caracteres
   (la cota del contrato); un valor ausente, nulo o que no es cadena se lee
   como vacío y la barra vuelve al nombre de la fase en vez de dibujar basura.
+- El `hint` recorre el mismo camino: cadena ≤40 caracteres, ausente/nulo/no
+  cadena se lee como vacío.
 
 ## Probar sin Freefall
 
@@ -163,6 +175,7 @@ como no confiable:
 ```sh
 tools/omarchy-plugin/fake-status.sh hearing          # en la ruta del contrato
 tools/omarchy-plugin/fake-status.sh markup           # muestra con markup
+tools/omarchy-plugin/fake-status.sh no-wake           # palabras sin palabra clave + hint
 tools/omarchy-plugin/fake-status.sh confirming-target  # fase confirming + prompt
                                                       # + target sobre la ventana
                                                       # enfocada
@@ -181,6 +194,11 @@ omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
 # la pregunta con su prompt («— responde: sí / no»):
 omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
   --set statusPath=$XDG_RUNTIME_DIR/freefall/samples/confirming-target.json
+
+# las palabras que le faltaron la palabra clave, con su hint
+# («empieza con «Freefall»») después:
+omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
+  --set statusPath=$XDG_RUNTIME_DIR/freefall/samples/no-wake.json
 ```
 
 La muestra `confirming*` envejece a los 30 s (la misma regla de staleness del

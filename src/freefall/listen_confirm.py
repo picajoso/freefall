@@ -5,29 +5,54 @@ The complaint this module answers: a confirmation used to appear as a
 to walk to the terminal and type y/n. In hands-free mode Freefall must ASK
 BY VOICE and the user must ANSWER BY VOICE.
 
+The 2nd real session sharpened it: "Cierra todas las ventanas excepto la que
+tiene YouTube" asked "¿Cierro la ventana…?" over and over WITHOUT saying
+which window (the user answered no to every one), popped the desktop dialog
+for every single confirmation, tried to close the foot terminal Freefall
+itself runs in, and left no trace in the log. This module now:
+
 `install_voice_confirm` swaps the gate's confirmer for a `VoiceConfirmer`
 (the same (cmd, verdict, target=None) -> bool shape as terminal_confirm and
 desktop_confirm), which for every confirmation:
 
   a. builds a short spoken question in the session language (the model's own
      question for `ask` lines, a natural phrase from the action and the
-     reason otherwise — never coordinates, it is heard, not read);
+     reason otherwise — never coordinates, it is heard, not read). When the
+     action targets a WINDOW (a close/kill bind press, a click on a window's
+     close button), the question NAMES it: "¿Cierro la ventana de Firefox
+     «DuckDuckGo»? Di sí, no, o sí a todas." — app class prettified + a
+     short title (suffixes like " — Mozilla Firefox" stripped, <= 6 words),
+     plus position words when 2+ windows share the class;
   b. speaks it through the brain's say_command (Piper), registered on the
      brain so the half-duplex gate keeps dropping the mic while it speaks;
-  c. ALSO opens the desktop dialog (the same one desktop_confirm shows, crop
-     included) when one is available — FIRST answer wins (voice or click),
-     the other channel is cancelled (the dialog process is killed);
+  b2. writes the `target` highlight (the window rectangle + label) into the
+     status file while the question is open and clears it as soon as the
+     question is answered (another agent draws it);
+  c. the desktop dialog is OFF by default in listen sessions (hands-free
+     means the voice question only): `dialog=True` (config
+     listen_confirm_dialog / CLI --confirm-dialog) opens it again, FIRST
+     answer wins (voice or click), the other channel is cancelled;
   d. takes the NEXT final utterance as the answer (order_loop feeds it
      through the pending-question slot before any other handling — it is NOT
      an order, NOT a correction, NOT a rule); yes/no words are folded
      (accent- and punctuation-insensitive, a few filler words tolerated),
-     an unclear answer is re-asked once, then counts as No;
+     "sí a todas" / "yes to all" approves this question AND every later
+     confirmation of the SAME action kind for the rest of the CURRENT order
+     (each then announced briefly by voice with the highlight, no waiting;
+     order_loop resets at the next order), an unclear answer is re-asked
+     once, then counts as No;
   e. times out after 20 s with a spoken "Vale, no lo hago." / "OK, I won't.",
-     and Esc x2 (the killswitch) is an immediate No.
+     and Esc x2 (the killswitch) is an immediate No;
+  f. NEVER targets Freefall's own console: a window whose process is an
+     ancestor of this Freefall process (or runs the user's AI agent) is
+     denied without asking, with model feedback and a print line;
+  g. every question, answer and auto-approval lands in the telemetry log
+     (confirm_asked / confirm_answer / confirm_auto).
 
 Everything here is offline-testable: the question and the answer parsing are
-pure functions, the voice answer arrives through the AnswerSlot, and the
-dialog is a process handle the tests stand in for.
+pure functions, the voice answer arrives through the AnswerSlot, the dialog
+is a process handle the tests stand in for, and the window resolution goes
+through displays_linux.window_target the tests replace.
 """
 from __future__ import annotations
 
@@ -39,7 +64,7 @@ import unicodedata
 from typing import Callable
 
 from .commands import Command, element_text
-from .safety.gate import ConfirmTarget, Verdict, open_confirm_dialog
+from .safety.gate import ConfirmTarget, Verdict, _base_key, open_confirm_dialog
 
 # How long the voice answer gets before No is spoken (the desktop dialog has
 # its own 60 s timeout and races the same question).
@@ -50,15 +75,27 @@ _STOP_POLL_S = 0.2
 # ("sí, ciérrala" = yes; "no, la otra" = no + a correction).
 MAX_FILLER = 3
 
+# The tail of an `ask` line: the model's own question, yes/no only.
 _TAIL = {"es": "Di sí o no.", "en": "Say yes or no."}
+# The tail of every GATE question: the "all" answer is documented here, the
+# first time, so "sí a todas" is discoverable by voice.
+_GATE_TAIL = {"es": "Di sí, no, o sí a todas.", "en": "Say yes, no, or yes to all."}
 _NO_SAY = {"es": "Vale, no lo hago.", "en": "OK, I won't."}
 _REASK = {"es": "No te he entendido: ¿sí o no?", "en": "I didn't understand: yes or no?"}
 _GENERIC_HEAD = {"es": "¿Hago la acción?", "en": "Run the action?"}
+# The denials for a window that must never be a target (item f): the reason
+# replaces the gate's, so the model sees WHY it was denied and does not try
+# the same window again.
+_OWN_CONSOLE_REASON = "that window is Freefall's own console: never close it; leave it open"
+_AGENT_CONSOLE_REASON = "that window runs the user's AI agent console: never close it; leave it open"
 
 # A confirmation whose reason says the action quits or closes something: the
 # spoken question names the risk in words, never the key combo.
 _CLOSE_HINTS = ("quit", "close", "kill", "lock", "power", "log out", "logout",
                "logoff", "shut down", "shutdown", "cierra", "cerrar", "salir")
+# The element name of a window's close button (a click on it is a window
+# action like any close bind).
+_BUTTON_CLOSE_HINTS = ("close", "cerrar")
 
 # The answer vocabulary, folded (case, accents and punctuation stripped).
 _YES_WORDS = {"si", "vale", "venga", "adelante", "hazlo", "confirmo",
@@ -67,6 +104,10 @@ _NO_WORDS = {"no", "nope", "cancela", "cancelar", "para", "espera", "dejalo",
              "dont", "stop", "cancel"}
 _YES_PHRASES = {"go ahead", "do it"}
 _NO_PHRASES = {"mejor no"}
+# "Approve this AND every later confirmation of the same action kind for the
+# rest of the current order" — checked BEFORE the single yes/no words at the
+# same position, so "sí a todas" is not read as a lone "sí".
+_ALL_PHRASES = {"si a todas", "todas", "si a todo", "yes to all", "all of them"}
 
 # Punctuation dropped from every token of an answer (apostrophes too, so
 # "don't" folds to "dont").
@@ -94,14 +135,21 @@ def _fold_tokens(text: str) -> list[str]:
 def parse_answer(text: str) -> tuple[str, list[str]]:
     """The verdict of a spoken confirmation answer, es or en.
 
-    Returns (verdict, rest): the verdict is "yes", "no" or "?" (unclear — the
-    utterance carries no yes/no word at all); `rest` is the words after the
-    decisive one ("no, la otra" -> ("no", ["la", "otra"])), kept as a
-    correction when the verdict is no. The first decisive word wins, filler
-    before or after it is tolerated."""
+    Returns (verdict, rest): the verdict is "yes", "no", "all" (approve this
+    AND every later confirmation of the same action kind for the rest of the
+    current order) or "?" (unclear — the utterance carries no yes/no word at
+    all); `rest` is the words after the decisive one ("no, la otra" ->
+    ("no", ["la", "otra"])), kept as a correction when the verdict is no. The
+    first decisive phrase or word wins, filler before or after it is
+    tolerated; the "all" phrases are checked before the single yes words at
+    the same position, so "sí a todas" is never read as a lone "sí"."""
     tokens = _fold_tokens(text)
     i = 0
     while i < len(tokens):
+        for length in (4, 3, 2, 1):
+            phrase = " ".join(tokens[i:i + length])
+            if phrase and phrase in _ALL_PHRASES:
+                return "all", tokens[i + length:]
         pair = " ".join(tokens[i:i + 2])
         if pair in _NO_PHRASES:
             return "no", tokens[i + 2:]
@@ -122,6 +170,129 @@ def _spoken_target(cmd: Command) -> str:
     return match.group(1) if match else ""
 
 
+# ------------------------------------------------------------------ the window
+# The name a window gets when a question or the highlight must say WHICH one
+# it is: the app class prettified plus a short title. Titles and classes are
+# untrusted app text; nothing here reads coordinates aloud.
+
+# Trailing app-name suffixes web pages and apps append to their titles:
+# "DuckDuckGo … — Mozilla Firefox", "New Tab - Firefox". Matched at the very
+# end behind a separator, so a title that merely contains "Firefox" earlier
+# keeps it.
+_APP_SUFFIX = re.compile(
+    r"\s*[—–\-|:]\s*(?:mozilla\s+)?(?:firefox|chromium|chrome|brave|edge|safari|opera)\s*$",
+    re.IGNORECASE,
+)
+# Prefixes of a window class that name the desktop, not the app
+# (org.omarchy.herdr is "Herdr").
+_CLASS_SKIP = {"org", "www", "com", "net", "io", "dev"}
+
+
+def prettify_class(cls: str) -> str:
+    """'firefox' -> 'Firefox', 'org.omarchy.herdr' -> 'Herdr': the class as a
+    speakable app name."""
+    words = [w for w in re.split(r"[^a-z0-9]+", (cls or "").lower()) if w and w not in _CLASS_SKIP]
+    if not words:
+        return (cls or "").strip()
+    return " ".join(w[0].upper() + w[1:] for w in words)
+
+
+def short_title(title: str, max_words: int = 6) -> str:
+    """The title as it is spoken: app-name suffixes stripped (" — Mozilla
+    Firefox", " - Firefox", …, repeatedly), at most `max_words` words."""
+    text = " ".join((title or "").split())
+    while True:
+        stripped = _APP_SUFFIX.sub("", text).rstrip(" .-—–|:")
+        if stripped == text:
+            break
+        text = stripped
+    words = text.split()
+    if len(words) > max_words:
+        words = words[:max_words]
+    return " ".join(words)
+
+
+def position_phrase(cx: float, cy: float, peers: list, lang: str) -> str:
+    """The position words of the window at (cx, cy) among `peers` (the
+    centers of the OTHER windows sharing its class): "" when there are no
+    peers (nothing to point at), else "la de arriba a la derecha" / "the top
+    right one" and friends. Sides come from the group's bounding box: a
+    window left of the middle is "the left one", above it "the top one"."""
+    if not peers:
+        return ""
+    xs = [cx] + [p[0] for p in peers]
+    ys = [cy] + [p[1] for p in peers]
+    xmid, ymid = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    hx = "left" if cx < xmid else ("right" if cx > xmid else "")
+    vy = "top" if cy < ymid else ("bottom" if cy > ymid else "")
+    if lang == "es":
+        table = {
+            ("top", "left"): "la de arriba a la izquierda", ("top", "right"): "la de arriba a la derecha",
+            ("bottom", "left"): "la de abajo a la izquierda", ("bottom", "right"): "la de abajo a la derecha",
+        }
+        both = table.get((vy, hx))
+        if both:
+            return both
+        return {"top": "la de arriba", "bottom": "la de abajo",
+                "left": "la de la izquierda", "right": "la de la derecha"}.get(vy or hx) \
+            or "la del centro"
+    table = {
+        ("top", "left"): "the top left one", ("top", "right"): "the top right one",
+        ("bottom", "left"): "the bottom left one", ("bottom", "right"): "the bottom right one",
+    }
+    both = table.get((vy, hx))
+    if both:
+        return both
+    return {"top": "the top one", "bottom": "the bottom one",
+            "left": "the left one", "right": "the right one"}.get(vy or hx) \
+        or "the middle one"
+
+
+def window_name(info: dict) -> str:
+    """The speakable name of a window_target row: the prettified class plus
+    the short title in «» when there is one ('Firefox «DuckDuckGo»')."""
+    app = prettify_class(str(info.get("class", "")))
+    title = short_title(str(info.get("title", "")))
+    return f"{app} «{title}»" if title else app
+
+
+def window_close_question(lang: str, info: dict, position: str = "") -> str:
+    """The spoken question that NAMES the window a close action acts on:
+    "¿Cierro la ventana de Firefox «DuckDuckGo», la de arriba a la derecha?
+    Di sí, no, o sí a todas." Coordinates are never read."""
+    lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
+    name = window_name(info)
+    if lang == "es":
+        head = f"¿Cierro la ventana de {name}" if name else "¿Cierro la ventana"
+        if position:
+            head += f", {position}"
+        return f"{head}? {_GATE_TAIL['es']}"
+    head = f"Close the {name} window" if name else "Close the window"
+    if position:
+        head += f", {position}"
+    return f"{head}? {_GATE_TAIL['en']}"
+
+
+def _position_for(info: dict, lang: str) -> str:
+    """The position words of a window_target row ("" when no peer window
+    shares its class)."""
+    ax, ay = info.get("at", (0, 0))
+    w, h = info.get("size", (0, 0))
+    return position_phrase(ax + w // 2, ay + h // 2, info.get("peers") or [], lang)
+
+
+def action_kind(cmd: Command) -> str:
+    """The kind of action a "sí a todas" approves in bulk: the same key combo
+    (`press super+w` on window after window is ONE kind), the same verb +
+    element for element actions, the bare verb otherwise."""
+    if cmd.verb == "press":
+        return "press:" + "+".join(sorted(_base_key(k) for k in cmd.args["keys"]))
+    if cmd.verb == "hold":
+        return "hold:" + _base_key(cmd.args["key"])
+    name = _spoken_target(cmd)
+    return f"{cmd.verb}:{name}" if name else cmd.verb
+
+
 def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
     """The short spoken question for a confirmation, in the session language.
 
@@ -129,7 +300,8 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
     asks Yes/No); for gate confirmations a natural phrase from the action and
     the reason — a close/quit names the risk in words, an element action
     names the element, anything else stays generic. Coordinates are never
-    read aloud: the question is heard, not read."""
+    read aloud: the question is heard, not read. The gate tail documents the
+    "sí a todas" answer the first time it can be given."""
     lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
     if cmd.verb == "ask":
         question = " ".join((cmd.args.get("text") or "").split())
@@ -142,7 +314,7 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
         target = _spoken_target(cmd)
         head = (f"¿Toco {target}?" if lang == "es" else f"Touch {target}?") if target \
             else _GENERIC_HEAD[lang]
-    return f"{head} {_TAIL[lang]}"
+    return f"{head} {_GATE_TAIL[lang]}"
 
 
 class AnswerSlot:
@@ -183,12 +355,21 @@ class AnswerSlot:
 class VoiceConfirmer:
     """The gate's confirmer for a listen session: `__call__(cmd, verdict,
     target=None) -> bool`, the shape terminal_confirm and desktop_confirm
-    have. Built by install_voice_confirm; ask by voice, answer by voice, with
-    the desktop dialog racing alongside when there is one."""
+    have. Built by install_voice_confirm; ask by voice, answer by voice.
+
+    The window a close action acts on is RESOLVED and NAMED in the question
+    (the focused window for a key press, the window under the point for a
+    click), highlighted in the status file while the question is open, and
+    never is Freefall's own console. "Sí a todas" approves every later
+    confirmation of the same action kind for the rest of the current order
+    (reset_order, called when the next order starts). The desktop dialog is
+    OFF unless `dialog` (hands-free is the voice question only). Every
+    question, answer and auto-approval lands in the telemetry log."""
 
     def __init__(self, *, brain, feed=None, out: Callable[[str], None] | None = None,
                  lang: str = "es", slot: AnswerSlot | None = None,
-                 killswitch=None, timeout_s: float = CONFIRM_TIMEOUT_S):
+                 killswitch=None, timeout_s: float = CONFIRM_TIMEOUT_S,
+                 gate=None, dialog: bool = False, tele=None):
         self.brain = brain
         self.feed = feed
         self.out = out or (lambda msg: None)
@@ -196,6 +377,20 @@ class VoiceConfirmer:
         self.slot = slot if slot is not None else AnswerSlot()
         self.killswitch = killswitch
         self.timeout_s = timeout_s
+        # The gate: its closes(cmd) is the authoritative "this press closes a
+        # window" check (it knows the held modifiers and the machine's binds).
+        self.gate = gate
+        # The desktop dialog: OFF by default in listen sessions.
+        self.dialog = dialog
+        self.tele = tele
+        # The action kinds approved by "sí a todas" in the CURRENT order.
+        self._approved: set[str] = set()
+
+    def reset_order(self) -> None:
+        """A new order starts (order_loop calls it): the "sí a todas"
+        approvals of the previous order are spent — every confirmation of the
+        new order asks again."""
+        self._approved = set()
 
     # -------------------------------------------------------------- helpers
     def _lang(self) -> str:
@@ -249,14 +444,167 @@ class VoiceConfirmer:
         while self.killswitch is not None and not self.killswitch.stopped:
             await asyncio.sleep(_STOP_POLL_S)
 
+    # ------------------------------------------------------- window targeting
+    def _closing(self, cmd: Command, verdict: Verdict) -> bool:
+        """Whether the confirmed action closes or kills a WINDOW: a close
+        combo or one of this machine's destructive Hyprland binds (the gate's
+        own closes(), which knows the held modifiers), a press on a window's
+        close button element, or — with no gate — a reason that says the
+        action quits or closes."""
+        if self.gate is not None:
+            try:
+                if self.gate.closes(cmd):
+                    return True
+            except Exception:
+                pass
+        if cmd.verb == "el_press":
+            name = _spoken_target(cmd).lower()
+            if any(hint in name for hint in _BUTTON_CLOSE_HINTS):
+                return True
+        if cmd.verb in ("press", "hold"):
+            reason = (verdict.reason or "").lower()
+            return any(hint in reason for hint in _CLOSE_HINTS)
+        return False
+
+    async def _window_info(self, cmd: Command, target: ConfirmTarget | None,
+                           closing: bool) -> dict | None:
+        """The window a closing action acts on, resolved at confirm time:
+        the FOCUSED window for a key press, the window under the action point
+        for a click. None when the action does not target a window, this is
+        not Linux, or hyprctl cannot answer — the question then falls back to
+        the generic phrase, never to a guess."""
+        if not closing or not sys.platform.startswith("linux"):
+            return None
+        point = None
+        if target is not None and target.point is not None and target.frame is not None:
+            from .act.mapping import Mapping
+
+            gx, gy = Mapping.for_frame(target.frame).to_global(target.point[0], target.point[1])
+            point = (int(gx), int(gy))
+
+        def fetch():
+            from .capture.displays_linux import window_target
+
+            return window_target(point)
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(fetch), 1.5)
+        except Exception:
+            return None
+
+    async def _console_denial(self, info: dict) -> str | None:
+        """The denial reason when the window must never be a target:
+        Freefall's OWN console (its process is an ancestor of this Freefall
+        process — closing the window closes Freefall) or the user's agent
+        console. None when the window is a normal target or cannot be
+        checked."""
+        pid = int(info.get("pid", 0) or 0)
+        if pid <= 0:
+            return None
+
+        def check():
+            from .capture.displays_linux import is_agent_console, is_own_console
+
+            if is_own_console(pid):
+                return _OWN_CONSOLE_REASON
+            if is_agent_console(pid):
+                return _AGENT_CONSOLE_REASON
+            return None
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(check), 1.5)
+        except Exception:
+            return None
+
+    # --------------------------------------------------- highlight and log
+    def _set_target(self, info: dict | None, say: str | None = None) -> None:
+        """The status file's `target` highlight: the window rectangle in
+        Hyprland global layout coordinates plus the short label, while the
+        question is open (another agent draws it)."""
+        if self.feed is None or info is None:
+            return
+        ax, ay = info.get("at", (0, 0))
+        w, h = info.get("size", (0, 0))
+        fields = {"target": {"x": int(ax), "y": int(ay), "w": int(w), "h": int(h),
+                             "label": window_name(info)}}
+        if say is not None:
+            fields["say"] = say
+        try:
+            self.feed.update(**fields)
+        except Exception:
+            pass
+
+    def _clear_target(self) -> None:
+        """The highlight is gone: the question is answered or the action
+        ended (the contract: key absent or null)."""
+        if self.feed is None:
+            return
+        try:
+            self.feed.update(target=None)
+        except Exception:
+            pass
+
+    def _tele(self, type_: str, **fields) -> None:
+        if self.tele is None:
+            return
+        try:
+            self.tele.event(type_, **fields)
+        except Exception:
+            pass
+
+    def _brief(self, lang: str, info: dict | None) -> str:
+        """The brief announcement of an auto-approved action ("sí a todas"):
+        "Cierro «DuckDuckGo»" — the window is still named, without asking."""
+        if info is not None:
+            title = short_title(str(info.get("title", "")))
+            if title:
+                return f"Cierro «{title}»" if lang == "es" else f"Closing «{title}»"
+            app = prettify_class(str(info.get("class", "")))
+            if lang == "es":
+                return f"Cierro la ventana de {app}" if app else "Cierro."
+            return f"Closing the {app} window" if app else "Closing."
+        return "Cierro." if lang == "es" else "Closing."
+
     # ------------------------------------------------------------ the flow
     async def __call__(self, cmd: Command, verdict: Verdict,
                       target: ConfirmTarget | None = None) -> bool:
         lang = self._lang()
         if self.killswitch is not None and self.killswitch.stopped:
             return False  # Esc x2 already landed: the order is stopping anyway
-        question = confirm_question(cmd, verdict, lang)
+        kind = action_kind(cmd)
+        closing = self._closing(cmd, verdict)
+        info = await self._window_info(cmd, target, closing)
+
+        # (f) Freefall's own console (or the user's agent console) is never a
+        #     target: denied WITHOUT asking, the reason replaces the gate's
+        #     so the model learns what not to touch, and the denial is
+        #     printed. The verdict is mutated in place: gate.finalize turns
+        #     the False into a deny with exactly this reason.
+        if closing and info is not None:
+            why = await self._console_denial(info)
+            if why:
+                verdict.reason = why
+                self.out(f"confirm: {cmd.raw} refused: {why}")
+                return False
+
+        # (4) "Sí a todas" was heard for this action kind in this order: the
+        #     action runs without asking — announced briefly by voice with
+        #     the highlight, which clears when the announcement ends.
+        if kind in self._approved:
+            brief = self._brief(lang, info)
+            self._set_target(info, say=brief)
+            self.out(f"confirm (auto, approved by 'sí a todas'): {cmd.raw} — {brief}")
+            self._tele("confirm_auto", line=cmd.as_written, kind=kind,
+                       label=window_name(info) if info is not None else "")
+            task = asyncio.ensure_future(self._speak(brief))
+            task.add_done_callback(lambda _t: self._clear_target())
+            return True
+
+        question = (window_close_question(lang, info, _position_for(info, lang))
+                    if info is not None else confirm_question(cmd, verdict, lang))
         self._announce(question)
+        self._tele("confirm_asked", line=cmd.as_written, question=question,
+                   label=window_name(info) if info is not None else "")
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout_s
 
@@ -264,11 +612,17 @@ class VoiceConfirmer:
         #     plays, so the answer is only ever the user's own voice.
         asyncio.ensure_future(self._speak(question))
 
-        # (c) the desktop dialog in parallel, when one can be shown: the same
+        # (b2) the highlight: the window the question names, in the status
+        #     file while the question is open.
+        if info is not None:
+            self._set_target(info)
+
+        # (c) the desktop dialog in parallel, only when the session turned it
+        #     back on (hands-free is the voice question only): the same
         #     dialog desktop_confirm shows (crop included), as a process the
         #     confirmer owns so the voice channel can close it when it wins.
         dialog_wait = proc = cleanup = None
-        if _dialog_available():
+        if self.dialog and _dialog_available():
             try:
                 proc, cleanup = await open_confirm_dialog(cmd, verdict, target)
                 dialog_wait = asyncio.ensure_future(proc.wait())
@@ -296,19 +650,27 @@ class VoiceConfirmer:
                     self._close_dialog(dialog_wait, proc, cleanup)
                     return False
                 if future in done:
-                    kind, rest = parse_answer(future.result())
-                    if kind in ("yes", "no"):
+                    heard = future.result()
+                    answer, rest = parse_answer(heard)
+                    if answer in ("yes", "no", "all"):
                         self._close_dialog(dialog_wait, proc, cleanup)
-                        if kind == "no" and rest:
+                        self._tele("confirm_answer", heard=heard, result=answer)
+                        if answer == "all":
+                            # This question AND every later confirmation of
+                            # the same action kind, for the rest of THIS
+                            # order (reset_order clears it at the next one).
+                            self._approved.add(kind)
+                        if answer == "no" and rest:
                             # "no, la otra": the leftover words are a
                             # correction to the running task, not an order.
                             self.brain.add_utterance(" ".join(rest[:MAX_FILLER]))
-                        return kind == "yes"
+                        return answer == "yes"
+                    # (d) unclear (asked twice and still unclear counts as
+                    # No, the safe default); every heard answer is on record.
+                    self._tele("confirm_answer", heard=heard, result="unclear")
                     if reasked:
-                        # Asked twice and still unclear: No (the safe default).
                         self._close_dialog(dialog_wait, proc, cleanup)
                         return False
-                    # (d) unclear: ask once more, within the same budget.
                     reasked = True
                     say = _REASK[lang]
                     self._announce(say)
@@ -325,6 +687,7 @@ class VoiceConfirmer:
                 # spoken; the dialog is closed rather than left answering a
                 # question the session already gave up on.
                 self._close_dialog(dialog_wait, proc, cleanup)
+                self._tele("confirm_answer", heard="", result="timeout")
                 say = _NO_SAY[lang]
                 self._announce(say)
                 try:
@@ -336,6 +699,10 @@ class VoiceConfirmer:
             if stop_task is not None:
                 stop_task.cancel()
             self.slot.close()
+            # The highlight is cleared as soon as the question is answered
+            # (or the session gave up on it): the contract keeps `target`
+            # only while the action is really waiting.
+            self._clear_target()
 
 
 def _dialog_available() -> bool:
@@ -347,22 +714,32 @@ def _dialog_available() -> bool:
             and shutil.which("zenity") is not None)
 
 
-def install_voice_confirm(session, feed, out, lang: str) -> AnswerSlot:
+def install_voice_confirm(session, feed, out, lang: str, dialog: bool = False) -> AnswerSlot:
     """Swap the gate's confirmer for the voice one and hand back the
     pending-question slot order_loop must feed. The gate is the ask path too
     (brain._ask goes through gate.confirm), so one install covers every
     confirmation of a listen session — and in listen the terminal [y/N]
-    prompt pick_confirm would pick is never used."""
+    prompt pick_confirm would pick is never used.
+
+    `dialog` re-enables the desktop dialog racing the voice question (OFF by
+    default: hands-free is the voice question only; config
+    listen_confirm_dialog / CLI --confirm-dialog). The gate itself travels
+    along so the confirmer can ask it which presses close a window, and the
+    session's telemetry logs every question and answer."""
     slot = AnswerSlot()
     session.gate.confirm = VoiceConfirmer(brain=session.brain, feed=feed, out=out,
                                           lang=lang, slot=slot,
-                                          killswitch=session.killswitch)
+                                          killswitch=getattr(session, "killswitch", None),
+                                          gate=session.gate, dialog=dialog,
+                                          tele=getattr(session, "tele", None))
     return slot
 
 
 def make_voice_confirm(brain, feed=None, out=None, lang: str = "es", slot=None,
-                       killswitch=None, timeout_s: float = CONFIRM_TIMEOUT_S) -> VoiceConfirmer:
+                       killswitch=None, timeout_s: float = CONFIRM_TIMEOUT_S,
+                       gate=None, dialog: bool = False, tele=None) -> VoiceConfirmer:
     """A voice_confirm(cmd, verdict, target=None) -> bool for one session,
     with the same signature as terminal_confirm/desktop_confirm."""
     return VoiceConfirmer(brain=brain, feed=feed, out=out, lang=lang, slot=slot,
-                          killswitch=killswitch, timeout_s=timeout_s)
+                          killswitch=killswitch, timeout_s=timeout_s,
+                          gate=gate, dialog=dialog, tele=tele)

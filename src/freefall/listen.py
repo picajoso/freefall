@@ -18,9 +18,12 @@ another until Ctrl+C or SIGTERM ends the session.
     chunks are dropped, plus a short tail, so Piper's voice is never
     transcribed as an order.
   - confirmations (closing a window, the gate's always-ask, the model's
-    `ask "...?"`) are asked BY VOICE and in the desktop dialog in parallel
-    (src/freefall/listen_confirm.py): the next final utterance is consumed
-    as the answer, never run as an order or taken as a correction.
+    `ask "...?"`) are asked BY VOICE (src/freefall/listen_confirm.py): the
+    next final utterance is consumed as the answer, never run as an order or
+    taken as a correction. The desktop dialog is OFF by default (hands-free
+    is the voice question only; --confirm-dialog turns it back on). A close
+    action NAMES the window it acts on, highlights it in the status file,
+    and "sí a todas" approves the later confirmations of the same kind.
 
 The status file (src/freefall/status.py) is written for the whole session:
 VAD start -> hearing, partial -> partial text, idle -> listening, and the
@@ -401,6 +404,12 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         from_partial = kind == "intent"
         awaiting_final = from_partial
         expect_final = from_partial
+        # A new order spends the previous one's "sí a todas" approvals: the
+        # bulk answer covers the rest of the CURRENT order only.
+        confirmer = getattr(getattr(session, "gate", None), "confirm", None)
+        reset = getattr(confirmer, "reset_order", None)
+        if callable(reset):
+            reset()
         # Esc x2 stops the CURRENT task only: re-arm before the next order so
         # a stop that landed while idle (or ended the previous one) never
         # breaks the next one.
@@ -507,16 +516,25 @@ async def run_listen(args, cfg) -> int:
     session.brain.on_status = feed.apply
     # Confirmations BY VOICE: the gate's confirmer (and the ask path, which
     # goes through the same gate.confirm) never falls back to the terminal
-    # [y/N] prompt in a listen session — the user is across the room.
+    # [y/N] prompt in a listen session — the user is across the room. The
+    # desktop dialog is OFF by default here: hands-free means the voice
+    # question only (--confirm-dialog or listen_confirm_dialog = true turn
+    # the dialog back on, racing the voice answer).
     from .listen_confirm import install_voice_confirm
-    slot = install_voice_confirm(session, feed, out, lang)
+    confirm_dialog = (bool(getattr(cfg, "listen_confirm_dialog", False))
+                      or bool(getattr(args, "confirm_dialog", False)))
+    slot = install_voice_confirm(session, feed, out, lang, dialog=confirm_dialog)
     stt = make_stt(cfg.stt, cfg, language=lang)
     out(f"listen: mic open, lang={lang}" + (f", wake={wake!r}" if wake else "") + f" | status: {feed.path}")
     out("Esc x2 stops the current order; Ctrl+C ends the session")
-    out("Confirmaciones por voz: Freefall pregunta «¿...? Di sí o no.» y responde tu por voz "
-        "(o con el diálogo del escritorio); 20 s sin respuesta es un NO" if lang == "es" else
-        "Voice confirmations: Freefall asks «...? Say yes or no.» and you answer by voice "
-        "(or with the desktop dialog); no answer in 20 s is a NO")
+    if lang == "es":
+        out("Confirmaciones por voz: Freefall pregunta «¿...? Di sí, no, o sí a todas.» y responde "
+            "tu por voz; 20 s sin respuesta es un NO"
+            + (" (también hay diálogo del escritorio)" if confirm_dialog else ""))
+    else:
+        out("Voice confirmations: Freefall asks «...? Say yes, no, or yes to all.» and you answer "
+            "by voice; no answer in 20 s is a NO"
+            + (" (the desktop dialog is shown too)" if confirm_dialog else ""))
     out('Voice rules (session-only): "a partir de ahora, cuando diga X, Y" / '
         '"from now on, when I say X, Y"; "qué reglas hay" lists, "olvida las reglas" clears')
 

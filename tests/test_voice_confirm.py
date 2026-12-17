@@ -56,13 +56,25 @@ def _no_desktop_dialog(monkeypatch):
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
 
 
-def make_confirmer(*, lang="es", timeout_s=20.0, killswitch=None):
+@pytest.fixture(autouse=True)
+def _no_window_target(monkeypatch):
+    """The questions of these tests never name a window: hyprctl is not part
+    of an offline test, and the confirmer must ask the generic phrase when
+    the window cannot be resolved (never on a guess). The confirm-ux tests
+    replace this with a fake window on purpose."""
+    from freefall.capture import displays_linux
+
+    monkeypatch.setattr(displays_linux, "window_target", lambda point=None: None)
+
+
+def make_confirmer(*, lang="es", timeout_s=20.0, killswitch=None, dialog=False):
     brain = StubBrain()
     feed = NullFeed()
     lines: list[str] = []
     slot = AnswerSlot()
     confirmer = VoiceConfirmer(brain=brain, feed=feed, out=lines.append, lang=lang,
-                               slot=slot, killswitch=killswitch, timeout_s=timeout_s)
+                               slot=slot, killswitch=killswitch, timeout_s=timeout_s,
+                               dialog=dialog)
     return confirmer, brain, feed, lines, slot
 
 
@@ -87,8 +99,9 @@ def test_a_close_confirmation_is_a_natural_phrase_not_the_key_combo():
     cmd = parse_line("press cmd+q")
     es = confirm_question(cmd, Verdict("confirm", "quits or closes: cmd+q"), "es")
     en = confirm_question(cmd, Verdict("confirm", "quits or closes: cmd+q"), "en")
-    assert es == "¿Cierro la ventana o la aplicación? Di sí o no."
-    assert en == "Close the window or quit the app? Say yes or no."
+    # the tail documents the "sí a todas" bulk answer the first time
+    assert es == "¿Cierro la ventana o la aplicación? Di sí, no, o sí a todas."
+    assert en == "Close the window or quit the app? Say yes, no, or yes to all."
     # the combo and the raw line are never read aloud
     assert "cmd" not in es and "+" not in es and "press" not in en
 
@@ -100,8 +113,8 @@ def test_an_element_action_names_the_element_not_the_coordinates():
                   raw='el_press #3')
     es = confirm_question(cmd, Verdict("confirm", "risk 0.83 >= 0.6"), "es")
     en = confirm_question(cmd, Verdict("confirm", "risk 0.83 >= 0.6"), "en")
-    assert es == '¿Toco Send? Di sí o no.'
-    assert en == "Touch Send? Say yes or no."
+    assert es == '¿Toco Send? Di sí, no, o sí a todas.'
+    assert en == "Touch Send? Say yes, no, or yes to all."
 
 
 def test_a_pixel_click_never_reads_the_coordinates():
@@ -109,7 +122,7 @@ def test_a_pixel_click_never_reads_the_coordinates():
     q = confirm_question(cmd, Verdict("confirm", "risk 0.83 >= 0.6"), "es")
     assert not any(c.isdigit() for c in q)
     assert "950" not in q and "57" not in q
-    assert q == "¿Hago la acción? Di sí o no."  # nothing speakable to say
+    assert q == "¿Hago la acción? Di sí, no, o sí a todas."  # nothing speakable to say
 
 
 # ---------------------------------------------------------- the answer words
@@ -321,7 +334,9 @@ def desktop(monkeypatch, tmp_path):
 
 
 def test_the_dialog_answering_first_cancels_the_voice_wait(desktop):
-    confirmer, brain, feed, lines, slot = make_confirmer()
+    # The dialog races the voice only when the session turned it back on
+    # (--confirm-dialog): OFF by default in listen, hands-free is voice only.
+    confirmer, brain, feed, lines, slot = make_confirmer(dialog=True)
     cmd = parse_line("click 640 360")
 
     async def main():
@@ -336,7 +351,7 @@ def test_the_dialog_answering_first_cancels_the_voice_wait(desktop):
 
 
 def test_a_dialog_no_answers_first_too(desktop):
-    confirmer, brain, feed, lines, slot = make_confirmer()
+    confirmer, brain, feed, lines, slot = make_confirmer(dialog=True)
     cmd = parse_line("click 640 360")
 
     async def main():
@@ -351,7 +366,7 @@ def test_a_dialog_no_answers_first_too(desktop):
 def test_a_voice_answer_kills_the_open_dialog(desktop):
     # First answer wins: the voice answer closes the dialog (the process is
     # killed), it never stays open on a question already answered.
-    confirmer, brain, feed, lines, slot = make_confirmer()
+    confirmer, brain, feed, lines, slot = make_confirmer(dialog=True)
     cmd = parse_line("click 640 360")
 
     async def main():

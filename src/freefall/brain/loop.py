@@ -1435,6 +1435,8 @@ class Brain:
             timing.dispatched_t = self.clock.now()
             self._finish_timing(timing)
             return
+        self._status("acting", action=cmd.raw)  # like every mutating line: the
+        # status bar shows what is happening while a recording blocks.
         try:
             if verb == "snap":
                 region = ((cmd.args["x1"], cmd.args["y1"], cmd.args["x2"], cmd.args["y2"])

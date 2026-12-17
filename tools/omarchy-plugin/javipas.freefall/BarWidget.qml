@@ -174,10 +174,12 @@ BarWidget {
   // For the two sinks whose text format the plugin cannot set: WidgetButton's
   // label and the bar tooltip. Both render PlainText in this shell, but the
   // shell owns them and may not stay that way, so markup-shaped text from
-  // speech is neutralized before it gets there.
+  // speech is neutralized before it gets there: '<' and '>' become the
+  // angle-quote glyphs, which can never open a tag under any text format,
+  // while everything else (including '&') reads exactly as written.
   function neutralize(value) {
     var text = boundedText(value)
-    return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    return text.replace(/</g, "‹").replace(/>/g, "›")
   }
 
   property bool popupOpen: false

@@ -5,7 +5,11 @@ final utterance addressed to the agent is an order, and orders run one after
 another until Ctrl+C or SIGTERM ends the session.
 
   - idle  -> a new task: instant.match first, else brain.run; the order is a
-             TaskStore task, activated before the run and done after it.
+             TaskStore task, activated before the run and done after it. A
+             stop word while idle is a NO-OP ("No estoy haciendo nada"):
+             nothing is running, and a lone "Para." must never become an
+             order (the live failure: the model then clicked the terminal
+             running freefall-listen and pressed ctrl+c in it).
   - busy  -> a stop word ("para", "stop", "detente", "cancela", "basta",
              "cancel") interrupts and stops the running task; anything else
              goes to the decider's `new_request` question: a NEW, different
@@ -412,6 +416,21 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # same words as a new order. (VoicePipeline pairs every final
             # with the intent that preceded it for the same utterance.)
             expect_final = False
+            continue
+        if kind == "final" and is_stop_word(text):
+            # A stop word while IDLE is a no-op (the live failure: "Para."
+            # heard idle became a planner order and the model clicked the
+            # terminal running `freefall-listen` and pressed ctrl+c in
+            # it): nothing is running, there is nothing to stop — say so
+            # and never start an order. (While busy, dispatch_busy stops
+            # the task instead; this only guards the idle path.)
+            say = "No estoy haciendo nada." if lang == "es" else "Nothing to stop."
+            heard("stop_word", text)
+            out(say)
+            try:
+                feed.update(say=say)
+            except Exception:
+                pass
             continue
         # Idle: this order starts a new task.
         from_partial = kind == "intent"

@@ -20,6 +20,15 @@ say_command = "/home/YOU/.local/share/freefall-tts/venv/bin/python -I /home/YOU/
 Language: `FREEFALL_UI_LANG=es|en` (the dictation launcher sets it). Voices:
 `FREEFALL_TTS_VOICE_ES`, `FREEFALL_TTS_VOICE_EN`.
 
+## Bluetooth warm-up
+
+A Bluetooth sink resuming from suspend swallows the first words of the
+speech (the 6th real session: Piper ran, the transport was re-acquiring, the
+user heard nothing). So `freefall_say.py` writes a short silence in front of
+the speech in the WAV: `FREEFALL_TTS_LEAD_MS` milliseconds — default **300**
+when the default sink's `node.name` starts with `bluez_output`, else **0**.
+The env value (a non-negative integer) wins; `0` disables the warm-up.
+
 Multi-speaker voices take a `:speaker` suffix — a name from the voice's
 `speaker_id_map` in its `.onnx.json` (e.g. `:F` or `:M`) or a speaker
 number:

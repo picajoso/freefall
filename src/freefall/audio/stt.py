@@ -42,21 +42,29 @@ def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
 
 
 class OpenAITranscription:
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai"):
+    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai",
+                 language: str | None = None):
         self.model = model
         self.name = f"{vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
         self.last_ms = 0.0
+        # Language sent with every request to servers that honour it (the
+        # local STT server reads the `language` form field, tools/local-stt).
+        # None = the request carries no language and the server decides.
+        self.language = language
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if not self._key and not _is_loopback_url(self.base_url):
             raise RuntimeError(f"no API key for STT {self.name}")
+        data = {"model": self.model, "response_format": "json"}
+        if self.language:
+            data["language"] = self.language
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
             f"{self.base_url}/audio/transcriptions",
             headers={"authorization": f"Bearer {self._key}"} if self._key else {},
-            data={"model": self.model, "response_format": "json"},
+            data=data,
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
             timeout=httpx.Timeout(30.0),
         )
@@ -141,15 +149,19 @@ class FakeSTT:
         return " ".join(words[:n])
 
 
-def make_stt(spec: str, config: Config) -> STT:
+def make_stt(spec: str, config: Config, language: str | None = None) -> STT:
+    """Build the recognizer for `spec`. `language` (e.g. "es") is sent to the
+    OpenAI-compatible servers that accept a language hint; Gemini and the
+    fake STT ignore it (the Gemini prompt already says "transcribe verbatim")."""
     vendor, model = split_spec(spec)
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "local":
         return OpenAITranscription(model, config.api_key(vendor),
-                                   config.base_url(vendor) or LOCAL_STT_URL, vendor)
+                                   config.base_url(vendor) or LOCAL_STT_URL, vendor, language=language)
     if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor)
+        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor,
+                                   language=language)
     if vendor == "gemini":
         return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"))
     raise ValueError(f"unknown STT {spec!r}")

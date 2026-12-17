@@ -50,6 +50,20 @@ class VoicePipeline:
     events: list[VoiceEvent] = field(default_factory=list)
     on_intent: Callable[[str], Awaitable[None] | None] | None = None
     on_final: Callable[[str], Awaitable[None] | None] | None = None
+    # Optional hooks for hands-free mode (freefall listen): on_start fires
+    # when the VAD opens an utterance, on_partial with every partial
+    # transcript. Both are fire-and-forget: an exception in one never stops
+    # the pipeline.
+    on_start: Callable[[], None] | None = None
+    on_partial: Callable[[str], None] | None = None
+
+    def _hook(self, cb, *args) -> None:
+        if cb is None:
+            return
+        try:
+            cb(*args)
+        except Exception:
+            pass
 
     async def _addressed(self, text: str, partial: bool = False) -> tuple[float | None, float]:
         """P(addressed to agent). For partials, batch `intent_complete` in the
@@ -93,6 +107,7 @@ class VoicePipeline:
             stt_ms = (time.perf_counter() - t0) * 1000
             ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
             self.events.append(ev)
+            self._hook(self.on_partial, text)
             if self._fired or len(text.split()) < self.min_words_for_intent:
                 return
             p, dms = await self._addressed(text, partial=True)
@@ -124,6 +139,7 @@ class VoicePipeline:
                     if ev.kind == "start":
                         last_partial = time.monotonic()
                         self._fired = False
+                        self._hook(self.on_start)
                     elif ev.kind == "speech":
                         if time.monotonic() - last_partial >= self.partial_every_s and (pending is None or pending.done()):
                             last_partial = time.monotonic()

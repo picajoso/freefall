@@ -71,7 +71,11 @@ def test_the_question_names_the_resolved_window(monkeypatch):
         return await asyncio.wait_for(task, 5)
 
     assert asyncio.run(main()) is True
-    assert brain.spoken[0] == f"¿Cierro la ventana de {LABEL}? Di sí, no, o sí a todas."
+    # evidence item 3: the class as the user names the app and the title cut
+    # to 4 words (never a prompt or a path) — a SHORT question
+    assert brain.spoken[0] == ("¿Cierro la ventana de navegador Firefox"
+                               " «DuckDuckGo - Protección. Privacidad»?"
+                               " Di sí, no, o sí a todas.")
 
 
 def test_the_target_is_written_while_confirming_and_cleared_right_after(monkeypatch):

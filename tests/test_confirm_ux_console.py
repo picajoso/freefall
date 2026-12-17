@@ -108,7 +108,7 @@ def test_a_normal_window_is_still_asked(monkeypatch):
         return await asyncio.wait_for(task, 5)
 
     assert asyncio.run(main()) is True
-    assert brain.spoken[0].startswith("¿Cierro la ventana de Firefox")
+    assert brain.spoken[0].startswith("¿Cierro la ventana de navegador Firefox")
 
 
 def test_a_non_closing_action_never_consults_the_guard(monkeypatch):

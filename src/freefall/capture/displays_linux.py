@@ -452,6 +452,30 @@ def focused_window_detail() -> str | None:
     return f'{win["class"]} "{title}"' + (f", running {' > '.join(inside)}" if inside else "")
 
 
+def desktop_box() -> tuple[int, int, int, int] | None:
+    """The bounding box (x0, y0, x1, y1) of all enabled monitors in Hyprland
+    LOGICAL coordinates — the same space clients' at/size live in. The spoken
+    confirmation question points at a window relative to the SCREEN ("de
+    abajo a la derecha"), never at raw coordinates. None when the monitors
+    cannot be read (no Hyprland session): the question then falls back to
+    the title, never on a guess."""
+    monitors = _hyprctl_json(["monitors", "-j"])
+    x0s, y0s, x1s, y1s = [], [], [], []
+    for m in monitors:
+        if not isinstance(m, dict) or m.get("disabled"):
+            continue
+        scale = float(m.get("scale") or 1.0) or 1.0
+        x, y = float(m.get("x", 0)), float(m.get("y", 0))
+        w, h = float(m.get("width", 0)) / scale, float(m.get("height", 0)) / scale
+        x0s.append(x)
+        y0s.append(y)
+        x1s.append(x + w)
+        y1s.append(y + h)
+    if not x0s:
+        return None
+    return int(min(x0s)), int(min(y0s)), int(max(x1s)), int(max(y1s))
+
+
 def _window_row(c: dict) -> dict:
     """One client as the window-target row the confirmation needs: class,
     title (untrusted app text), the rectangle in Hyprland GLOBAL layout
@@ -519,6 +543,13 @@ def window_target(point: tuple[int, int] | None = None) -> dict | None:
     # item 5 — "la primera de las tres"); the grouping is the caller's, the
     # geometry is this module's.
     row["class_rows"] = class_rows
+    # The desktop bounding box (logical px): the spoken question points at
+    # the window relative to the SCREEN ("de abajo a la derecha"), the
+    # primary disambiguator. None when the monitors cannot be read.
+    try:
+        row["screen"] = desktop_box()
+    except Exception:
+        row["screen"] = None
     return row
 
 

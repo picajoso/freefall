@@ -33,6 +33,68 @@ freefall run --voice --dry-run                          # una orden, como siempr
 La primera orden puede tardar en oírse mientras el modelo STT carga
 (arranque en frío del servidor local).
 
+## Reglas por voz
+
+Puedes dejar reglas fijas: una frase o un sonido dispara una acción guardada
+**sin gastar ninguna llamada al modelo**. Las reglas viven solo en la sesión
+(**no se persisten**: al terminar `freefall listen`, desaparecen; se
+redefinen en cada sesión).
+
+### Frases
+
+«A partir de ahora, cuando diga X, Y» (o «desde ahora cuando diga X, Y»; en
+inglés «from now on, when(ever) I say X, Y» / «every time I say X, Y»):
+
+```
+«A partir de ahora, cuando diga "abre firefox", pulsa enviar»
+«Desde ahora cuando diga cierra chrome, borra el historial»
+«From now on, whenever I say open firefox, hit send»
+```
+
+- Entre la frase X y la acción Y hace falta una coma, **salvo que X vaya
+  entre comillas** (entonces la coma es opcional): sin ella no se puede saber
+  dónde acaba X.
+- Al crear una regla se imprime `rule: when "X" -> Y` y el estado lo anuncia
+  («Vale: cuando digas X, Y»); **la regla NO se ejecuta como orden**.
+- Después, di X (suelta, sin comillas) y su acción Y corre como si la hubieras
+  dicho tú: primero a `instant.match` (teclas directas, sin modelo) y solo si
+  no hay, al planificador. Máximo 10 reglas; si repites el disparador, la
+  nueva manda.
+
+### Sonidos (chasquido / palmada)
+
+«Chasquee los dedos» y «dé una palmada» (EN: «snap my fingers» / «clap»)
+mapean al **mismo evento interno** (`"snap"`): un único detector de sonidos
+cortos. El detector solo se activa **si existe al menos una regla de sonido**
+(sin regla, cero coste y cero falsos disparos):
+
+- Cada detección se registra con sus medidas (`snap: jump … dB, decay … dB,
+  zcr …`) para poder calibrar en vivo.
+- Mientras el VAD habla, el detector se salta los fotogramas: un chasquido
+  dentro de tu voz nunca cuenta. Periodo de refractario de 1 s: dos chasquidos
+  seguidos son un solo evento.
+
+**Calibración** (todos los umbrales son campos del dataclass
+`TransientSnapDetector` en `src/freefall/audio/transient.py`):
+
+| Umbral | Defecto | Qué hace |
+|---|---|---|
+| `jump_db` | 20.0 | salto de RMS del fotograma sobre la mediana de los 200 ms previos |
+| `min_dbfs` | -30.0 | nivel absoluto mínimo (un clic de teclado suele quedar por debajo) |
+| `decay_db` | 12.0 | la energía debe caer al menos esto en… |
+| `decay_window_s` | 0.080 | …80 ms tras el inicio (descarta voz y tonos sostenidos) |
+| `min_zcr` | 0.25 | cruce por cero del inicio: ancho de banda (descarta voz) |
+| `refractory_s` | 1.0 | silencio forzado tras un evento |
+
+Sube `jump_db` o `min_dbfs` si se dispara solo; bájalos si no oye tus
+chasquidos. El log de cada detección te dice qué medida se acercó.
+
+### Olvidar y listar
+
+- «Olvida las reglas» / «borra las reglas» / «forget the rules»: borra todas
+  las reglas de la sesión.
+- «Qué reglas hay» / «what rules»: las imprime y las escribe en `say`.
+
 ## Estado compartido (para el overlay)
 
 Mientras corre, Freefall escribe `$XDG_RUNTIME_DIR/freefall/status.json`

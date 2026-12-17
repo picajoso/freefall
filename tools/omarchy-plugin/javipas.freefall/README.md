@@ -4,7 +4,8 @@ Widget de barra (Omarchy shell / Quickshell) que muestra en vivo lo que
 Freefall oye, piensa, ejecuta y dice, como las burbujas de transcripción de
 Skydive: un icono por fase más el texto con el que está trabajando. Un clic
 con el botón izquierdo abre una tarjeta con la tarea completa, la última
-acción, la última frase dicha, el resultado y el idioma.
+acción, la última frase dicha, lo que hay que responder, el resultado y el
+idioma.
 
 Además del widget de barra, el plugin trae un segundo punto de entrada: un
 servicio (`Service.qml`, tipo `service`, siempre cargado) que dibuja un halo
@@ -46,13 +47,15 @@ vivo:
 | `thinking` | cerebro | `task` (y `action` en el tooltip) |
 | `acting` | cursor haciendo clic | `task` (y `action` en el tooltip) |
 | `speaking` | altavoz | `say` (la última frase dicha) |
-| `confirming` | signo de interrogación, en color de urgencia | «Confirmando» |
+| `confirming` | signo de interrogación, en color de urgencia | la pregunta recortada + «— responde: sí / no» (el `prompt`) |
 | `idle` | micrófono | «Inactivo» |
 | `stopped` | micrófono tachado, atenuado | «Detenido» |
 
-El texto de la barra se recorta a ~60 caracteres. Si el archivo falta, no se
-puede leer o su `ts` envejece (más de 30 s fuera de `idle`/`listening`, más de
-120 s dentro), el widget se oculta por completo.
+El texto de la barra se recorta a ~60 caracteres. Con una pregunta abierta,
+esa misma cota se reparte: la pregunta es lo que cede primero (se recorta con
+elipsis) y el `prompt` —corto— se ve siempre entero. Si el archivo falta, no
+se puede leer o su `ts` envejece (más de 30 s fuera de `idle`/`listening`,
+más de 120 s dentro), el widget se oculta por completo.
 
 ## Resaltado de la ventana objetivo
 
@@ -106,7 +109,8 @@ Lo escribe Freefall (rama `ff/*` del cerebro) y lo lee este widget:
  "lang": "es", "partial": "texto que va oyendo", "task": "orden actual o vacía",
  "action": "última línea ejecutada, p.ej. click 950 57", "say": "última frase dicha",
  "result": "done|failed|stopped|unverified|",
- "target": {"x": 12, "y": 56, "w": 1261, "h": 1372, "label": "Firefox"}}
+ "target": {"x": 12, "y": 56, "w": 1261, "h": 1372, "label": "Firefox"},
+ "prompt": "sí / no"}
 ```
 
 Escritura atómica (`status.json.tmp` + `os.replace`), UTF-8, como máximo
@@ -120,6 +124,14 @@ coordenadas globales de Hyprland (las `at`/`size` de `hyprctl clients -j`) y
 `label` es el nombre corto de la ventana (≤60 caracteres). Freefall lo escribe
 mientras hay una pregunta por confirmar o una acción por ejecutar y lo borra
 en cuanto terminan; el resaltado lo sigue al instante.
+
+`prompt` es opcional (la versión del esquema sigue siendo 1): lo que la barra
+le pide decir al usuario mientras hay una pregunta por confirmar — «sí / no»
+(o «sí / no / sí a todas» cuando la respuesta bulk aplica). Es una cadena
+corta de texto no confiable (≤40 caracteres) que se dibuja con
+`Text.PlainText`; Freefall la escribe junto a `say` mientras la pregunta está
+abierta y la borra en cuanto se oye una respuesta (la clave sale del
+documento, no queda en `null`).
 
 ## Texto no confiable
 
@@ -140,6 +152,9 @@ como no confiable:
 - El `target.label` del resaltado sigue el mismo camino: se acota a 60
   caracteres, se neutraliza el markup y se dibuja con `Text.PlainText` dentro
   de la píldora.
+- El `prompt` de la barra se valida como cadena y se acota a 40 caracteres
+  (la cota del contrato); un valor ausente, nulo o que no es cadena se lee
+  como vacío y la barra vuelve al nombre de la fase en vez de dibujar basura.
 
 ## Probar sin Freefall
 
@@ -148,8 +163,9 @@ como no confiable:
 ```sh
 tools/omarchy-plugin/fake-status.sh hearing          # en la ruta del contrato
 tools/omarchy-plugin/fake-status.sh markup           # muestra con markup
-tools/omarchy-plugin/fake-status.sh confirming-target  # fase confirming + target
-                                                      # sobre la ventana enfocada
+tools/omarchy-plugin/fake-status.sh confirming-target  # fase confirming + prompt
+                                                      # + target sobre la ventana
+                                                      # enfocada
 tools/omarchy-plugin/fake-status.sh samples          # un archivo por fase en
                                                      # $XDG_RUNTIME_DIR/freefall/samples
 ```
@@ -161,7 +177,14 @@ QML; `--set statusPath=` apunta a una muestra:
 ```sh
 omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
   --set statusPath=$XDG_RUNTIME_DIR/freefall/samples/hearing.json
+
+# la pregunta con su prompt («— responde: sí / no»):
+omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
+  --set statusPath=$XDG_RUNTIME_DIR/freefall/samples/confirming-target.json
 ```
+
+La muestra `confirming*` envejece a los 30 s (la misma regla de staleness del
+widget), así que volvé a escribirla justo antes de renderizarla si tarda.
 
 `omarchy agent look plugin` solo dibuja el widget de barra (`entryPoints.barWidget`):
 nunca carga `Service.qml`, así que el resaltado no

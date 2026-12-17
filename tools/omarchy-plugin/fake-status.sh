@@ -47,6 +47,13 @@ say_for() {
 }
 result_for() { [[ "$1" == "stopped" ]] && echo "stopped" || echo ""; }
 
+# El prompt de respuesta mientras hay una pregunta abierta: toda muestra de
+# fase confirming la lleva (la respuesta bulk «sí a todas», para probar el
+# recorte de la barra); las demás fases no llevan prompt (cadena vacía = la
+# clave sale del documento). Se busca por la fase ESCRITA (confirming), no
+# por el nombre de la muestra.
+prompt_for() { [[ "$1" == "confirming" ]] && echo "sí / no / sí a todas" || echo ""; }
+
 # Rectángulo de la ventana enfocada actual en coordenadas globales de
 # Hyprland (las at/size de `hyprctl activewindow -j`, la misma espacio que
 # usan los at/size de `hyprctl clients -j`), para el campo target del
@@ -70,15 +77,23 @@ target_json_for() {
 
 # emit_sample <ruta> <fase>; "markup" es una fase de oído (la muestra usa
 # phase "hearing", válida) con texto con forma de markup para probar
-# Text.PlainText y el escape del botón.
+# Text.PlainText y el escape del botón. "confirming-target" es una pregunta
+# confirming CON target (la fase escrita sigue siendo "confirming"); los
+# textos de ejemplo se buscan por la fase ESCRITA, no por el nombre de la
+# muestra, para que confirming-target traiga la pregunta y la tarea reales.
 emit_sample() {
   local path="$1" phase="$2" dir tmp target="null"
-  local partial task action say result written_phase="$phase"
-  partial=$(partial_for "$phase")
-  task=$(task_for "$phase")
-  action=$(action_for "$phase")
-  say=$(say_for "$phase")
-  result=$(result_for "$phase")
+  local partial task action say result prompt written_phase base_phase
+  written_phase="$phase"
+  base_phase="$phase"
+  [[ "$phase" == "markup" ]] && base_phase="hearing"
+  [[ "$phase" == "confirming-target" ]] && base_phase="confirming"
+  partial=$(partial_for "$base_phase")
+  task=$(task_for "$base_phase")
+  action=$(action_for "$base_phase")
+  say=$(say_for "$base_phase")
+  result=$(result_for "$base_phase")
+  prompt=$(prompt_for "$base_phase")
   if [[ "$phase" == "markup" ]]; then
     written_phase="hearing"
     partial="<img src=x onerror=alert(1)> & <b>negrita</b>"
@@ -93,10 +108,12 @@ emit_sample() {
   chmod 700 "$dir"
   jq -n --argjson ts "$(date +%s.%N)" --argjson pid "$$" --arg phase "$written_phase" \
     --arg partial "$partial" --arg task "$task" --arg action "$action" \
-    --arg say "$say" --arg result "$result" --argjson target "$target" \
+    --arg say "$say" --arg result "$result" --arg prompt "$prompt" \
+    --argjson target "$target" \
     '{v: 1, ts: $ts, pid: $pid, phase: $phase, lang: "es",
       partial: $partial, task: $task, action: $action, say: $say, result: $result}
-     + (if $target == null then {} else {target: $target} end)' \
+     + (if $target == null then {} else {target: $target} end)
+     + (if $prompt == "" then {} else {prompt: $prompt} end)' \
     > "$tmp"
   mv "$tmp" "$path"
   echo "escrito: $path"

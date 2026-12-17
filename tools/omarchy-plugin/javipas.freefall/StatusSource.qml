@@ -73,7 +73,7 @@ QtObject {
   // drawing garbage.
   function parseStatus(raw) {
     var bad = { ok: false, phase: "", ts: 0, partial: "", task: "", action: "",
-      say: "", result: "", lang: "", target: null }
+      say: "", result: "", lang: "", target: null, prompt: "" }
     if (typeof raw !== "string" || raw === "" || raw.length > 4096) return bad
     var parsed
     try {
@@ -97,7 +97,8 @@ QtObject {
       say: boundedText(parsed.say),
       result: boundedText(parsed.result),
       lang: boundedText(parsed.lang),
-      target: parseTarget(parsed.target)
+      target: parseTarget(parsed.target),
+      prompt: parsePrompt(parsed.prompt)
     }
   }
 
@@ -116,6 +117,16 @@ QtObject {
     if (!isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h)) return null
     if (w <= 0 || h <= 0) return null
     return { x: x, y: y, w: w, h: h, label: boundedLabel(value.label) }
+  }
+
+  // The optional `prompt` field: what the bar asks the user to say while a
+  // confirmation question is open ("sí / no"). The contract keeps it to 40
+  // chars; the reader bounds it anyway and reads an absent, null, or
+  // non-string value as "" (no prompt), so the bar falls back to the phase
+  // name instead of drawing garbage.
+  function parsePrompt(value) {
+    if (typeof value !== "string") return ""
+    return value.length > 40 ? value.slice(0, 40) : value
   }
 
   function boundedText(value) {

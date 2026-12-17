@@ -166,11 +166,19 @@ CLARIFY_AFTER_ACTING = ("clarify is only for a misheard word, before acting; "
 # NO (or timed out) to a destructive action. The model is told the effect is
 # dead for this order — no terminal commands, no other shortcut, no menus —
 # and the brain enforces it (a later line of the same effect is denied
-# without asking). {action} is the line the user said no to.
+# without asking). {action} is the line the user said no to. (Task O item 4:
+# no "or ask the user" — after a NO the order ends and asking is denied.)
 NO_RETRY_FEEDBACK = ("The user did NOT approve {action}. Do not achieve the "
                      "same effect another way (no terminal commands, no other "
-                     "shortcut, no menus): stop and say so with done, or ask "
-                     "the user.")
+                     "shortcut, no menus): stop and say so with done.")
+
+# Task O item 4 (one question per order, max): the summary an order ends
+# with after the user answered NO to a confirmation — the order is over.
+CANCELLED_BY_USER = "cancelado por el usuario"
+# Task O item 4: the feedback when the model asks again after the ONE
+# allowed question of the order (or after the user answered NO): it must
+# stop, not ask.
+ASK_AGAIN_FEEDBACK = "do not ask again: stop with done and say what you need"
 
 
 @dataclass
@@ -372,6 +380,13 @@ class Brain:
         # denied WITHOUT asking. Close and kill are one effect family — the
         # real bypass was a denied close bind, then a typed kill command.
         self._denied_effects: set[str] = set()
+        # (Task O item 4) one question per order, max: how many `ask`
+        # questions this order has put to the user, whether the user
+        # answered NO to a confirmation this order, and the summary the
+        # order ends with after that NO ("cancelado por el usuario").
+        self._asks_used = 0
+        self._user_no = False
+        self._cancel_summary: str | None = None
         self._seen_clicks: list[tuple[int, int]] = []  # live pixel clicks of earlier turns
         self._toggles_pressed: list[str] = []  # toggle shortcuts pressed in this run
         self._after_reject = False  # the verifier just rejected the model's done
@@ -534,6 +549,11 @@ class Brain:
         self.extra_images.clear()
         self._ask_approvals.clear()
         self._denied_effects.clear()
+        # (Task O item 4) the ask budget, the NO and the cancellation of the
+        # previous order never leak into the next one.
+        self._asks_used = 0
+        self._user_no = False
+        self._cancel_summary = None
         self._seen_clicks.clear()
         self._toggles_pressed.clear()
         self._no_effect.clear()
@@ -1134,6 +1154,12 @@ class Brain:
             # later line of the same effect is denied WITHOUT asking, and tell
             # the planner the effect is dead for this order.
             if verdict.reason.endswith("(not confirmed)"):
+                # (Task O item 4) the user answered NO to a confirmation: the
+                # order ends — the run stops as done, "cancelado por el
+                # usuario" — and no further ask of this order reaches the
+                # user (_user_no denies it).
+                self._user_no = True
+                self._cancel_summary = CANCELLED_BY_USER
                 effect = self._effect_class(cmd)
                 if effect is not None:
                     self._denied_effects.add(effect)
@@ -2395,12 +2421,25 @@ class Brain:
 
     async def _ask(self, cmd: Command) -> None:
         """A yes/no question to the user, through the gate's confirmation
-        channel (terminal or desktop dialog); the answer is next turn's feedback."""
+        channel (terminal or desktop dialog); the answer is next turn's feedback.
+
+        (Task O item 4) ONE question per order, max, and never after the user
+        answered NO in that order: a second ask (or any ask after a NO) is
+        DENIED with feedback — the model must stop, not ask."""
         question = cmd.args["text"]
         if self.cfg.dry_run or self.gate.confirm is None:
             self.feedback.append(f"ask {question!r}: no one to ask here (dry run); assume No.")
             self.print(f"ask (not asked, dry run): {question}")
             return
+        if self._asks_used >= 1 or self._user_no:
+            why = "the user already answered NO in this order" if self._user_no \
+                else "the order already asked its one question"
+            self.feedback.append(ASK_AGAIN_FEEDBACK)
+            self.print(f"ask (denied, {why}): {question}")
+            self._log("ask_denied", question=question,
+                      why="user_no" if self._user_no else "asked_once")
+            return
+        self._asks_used += 1
         self.print(f"ask: {question}")
         self._status("confirming", action=question)
         self._question_open += 1  # the watch pauses while the question is open
@@ -2416,6 +2455,11 @@ class Brain:
             # (_gate_context): a repeat of an action the user already approved
             # is weighed by the judge, never confirmed or skipped by code.
             self._ask_approvals.append(question)
+        else:
+            # (Task O item 4) a NO to the question ends the order: the run
+            # stops as done, "cancelado por el usuario".
+            self._user_no = True
+            self._cancel_summary = CANCELLED_BY_USER
         self.feedback.append(f"The user answered {answer} to: {question}")
         self.confirmed.append(f"ask {question!r} -> {answer}")
         self._log("ask", question=question, answer=answer)
@@ -2731,6 +2775,12 @@ class Brain:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
+            # (Task O item 4) a NO to a confirmation ended the order (e.g. a
+            # turn was abandoned via the budget-retry path): stop as done.
+            if self._cancel_summary is not None:
+                result.status, result.summary = "done", self._cancel_summary
+                self._log("order_cancelled", summary=self._cancel_summary)
+                break
             if self.clock.now() - start > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
@@ -2808,6 +2858,13 @@ class Brain:
             result.commands += n
             if stopped and self.killswitch.stopped:
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
+            # (Task O item 4) the user answered NO to a confirmation this
+            # order: it is over — done, "cancelado por el usuario". No more
+            # turns, no more questions (the ask guard denies any).
+            if self._cancel_summary is not None:
+                result.status, result.summary = "done", self._cancel_summary
+                self._log("order_cancelled", summary=self._cancel_summary)
                 break
             if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
                 # Answered (or nothing more to look at): the user acts next.

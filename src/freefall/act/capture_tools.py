@@ -40,6 +40,11 @@ from .mapping import Mapping
 SNAP_TIMEOUT_S = 10
 FINALIZE_TIMEOUT_S = 10
 
+# gpu-screen-recorder needs ~0.5 s to start capturing — a real `record 2`
+# produced a 1.55 s video when the countdown started at the Popen — so the
+# wait before the SIGINT adds this warm-up on top of the requested seconds.
+RECORD_WARMUP_S = 0.6
+
 # The recorder records the monitor the frame came from. gpu-screen-recorder
 # wants the output size in physical pixels; above 4K the hardware H.264
 # encoder would switch to a codec many players cannot read, so the omarchy
@@ -214,11 +219,13 @@ def record(frame: Frame, seconds: int, *, runner=None, popen=None, stopping=None
     ~/Videos/Freefall and block until the recorder has finalized the file.
 
     gpu-screen-recorder when installed (the omarchy flags: monitor capture,
-    no audio), wf-recorder otherwise. The recorder is SIGINT'd when the time
-    is up — that is the signal it saves the video on — and `stopping` (the
-    brain's kill-switch check) is polled every tick, so a stop ends the
-    recording early the same way. Raises CaptureError when no recorder is
-    installed, the monitor cannot be found, or the file never appears."""
+    no audio), wf-recorder otherwise. The wait before the SIGINT adds
+    RECORD_WARMUP_S on top of `seconds`: the recorder needs ~0.5 s to start
+    capturing. The recorder is SIGINT'd when the time is up — that is the
+    signal it saves the video on — and `stopping` (the brain's kill-switch
+    check) is polled every tick, so a stop ends the recording early the same
+    way. Raises CaptureError when no recorder is installed, the monitor
+    cannot be found, or the file never appears."""
     if not 1 <= seconds <= MAX_RECORD_SECONDS:
         raise ValueError(f"record must be 1-{MAX_RECORD_SECONDS} seconds, got {seconds}")
     run = runner or _default_run
@@ -250,7 +257,10 @@ def record(frame: Frame, seconds: int, *, runner=None, popen=None, stopping=None
         raise CaptureError(f"the recorder could not start: {exc}") from exc
     stopped_early = False
     waited = 0.0
-    while waited < seconds:
+    # The countdown starts only once the recorder has had time to start
+    # capturing (RECORD_WARMUP_S), and the kill switch is polled throughout.
+    target = seconds + RECORD_WARMUP_S
+    while waited < target:
         if stopping is not None and stopping():
             stopped_early = True
             break

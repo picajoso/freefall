@@ -291,7 +291,7 @@ def test_record_runs_gpu_screen_recorder_with_the_omarchy_flags(tmp_path, monkey
     # The recorder is chatty: its pipes go to DEVNULL instead of flooding
     # Freefall's log.
     assert procs[0].kwargs == {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    assert len(slept) == 30  # 3 s waited in 0.1 s ticks before the SIGINT
+    assert len(slept) == 36  # 3 s + RECORD_WARMUP_S in 0.1 s ticks before the SIGINT
     assert procs[0].signals == [signal.SIGINT]  # the signal the recorder saves on
     assert res.path.startswith(str(tmp_path / "Videos" / "Freefall" / "rec-"))
     assert res.path.endswith(".mp4") and not res.stopped_early
@@ -308,6 +308,32 @@ def test_record_falls_back_to_wf_recorder_when_that_is_the_one_installed(tmp_pat
     assert procs[0].argv == ["/usr/bin/wf-recorder", "-o", "DP-1", "-D", "-r", "60",
                              "-R", "48000", "-f", res.path]
     assert procs[0].signals == [signal.SIGINT]
+
+
+def test_the_countdown_starts_after_the_recorder_warms_up(tmp_path, monkeypatch):
+    # A real `record 2` produced a 1.55 s video: gpu-screen-recorder needs
+    # ~0.5 s to start capturing, so the wait before the SIGINT adds
+    # RECORD_WARMUP_S on top of the requested seconds. The kill switch is
+    # polled on every tick, warm-up ticks included.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(capture_tools.shutil, "which",
+                        lambda name: "/usr/bin/gpu-screen-recorder" if name == "gpu-screen-recorder" else None)
+    _monitors_runner(monkeypatch)
+    procs: list = []
+    _fake_popen(monkeypatch, procs)
+    slept: list = []
+    polls = 0
+
+    def stopping():
+        nonlocal polls
+        polls += 1
+        return False
+
+    res = capture_tools.record(_frame(), 1, sleep=slept.append, stopping=stopping)
+    assert len(slept) == 16  # 1 s + RECORD_WARMUP_S in 0.1 s ticks
+    assert polls == 16  # every tick checks the kill switch, warm-up included
+    assert procs[0].signals == [signal.SIGINT]
+    assert not res.stopped_early
 
 
 def test_record_without_any_recorder_or_valid_seconds_fails_cleanly(tmp_path, monkeypatch):

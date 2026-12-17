@@ -10,7 +10,8 @@ pulsar tecla por orden.
   orden en curso; «para», «stop», «detente», «cancela», «basta» o «cancel»
   **interrumpen** la orden.
 - **Mitad duplexer**: mientras Freefall habla (Piper), el micrófono se ignora
-  (+300 ms de cola), nunca oirá su propia voz como orden.
+  (+300 ms de cola), nunca oirá su propia voz como orden. Con auriculares
+  Bluetooth la política se invierte (no hay eco): ver «Auriculares Bluetooth».
 
 ## Uso
 
@@ -122,11 +123,61 @@ confirma (cierre de ventana, `cmd+q`, riesgo alto) o el modelo pregunta
 4. si no te entiende, **lo vuelve a preguntar una vez** («No te he
    entendido: ¿sí o no?») y al segundo intento sin respuesta clara cuenta
    como **NO**;
-5. **20 s sin respuesta** -> NO, dicho en voz alta («Vale, no lo hago.» /
-   «OK, I won't.»). **Esc dos veces** -> NO inmediato.
+5. **30 s sin respuesta tras la pregunta** (tope duro de 60 s desde que se
+   preguntó) -> NO, dicho en voz alta («Vale, no lo hago.» / «OK, I won't.»).
+   **Esc dos veces** -> NO inmediato. La ranura de respuesta se abre en cuanto
+   se pregunta: una respuesta oída mientras la pregunta aún se habla cuenta
+   (config `listen_answer_timeout_s`);
 
-El estado compartido marca `phase: "confirming"` y `say` con la pregunta,
-para que el overlay la muestre.
+El estado compartido marca `phase: "confirming"`, `say` con la pregunta y
+`prompt` con lo que hay que responder («sí / no»), para que el overlay la
+muestre y la barra pregunte por ti; `prompt` se borra en cuanto se oye una
+respuesta.
+
+## Auriculares Bluetooth
+
+Un auricular Bluetooth tiene dos perfiles y cuál está activo depende de si
+el micrófono está abierto:
+
+- **A2DP** (solo reproducción): audio estéreo de alta calidad y baja latencia
+  (~0,5 s medido en esta máquina).
+- **HFP / headset-head-unit** (bidireccional): al abrirse el micrófono
+  (`pw-record`), PipeWire cambia el auricular a HFP. Baja la calidad del audio
+  y **crece la latencia de reproducción** (~3 s medido; en sesiones largas la
+  pregunta hablada se oía ~20 s después de aparecer como texto).
+
+El mitad duplexer agrava el problema: mientras Freefall habla suelta el
+micrófono, así que el auricular se queda en HFP y la ventana de respuesta se
+cierra antes de que oigas la pregunta. **Con auriculares no hay eco, así que
+soltar el micrófono no sirve de nada.**
+
+### Política automática
+
+`listen_half_duplex` en la config (o CLI `--half-duplex`) elige la política:
+
+- `"auto"` (defecto): lee el sink PipeWire por defecto **una sola vez al
+  arrancar** (`wpctl inspect @DEFAULT_AUDIO_SINK@`). Si es un sink Bluetooth
+  (`node.name` que empieza por `bluez_output`) o un dispositivo puesto
+  (`device.form-factor` en `headset`/`headphone`/`hands-free`), el mitad
+  duplexer queda **apagado** (micrófono siempre abierto); si no, **encendido**.
+  Si el sink no se puede leer, se queda **encendido** (seguro ante el eco).
+- `"on"` / `"off"`: fuerzan la política.
+
+La decisión se imprime al arrancar: «micro siempre abierto (auriculares)» o
+«micro silenciado mientras hablo (altavoces)».
+
+### Lo mejor: un micrófono aparte
+
+Para la mejor calidad de voz y latencia, usa un **micrófono aparte** (uno USB
+o la webcam): el auricular se queda en A2DP (audio de calidad, baja latencia)
+y el micrófono no fuerza HFP. `FREEFALL_MIC_SOURCE` lo elige —el nombre de
+nodo o dispositivo que se pasa a `pw-record --target`—:
+
+```sh
+FREEFALL_MIC_SOURCE=<nodo-o-dispositivo> freefall listen
+```
+
+Encuentra el nodo con `wpctl status` o `pw-dump`.
 
 ## Estado compartido (para el overlay)
 

@@ -414,14 +414,27 @@ class VoiceConfirmer:
                 pass
         self.out(f"confirm (voice): {text}")
 
-    async def _speak(self, text: str) -> None:
-        """Speak through the brain's say_command (Piper), queued after any
-        speech already running and registered on the brain, so the
-        half-duplex gate drops the microphone while Freefall speaks."""
+    async def _speak(self, text: str, urgent: bool = False) -> None:
+        """Speak through the brain's say_command (Piper), registered on the
+        brain so the half-duplex gate drops the microphone while Freefall
+        speaks. A QUESTION is urgent (Task K item 1): it pre-empts whatever
+        is running or queued — the real session asked its confirmation
+        questions queued behind announcements, heard seconds late, an order
+        lost. The brief announcement of an auto-approved action stays
+        queued: it is an announcement, never a question."""
         cfg = getattr(self.brain, "cfg", None)
         if not getattr(cfg, "say_command", "") or getattr(cfg, "dry_run", False):
             return
-        prev = getattr(self.brain, "_speech", None)
+        if urgent:
+            preempt = getattr(self.brain, "preempt_speech", None)
+            if callable(preempt):
+                try:
+                    preempt()
+                except Exception:
+                    pass
+            prev = None  # never wait for the queue: the question speaks NOW
+        else:
+            prev = getattr(self.brain, "_speech", None)
         task = asyncio.create_task(self.brain._speak(text, prev))
         self.brain._speech = task  # brain.speaking -> half_duplex drops the mic
         try:
@@ -619,9 +632,10 @@ class VoiceConfirmer:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.timeout_s
 
-        # (a) speak the question; half-duplex keeps the mic dropped while it
-        #     plays, so the answer is only ever the user's own voice.
-        asyncio.ensure_future(self._speak(question))
+        # (a) speak the question — URGENT (it pre-empts any queued speech):
+        #     half-duplex keeps the mic dropped while it plays, so the
+        #     answer is only ever the user's own voice.
+        asyncio.ensure_future(self._speak(question, urgent=True))
 
         # (b2) the highlight: the window the question names, in the status
         #     file while the question is open.
@@ -686,7 +700,7 @@ class VoiceConfirmer:
                     reasked = True
                     say = _REASK[lang]
                     self._announce(say)
-                    asyncio.ensure_future(self._speak(say))
+                    asyncio.ensure_future(self._speak(say, urgent=True))
                     future = self.slot.open()
                     continue
                 if dialog_wait is not None and dialog_wait in done:
@@ -703,7 +717,7 @@ class VoiceConfirmer:
                 say = _NO_SAY[lang]
                 self._announce(say)
                 try:
-                    await asyncio.wait_for(self._speak(say), 5.0)
+                    await asyncio.wait_for(self._speak(say, urgent=True), 5.0)
                 except Exception:
                     pass  # a broken say_command must not block the No
                 return False

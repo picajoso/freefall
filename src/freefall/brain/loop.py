@@ -380,6 +380,7 @@ class Brain:
         # the next screenshot (draw_click_mark). Consumed by the next _turn.
         self._pending_mark: tuple[int, int] | None = None
         self._speech: asyncio.Task | None = None  # the last queued say_command run
+        self._speech_proc: asyncio.subprocess.Process | None = None  # the say_command running NOW (pre-emption kills it)
         self.transcript: list[str] = []
         self.hints: list[str] = []
         self.timings: list[ActionTiming] = []
@@ -2303,18 +2304,58 @@ class Brain:
         self._log("ask", question=question, answer=answer)
 
     async def _speak(self, text: str, prev: asyncio.Task | None) -> None:
-        """Run say_command with the text on stdin, after the previous line."""
+        """Run say_command with the text on stdin, after the previous line.
+
+        Every run is on the record (`speech`: the text truncated to 80
+        chars, when it was queued, when it started after waiting for the
+        previous line, when the process ended, and the two durations): the
+        late confirmation questions of the real session were speech queued
+        behind announcements, and the log now shows exactly that."""
         import shlex
 
+        t_queued = self.clock.now()
         if prev is not None:
             await asyncio.gather(prev, return_exceptions=True)
+        t_start = self.clock.now()
+        t_proc = t_start
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *shlex.split(self.cfg.say_command), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            self._speech_proc = proc
+            t_proc = self.clock.now()
             await proc.communicate(text.encode())
         except Exception as exc:
             self._log("say_failed", error=str(exc)[:200])
+        finally:
+            if proc is not None and self._speech_proc is proc:
+                self._speech_proc = None
+        t_end = self.clock.now()
+        self._log("speech", text=text[:80], queued_t=round(t_queued, 3),
+                  start_t=round(t_start, 3), end_t=round(t_end, 3),
+                  wait_prev_ms=int((t_start - t_queued) * 1000),
+                  proc_ms=int((t_end - t_proc) * 1000))
+
+    def preempt_speech(self) -> None:
+        """Stop whatever say_command is running or queued right now, so an
+        urgent line (a confirmation question) speaks immediately: the real
+        session asked its questions queued behind announcements — a question
+        heard seconds late is an order lost. The running process is killed
+        (Piper stops mid-line) and the queued task is cancelled (a queued
+        line waiting for its predecessor dies with the whole chain: gather
+        cancels its children). A task mid-spawn is the narrow race left:
+        the process it spawns may finish the line, never the queue."""
+        proc = self._speech_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        task = self._speech
+        if task is not None and not task.done():
+            task.cancel()
+        self._log("speech_preempted")
 
     async def _clarify(self, cmd: Command) -> None:
         """A free-text question to the user (spell a misheard word). Only
@@ -2716,8 +2757,14 @@ class Brain:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
         if self._speech is not None:
             # Let the last spoken lines finish (bounded) before the run ends.
+            # A pre-empted line (a confirmation question killed the queue)
+            # is CANCELLED, not spoken: waiting for it must not break the
+            # run — but a cancellation of the run itself still propagates.
             try:
                 await asyncio.wait_for(asyncio.shield(self._speech), 30)
+            except asyncio.CancelledError:
+                if self._speech is not None and not self._speech.cancelled():
+                    raise
             except Exception:
                 pass
         result.timings = self.timings

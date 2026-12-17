@@ -65,6 +65,7 @@ from typing import Callable
 
 from .commands import Command, element_text
 from .safety.gate import ConfirmTarget, Verdict, _base_key, open_confirm_dialog
+from .safety.killcmd import is_kill_reason
 
 # How long the voice answer gets before No is spoken (the desktop dialog has
 # its own 60 s timeout and races the same question).
@@ -306,6 +307,13 @@ def confirm_question(cmd: Command, verdict: Verdict, lang: str = "es") -> str:
     if cmd.verb == "ask":
         question = " ".join((cmd.args.get("text") or "").split())
         return f"{question} {_TAIL[lang]}" if question else _TAIL[lang]
+    if is_kill_reason(verdict.reason):
+        # Typed text running a window/process kill (Task K item 3): the
+        # question names it a terminal command, never the command itself
+        # (it is heard, not read) and never a window (there is none yet).
+        head = ("¿Ejecuto un comando que cierra ventanas?" if lang == "es"
+                else "Run a command that closes windows?")
+        return f"{head} {_TAIL[lang]}"
     reason = (verdict.reason or "").lower()
     if any(hint in reason for hint in _CLOSE_HINTS):
         head = ("¿Cierro la ventana o la aplicación?" if lang == "es"
@@ -572,7 +580,10 @@ class VoiceConfirmer:
         if self.killswitch is not None and self.killswitch.stopped:
             return False  # Esc x2 already landed: the order is stopping anyway
         kind = action_kind(cmd)
-        closing = self._closing(cmd, verdict)
+        # A typed window/process kill (Task K item 3) targets no window: the
+        # question is the terminal-command one, and neither the window
+        # resolution nor the console guard applies to it.
+        closing = (not is_kill_reason(verdict.reason)) and self._closing(cmd, verdict)
         info = await self._window_info(cmd, target, closing)
 
         # (f) Freefall's own console (or the user's agent console) is never a

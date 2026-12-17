@@ -113,7 +113,9 @@ class VoicePipeline:
             ev = VoiceEvent("partial", text, time.monotonic() - start, stt_ms=stt_ms)
             self.events.append(ev)
             self._hook(self.on_partial, text)
-            if self._fired or len(text.split()) < self.min_words_for_intent:
+            # No intent consumer (early intent off in listen): the partial is
+            # status-only — no decider call, no intent; the final decides.
+            if self.on_intent is None or self._fired or len(text.split()) < self.min_words_for_intent:
                 return
             p, dms = await self._addressed(text, partial=True)
             if p is not None and p >= self.act_threshold and not self._fired:

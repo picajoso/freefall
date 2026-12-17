@@ -693,9 +693,19 @@ def _patch_cli(monkeypatch, tmp_path, provider, decider):
     monkeypatch.setattr(backends, "make_backend", lambda *a, **kw: FakeBackend())
     monkeypatch.setattr("freefall.providers.get_provider", lambda spec, cfg=None: provider)
     monkeypatch.setattr("freefall.decide.get_decider", lambda spec, cfg=None: decider)
-    monkeypatch.setattr(cli, "load_config", lambda *a, **kw: Config(
-        provider="fake:s", decider="local", data_dir=str(tmp_path), runs_dir=str(tmp_path),
-        stt="fake:busca gatitos en internet"))
+
+    def _load_config(*a, **kw):
+        # The real load_config applies CLI overrides on top of the defaults;
+        # honour them so a flag like --early-intent reaches the config.
+        cfg = Config(provider="fake:s", decider="local", data_dir=str(tmp_path),
+                     runs_dir=str(tmp_path), stt="fake:busca gatitos en internet")
+        overrides = a[1] if len(a) > 1 else kw.get("overrides") or {}
+        for key, value in overrides.items():
+            if value is not None and hasattr(cfg, key):
+                setattr(cfg, key, value)
+        return cfg
+
+    monkeypatch.setattr(cli, "load_config", _load_config)
 
 
 def test_cli_listen_runs_every_heard_order_from_a_wav(tmp_path, monkeypatch, capsys):
@@ -722,6 +732,34 @@ def test_cli_listen_runs_every_heard_order_from_a_wav(tmp_path, monkeypatch, cap
     assert doc["phase"] == "stopped"  # clean exit (the WAV ran out)
     assert doc["result"] == "done"
     assert doc["lang"] == "es"
+
+
+@pytest.mark.parametrize("flag,wired", [([], False), (["--early-intent"], True)])
+def test_cli_listen_early_intent(tmp_path, monkeypatch, flag, wired):
+    # The robustness spec: listen waits for the FINAL utterance — the voice
+    # pipeline gets NO on_intent, so a partial can never start an order.
+    # --early-intent wires the partial intent back (act while speaking).
+    import freefall.audio as audio
+
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("FREEFALL_UI_LANG", "")
+    wav = tmp_path / "speech.wav"
+    write_wav(wav, silence(0.3) + tone(2.5) + silence(0.8), RATE)
+    provider = FakeProvider(script='done "uno"\n')
+    decider = FakeDecider({"addressed_to_agent": 0.95, "intent_complete": 0.9, "risk": 0, "step_done": 0.9})
+    _patch_cli(monkeypatch, tmp_path, provider, decider)
+    captured: dict = {}
+    real_pipeline = audio.VoicePipeline
+
+    def capture(*a, **kw):
+        captured.update(kw)
+        return real_pipeline(*a, **kw)
+
+    monkeypatch.setattr(audio, "VoicePipeline", capture)
+    assert cli.main(["listen", "--voice-file", str(wav), "--no-tap", "--lang", "es", *flag]) == 0
+    assert callable(captured["on_final"])  # the final always starts orders
+    assert (captured["on_intent"] is not None) is wired
 
 
 def test_cli_listen_and_run_share_the_session_setup(monkeypatch, tmp_path):

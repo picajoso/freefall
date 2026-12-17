@@ -127,6 +127,23 @@ def test_voice_pipeline_ignores_speech_when_the_decider_fails(tmp_path):
     assert finals == ["open mail"]
 
 
+def test_no_intent_consumer_means_the_final_decides_alone(tmp_path):
+    # Early intent off (the listen default): the partial is status-only — no
+    # decider call for intent_complete — and the FINAL utterance alone decides.
+    path = tmp_path / "speech.wav"
+    write_wav(path, silence(0.3) + tone(2.5) + silence(0.8), RATE)
+    decider = FakeDecider({"addressed_to_agent": 0.95, "intent_complete": 0.9})
+    finals: list[str] = []
+    pipe = VoicePipeline(FakeSTT("open mail"), decider, partial_every_s=0.3,
+                         on_final=finals.append)
+    events = asyncio.run(pipe.run(wav_chunks(path, realtime=True, chunk_ms=30)))
+    assert finals == ["open mail"]
+    assert not [e for e in events if e.kind == "intent"]
+    # The decider was asked only about the final's addressed-ness: partials
+    # never reach it (no wasted intent calls while the user speaks).
+    assert decider.calls and all(c["questions"] == ["addressed_to_agent"] for c in decider.calls)
+
+
 def test_cli_parser_and_replay(tmp_path, capsys):
     args = build_parser().parse_args(["run", "--text", "x", "--provider", "fake:s"])
     assert args.live is False and args.text == "x"

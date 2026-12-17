@@ -181,6 +181,11 @@ class Config:
     # Hands-free mode (freefall listen): the language sent to the STT server
     # and exported as FREEFALL_UI_LANG for the TTS voice. "" = "es".
     listen_lang: str = ""
+    # Hands-free mode (freefall listen): start orders from partial transcripts
+    # (the agent may act while the user is still speaking). False (default):
+    # wait for the FINAL utterance — the order starts once the request is
+    # complete. The listen CLI flag --early-intent turns this on per session.
+    listen_early_intent: bool = False
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

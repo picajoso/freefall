@@ -470,9 +470,17 @@ async def run_listen(args, cfg) -> int:
     def on_partial(text: str) -> None:
         feed.update(phase="hearing", partial=text)
 
+    # Early intent (start the order from a partial while the user is still
+    # speaking) is OFF by default: the order starts from the FINAL utterance,
+    # which carries the whole request. --early-intent (or
+    # listen_early_intent = true) wires the partial intent back.
+    early_intent = bool(getattr(cfg, "listen_early_intent", False))
     pipe = VoicePipeline(stt, session.decider, partial_every_s=cfg.partial_every_s,
-                         on_intent=on_intent, on_final=on_final, on_start=on_start,
-                         on_partial=on_partial, on_vad=snap.set_speech, on_chunk=on_chunk)
+                         on_intent=on_intent if early_intent else None, on_final=on_final,
+                         on_start=on_start, on_partial=on_partial,
+                         on_vad=snap.set_speech, on_chunk=on_chunk)
+    if early_intent:
+        out("early intent: orders may start from a partial, before the user finishes")
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()
     gated = half_duplex(source, lambda: session.brain.speaking)
 

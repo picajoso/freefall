@@ -43,6 +43,7 @@ def _config_from_args(args) -> Config:
         "stt": getattr(args, "stt", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
+        "listen_early_intent": getattr(args, "early_intent", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     if getattr(args, "exclude_app", None):
@@ -980,6 +981,9 @@ def build_parser() -> argparse.ArgumentParser:
     l.add_argument("--wake", metavar="WORD",
                    help="only utterances starting with this word are orders; the word is stripped "
                         "(e.g. --wake freefall for \u00abfreefall, abre Firefox\u00bb)")
+    l.add_argument("--early-intent", action="store_true", default=None,
+                   help="start orders from partial transcripts while the user is still speaking "
+                        "(default: wait for the final utterance)")
     mode = l.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
     mode.add_argument("--live", action="store_true", help="inject real input")

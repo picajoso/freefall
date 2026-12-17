@@ -4,7 +4,7 @@ import qs.Commons as Commons
 
 // Freefall's status file in one place, shared by the two things that read
 // it: the bar widget (BarWidget.qml) and the window highlight service
-// (Highlight.qml). The file Freefall writes at
+// (Service.qml). The file Freefall writes at
 // $XDG_RUNTIME_DIR/freefall/status.json (atomic write, at most 2 KB, every
 // string truncated to 200 chars, refreshed at least every 10 s while it
 // runs) is re-read on every change through Commons.WatchedFile — create,

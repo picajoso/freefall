@@ -12,7 +12,7 @@
   "keepLoaded": true,
   "entryPoints": {
     "barWidget": "BarWidget.qml",
-    "service": "Highlight.qml"
+    "service": "Service.qml"
   },
   "barWidget": {
     "displayName": "Freefall",

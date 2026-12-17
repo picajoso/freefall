@@ -7,7 +7,7 @@ con el botón izquierdo abre una tarjeta con la tarea completa, la última
 acción, la última frase dicha, el resultado y el idioma.
 
 Además del widget de barra, el plugin trae un segundo punto de entrada: un
-servicio (`Highlight.qml`, tipo `service`, siempre cargado) que dibuja un halo
+servicio (`Service.qml`, tipo `service`, siempre cargado) que dibuja un halo
 blanco pulsante alrededor de la ventana sobre la que Freefall pregunta o
 actúa — ver «Resaltado de la ventana objetivo» más abajo.
 
@@ -57,7 +57,7 @@ puede leer o su `ts` envejece (más de 30 s fuera de `idle`/`listening`, más de
 ## Resaltado de la ventana objetivo
 
 Cuando Freefall pregunta «¿Cierro la ventana X?» o actúa sobre una ventana,
-saberlo en la barra no basta: hay que VER cuál. El servicio `Highlight.qml`
+saberlo en la barra no basta: hay que VER cuál. El servicio `Service.qml`
 dibuja un halo blanco alrededor de esa ventana mientras la pregunta espera
 respuesta.
 
@@ -164,7 +164,7 @@ omarchy agent look plugin tools/omarchy-plugin/javipas.freefall \
 ```
 
 `omarchy agent look plugin` solo dibuja el widget de barra (`entryPoints.barWidget`):
-nunca carga `Highlight.qml` ni `HighlightWindow.qml`, así que el resaltado no
+nunca carga `Service.qml` ni `FreefallGlowWindow.qml`, así que el resaltado no
 se puede previsualizar con agent look. Para verlo hay que instalar el plugin
 (pasos de «Instalar»), ejecutar `fake-status.sh confirming-target` y mirar el
 halo alrededor de la ventana enfocada.

@@ -13,7 +13,7 @@ import qs.Commons as Commons
 // The status comes from the file Freefall writes at
 // $XDG_RUNTIME_DIR/freefall/status.json; reading it, validating it, and
 // deciding when it has gone stale lives in StatusSource.qml, shared with the
-// Highlight.qml service that lights up the window Freefall asks about. When
+// Service.qml service that lights up the window Freefall asks about. When
 // the file is missing, unparseable, or stale, the widget hides entirely.
 //
 // Every string in the file comes from speech and the model, so all of it is

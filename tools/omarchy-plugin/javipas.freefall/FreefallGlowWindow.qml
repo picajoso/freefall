@@ -25,7 +25,7 @@ PanelWindow {
 
   // The target rect in Hyprland global layout coordinates, or null; the
   // label for the pill near the halo's top edge, already bounded, elided,
-  // and markup-neutralized by Highlight.qml; Hyprland's window rounding.
+  // and markup-neutralized by Service.qml; Hyprland's window rounding.
   property var target: null
   property string label: ""
   property int rounding: 10
@@ -159,7 +159,7 @@ PanelWindow {
     // does not breathe — a name pulsing in and out of readability is worse
     // than no name — it only fades with the halo, and it is clamped inside
     // the screen so a window at an edge keeps its label reachable. The text
-    // is untrusted: Highlight.qml bounds and elides it, neutralizes markup,
+    // is untrusted: Service.qml bounds and elides it, neutralizes markup,
     // and it renders PlainText here.
     Rectangle {
       id: pill

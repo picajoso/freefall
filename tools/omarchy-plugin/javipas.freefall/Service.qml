@@ -86,7 +86,7 @@ Item {
   Variants {
     model: Quickshell.screens
     delegate: Component {
-      HighlightWindow {
+      FreefallGlowWindow {
         required property var modelData
         screen: modelData
         screenInfo: modelData

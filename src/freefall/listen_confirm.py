@@ -68,8 +68,20 @@ from .safety.gate import ConfirmTarget, Verdict, _base_key, open_confirm_dialog
 from .safety.killcmd import is_kill_reason
 
 # How long the voice answer gets before No is spoken (the desktop dialog has
-# its own 60 s timeout and races the same question).
+# its own 60 s timeout and races the same question). The window opens when
+# the question FINISHED playing (+ the half-duplex tail), never from the
+# moment it was asked: a question queued behind an announcement used to burn
+# its own answer window before it was even heard. The TOTAL from the moment
+# it was asked is capped (max_total_s), so a stuck say_command cannot hold
+# the order hostage.
 CONFIRM_TIMEOUT_S = 20.0
+# The total cap from confirm_asked, however long the question took to play.
+CONFIRM_MAX_TOTAL_S = 40.0
+# The half-duplex tail: the mic stays dropped this long after speech ends,
+# so the user physically cannot answer before question_end + tail. Mirrors
+# listen.HALF_DUPLEX_TAIL_S (listen_confirm must not import listen: it is
+# imported BY listen, so the value is repeated here).
+CONFIRM_TAIL_S = 0.3
 # How often the killswitch is polled while a question is open (Esc x2 -> No).
 _STOP_POLL_S = 0.2
 # Extra words around the decisive yes/no word that are still filler
@@ -377,6 +389,7 @@ class VoiceConfirmer:
     def __init__(self, *, brain, feed=None, out: Callable[[str], None] | None = None,
                  lang: str = "es", slot: AnswerSlot | None = None,
                  killswitch=None, timeout_s: float = CONFIRM_TIMEOUT_S,
+                 tail_s: float = CONFIRM_TAIL_S, max_total_s: float = CONFIRM_MAX_TOTAL_S,
                  gate=None, dialog: bool = False, tele=None):
         self.brain = brain
         self.feed = feed
@@ -385,6 +398,10 @@ class VoiceConfirmer:
         self.slot = slot if slot is not None else AnswerSlot()
         self.killswitch = killswitch
         self.timeout_s = timeout_s
+        # The answer window opens when the question FINISHED playing (+ tail);
+        # the total from confirm_asked is capped (max_total_s).
+        self.tail_s = tail_s
+        self.max_total_s = max_total_s
         # The gate: its closes(cmd) is the authoritative "this press closes a
         # window" check (it knows the held modifiers and the machine's binds).
         self.gate = gate
@@ -630,12 +647,17 @@ class VoiceConfirmer:
         self._tele("confirm_asked", line=cmd.as_written, question=question,
                    label=window_name(info) if info is not None else "")
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.timeout_s
+        asked_t = loop.time()
+        # The TOTAL cap from confirm_asked, however long the question takes
+        # to play (a stuck say_command cannot hold the order hostage).
+        hard_deadline = asked_t + self.max_total_s
 
         # (a) speak the question — URGENT (it pre-empts any queued speech):
         #     half-duplex keeps the mic dropped while it plays, so the
-        #     answer is only ever the user's own voice.
-        asyncio.ensure_future(self._speak(question, urgent=True))
+        #     answer is only ever the user's own voice. The task is tracked:
+        #     the answer window opens when the question FINISHES playing.
+        speak_task = asyncio.ensure_future(self._speak(question, urgent=True))
+        question_end_t: float | None = None
 
         # (b2) the highlight: the window the question names, in the status
         #     file while the question is open.
@@ -663,13 +685,30 @@ class VoiceConfirmer:
         reasked = False
         try:
             while True:
+                # The answer window opens when the question FINISHED playing
+                # (+ the half-duplex tail, the mic stays dropped then), never
+                # from confirm_asked; the total is capped at hard_deadline.
+                # While the question plays the deadline is the cap: the mic is
+                # dropped, no answer can arrive before the question ends.
+                if question_end_t is None:
+                    deadline = hard_deadline
+                else:
+                    deadline = min(question_end_t + self.tail_s + self.timeout_s,
+                                   hard_deadline)
                 wait_for = [future]
                 if dialog_wait is not None:
                     wait_for.append(dialog_wait)
                 if stop_task is not None:
                     wait_for.append(stop_task)
+                if not speak_task.done():
+                    wait_for.append(speak_task)
                 done, _ = await asyncio.wait(wait_for, timeout=deadline - loop.time(),
                                              return_when=asyncio.FIRST_COMPLETED)
+                if speak_task.done() and question_end_t is None:
+                    # The question finished playing: the answer window opens
+                    # now (20 s from here, capped at hard_deadline).
+                    question_end_t = loop.time()
+                    continue
                 if stop_task is not None and stop_task in done:
                     # (e) Esc x2: No.
                     self._close_dialog(dialog_wait, proc, cleanup)
@@ -700,7 +739,11 @@ class VoiceConfirmer:
                     reasked = True
                     say = _REASK[lang]
                     self._announce(say)
-                    asyncio.ensure_future(self._speak(say, urgent=True))
+                    # The re-asked question is a new spoken prompt: the answer
+                    # window opens when IT finishes playing (the total is still
+                    # capped at hard_deadline from the first question).
+                    speak_task = asyncio.ensure_future(self._speak(say, urgent=True))
+                    question_end_t = None
                     future = self.slot.open()
                     continue
                 if dialog_wait is not None and dialog_wait in done:

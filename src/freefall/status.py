@@ -26,6 +26,13 @@ the overlay consume it):
           the question is answered or the action ends. `label` is <= 60 chars
           of untrusted app text: render it as plain text.
 
+  Prompt  OPTIONAL field (schema v stays 1; readers ignore it when absent):
+          what the bar asks the user to say while a confirmation question is
+          open — "sí / no" (or "sí / no / sí a todas" when the bulk answer
+          applies; EN "yes / no"). A plain string of at most PROMPT_MAX (40)
+          characters of untrusted text: render it as plain text. Key absent
+          or null as soon as the answer is heard (or the question ends).
+
   Freshness a reader treats the file as STALE (Freefall not running) when
             `ts` is older than 30 s while phase is not idle/listening,
             older than 120 s otherwise, or the file is missing or
@@ -58,6 +65,11 @@ TEXT_FIELDS = ("partial", "task", "action", "say", "result")
 # (<= TARGET_LABEL chars of untrusted text), or None (key absent from the
 # document — the contract lets readers ignore it when it is not there).
 TARGET_LABEL = 60
+# The optional answer prompt: what the bar asks the user to say while a
+# confirmation question is open ("sí / no"), <= PROMPT_MAX chars of untrusted
+# text, or None (key absent — the contract lets readers ignore it when it is
+# not there, and the writer drops it as soon as the answer is heard).
+PROMPT_MAX = 40
 
 
 def clean_target(value) -> dict | None:
@@ -76,6 +88,17 @@ def clean_target(value) -> dict | None:
     label = value.get("label")
     label = "" if label is None else str(label)[:TARGET_LABEL]
     return {"x": x, "y": y, "w": w, "h": h, "label": label}
+
+
+def clean_prompt(value) -> str | None:
+    """The `prompt` field as the contract fixes it: a short string (at most
+    PROMPT_MAX characters), or None (key absent) for None/empty/malformed
+    values — a broken prompt never poisons the file."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else str(value)
+    text = text.strip()
+    return text[:PROMPT_MAX] if text else None
 # A Brain run status in the status file's result vocabulary. Anything else
 # (max_turns, timeout, ...) reads as "" — the contract lists four words.
 RESULT_WORDS = {"done": "done", "error": "failed", "stopped": "stopped", "unverified": "unverified"}
@@ -112,7 +135,8 @@ class StatusFeed:
         self.lang = (lang or "es").strip().lower()[:2] or "es"
         self.heartbeat_s = heartbeat_s
         self._fields: dict = {"phase": "idle", "lang": self.lang, "partial": "", "task": "",
-                              "action": "", "say": "", "result": "", "target": None}
+                              "action": "", "say": "", "result": "", "target": None,
+                              "prompt": None}
         self._hb: asyncio.Task | None = None
         self._closed = False
 
@@ -143,6 +167,10 @@ class StatusFeed:
                     # The contract fixes the shape: a window rectangle + short
                     # label, or None (the key then leaves the document).
                     value = clean_target(value)
+                elif key == "prompt":
+                    # The contract fixes the shape: a short string, or None
+                    # (the key then leaves the document).
+                    value = clean_prompt(value)
                 self._fields[key] = value
         # The contract fixes the types: every text field is a string.
         for key in TEXT_FIELDS:
@@ -157,12 +185,15 @@ class StatusFeed:
         for budget in (MAX_STR, 100, 40, 12):
             doc = {"v": VERSION, "ts": time.time(), "pid": os.getpid()}
             for key, value in self._fields.items():
-                if key == "target":
-                    continue  # added below, only while it is set
+                if key in ("target", "prompt"):
+                    continue  # added below, only while they are set
                 doc[key] = value[:budget] if isinstance(value, str) else value
             target = self._fields.get("target")
             if target is not None:
                 doc["target"] = target
+            prompt = self._fields.get("prompt")
+            if prompt is not None:
+                doc["prompt"] = prompt  # already bounded to PROMPT_MAX by clean_prompt
             data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if len(data) <= MAX_BYTES:
                 return data

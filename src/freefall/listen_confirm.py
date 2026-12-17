@@ -105,6 +105,12 @@ _TAIL = {"es": "Di sí o no.", "en": "Say yes or no."}
 # The tail of every GATE question: the "all" answer is documented here, the
 # first time, so "sí a todas" is discoverable by voice.
 _GATE_TAIL = {"es": "Di sí, no, o sí a todas.", "en": "Say yes, no, or yes to all."}
+# The status file's `prompt` while a question is open: what the bar asks the
+# user to say. The bulk answer rides the GATE confirmations only (the same
+# gate the "sí a todas" tail rides): an `ask` line or a typed window/process
+# kill has no bulk answer, so it is plain yes/no. Bounded to PROMPT_MAX.
+_PROMPT = {"es": "sí / no", "en": "yes / no"}
+_PROMPT_ALL = {"es": "sí / no / sí a todas", "en": "yes / no / yes to all"}
 _NO_SAY = {"es": "Vale, no lo hago.", "en": "OK, I won't."}
 _REASK = {"es": "No te he entendido: ¿sí o no?", "en": "I didn't understand: yes or no?"}
 # The last resort of (Task K item 5): when no geometry can tell two
@@ -636,12 +642,16 @@ class VoiceConfirmer:
     def _lang(self) -> str:
         return "es" if (self.lang or "es").strip().lower().startswith("es") else "en"
 
-    def _announce(self, text: str) -> None:
-        """Status phase "confirming" with the question as `say`, plus the
-        session log line."""
+    def _announce(self, text: str, prompt: str | None = None) -> None:
+        """Status phase "confirming" with the question as `say` and the
+        answer prompt (what the bar asks the user to say) while the question
+        is open, plus the session log line."""
         if self.feed is not None:
             try:
-                self.feed.update(phase="confirming", say=text)
+                fields = {"phase": "confirming", "say": text}
+                if prompt is not None:
+                    fields["prompt"] = prompt
+                self.feed.update(**fields)
             except Exception:
                 pass
         self.out(f"confirm (voice): {text}")
@@ -797,6 +807,16 @@ class VoiceConfirmer:
         except Exception:
             pass
 
+    def _clear_prompt(self) -> None:
+        """The answer prompt is gone: the question is answered or the session
+        gave up on it (the contract: key absent or null)."""
+        if self.feed is None:
+            return
+        try:
+            self.feed.update(prompt=None)
+        except Exception:
+            pass
+
     def _tele(self, type_: str, **fields) -> None:
         if self.tele is None:
             return
@@ -885,7 +905,10 @@ class VoiceConfirmer:
                                     and not is_kill_reason(verdict.reason))
         if hint and gate:
             question = f"{question} {_GATE_TAIL[lang]}"
-        self._announce(question)
+        # The bar's answer prompt: what the user may say while the question
+        # is open. The bulk answer is offered exactly when it works (the gate
+        # confirmations), whether or not the voice tail names it.
+        self._announce(question, prompt=(_PROMPT_ALL if gate else _PROMPT)[lang])
         self._tele("confirm_asked", line=cmd.as_written, question=question,
                    label=window_name(info) if info is not None else "")
         loop = asyncio.get_running_loop()
@@ -1025,10 +1048,12 @@ class VoiceConfirmer:
             if stop_task is not None:
                 stop_task.cancel()
             self.slot.close()
-            # The highlight is cleared as soon as the question is answered
-            # (or the session gave up on it): the contract keeps `target`
-            # only while the action is really waiting.
+            # The highlight and the answer prompt are cleared as soon as the
+            # question is answered (or the session gave up on it): the
+            # contract keeps `target` and `prompt` only while the question is
+            # really open.
             self._clear_target()
+            self._clear_prompt()
 
 
 def _dialog_available() -> bool:

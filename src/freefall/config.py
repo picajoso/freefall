@@ -206,6 +206,12 @@ class Config:
     # that cannot be read keeps it ON (the safe default). "on"/"off" force
     # the policy. The listen CLI flag --half-duplex overrides it per session.
     listen_half_duplex: str = "auto"
+    # Hands-free mode (freefall listen): how long the voice answer to a
+    # confirmation gets AFTER the question finished playing (the answer slot
+    # itself opens at confirm_asked — an answer heard while the question is
+    # still being spoken counts). The hard cap from confirm_asked lives in
+    # listen_confirm (CONFIRM_MAX_TOTAL_S).
+    listen_answer_timeout_s: float = 30.0
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

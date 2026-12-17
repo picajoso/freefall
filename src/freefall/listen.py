@@ -657,20 +657,26 @@ async def run_listen(args, cfg) -> int:
     # desktop dialog is OFF by default here: hands-free means the voice
     # question only (--confirm-dialog or listen_confirm_dialog = true turn
     # the dialog back on, racing the voice answer).
-    from .listen_confirm import install_voice_confirm
+    from .listen_confirm import CONFIRM_TIMEOUT_S, install_voice_confirm
     confirm_dialog = (bool(getattr(cfg, "listen_confirm_dialog", False))
                       or bool(getattr(args, "confirm_dialog", False)))
-    slot = install_voice_confirm(session, feed, out, lang, dialog=confirm_dialog)
+    # The answer window AFTER the question finished playing (config
+    # listen_answer_timeout_s); a non-positive config reads as the default.
+    answer_timeout = float(getattr(cfg, "listen_answer_timeout_s", 0.0) or 0.0)
+    if answer_timeout <= 0:
+        answer_timeout = CONFIRM_TIMEOUT_S
+    slot = install_voice_confirm(session, feed, out, lang, dialog=confirm_dialog,
+                                 timeout_s=answer_timeout)
     stt = make_stt(cfg.stt, cfg, language=lang)
     out(f"listen: mic open, lang={lang}" + (f", wake={wake!r}" if wake else "") + f" | status: {feed.path}")
     out("Esc x2 stops the current order; Ctrl+C ends the session")
     if lang == "es":
         out("Confirmaciones por voz: Freefall pregunta «¿...? Di sí, no, o sí a todas.» y responde "
-            "tu por voz; 20 s sin respuesta es un NO"
+            "tu por voz; 30 s sin respuesta tras la pregunta es un NO"
             + (" (también hay diálogo del escritorio)" if confirm_dialog else ""))
     else:
         out("Voice confirmations: Freefall asks «...? Say yes, no, or yes to all.» and you answer "
-            "by voice; no answer in 20 s is a NO"
+            "by voice; no answer 30 s after the question is a NO"
             + (" (the desktop dialog is shown too)" if confirm_dialog else ""))
     out('Voice rules (session-only): "a partir de ahora, cuando diga X, Y" / '
         '"from now on, when I say X, Y"; "qué reglas hay" lists, "olvida las reglas" clears')

@@ -664,7 +664,8 @@ class VoiceConfirmer:
                             # "no, la otra": the leftover words are a
                             # correction to the running task, not an order.
                             self.brain.add_utterance(" ".join(rest[:MAX_FILLER]))
-                        return answer == "yes"
+                        # "sí a todas" is a yes to THIS action too.
+                        return answer in ("yes", "all")
                     # (d) unclear (asked twice and still unclear counts as
                     # No, the safe default); every heard answer is on record.
                     self._tele("confirm_answer", heard=heard, result="unclear")

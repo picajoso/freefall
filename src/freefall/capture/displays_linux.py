@@ -144,6 +144,41 @@ def _on_screen(c: dict) -> bool:
     return bool(c.get("address")) and c.get("mapped", True) and not c.get("hidden")
 
 
+def _client_box(c: dict) -> tuple[int, int, int, int] | None:
+    """The client's (x, y, w, h) as ints, None when the fields are unusable."""
+    at, size = c.get("at", (0, 0)), c.get("size", (0, 0))
+    try:
+        ax, ay = int(at[0]), int(at[1])
+        w, h = int(size[0]), int(size[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    return ax, ay, w, h
+
+
+def _raw_at(clients: list, x: int, y: int) -> dict | None:
+    """The RAW client dict of the topmost window covering (x, y), or None.
+
+    Same selection rule as identity_at (highest focusHistoryID on top, list
+    order as the fallback for older Hyprland) but keeping the whole client,
+    so callers can read the title and pid identity_at deliberately drops."""
+    best: dict | None = None
+    best_key: tuple[int, int] | None = None
+    for index, c in enumerate(clients):
+        if not isinstance(c, dict) or not _on_screen(c):
+            continue
+        box = _client_box(c)
+        if box is None:
+            continue
+        ax, ay, w, h = box
+        if not (ax <= x < ax + w and ay <= y < ay + h):
+            continue
+        fh = c.get("focusHistoryID")
+        key = (int(fh) if isinstance(fh, int) else -1, index)
+        if best_key is None or key > best_key:
+            best_key, best = key, c
+    return best
+
+
 def identity_at(clients: list, x: int, y: int) -> dict | None:
     """The identity of the topmost client covering (x, y), or None if none does.
 
@@ -151,24 +186,8 @@ def identity_at(clients: list, x: int, y: int) -> dict | None:
     On overlap the topmost window wins: the highest focusHistoryID is on top,
     and when that field is absent (older Hyprland) hyprctl's list order is the
     fallback — later entries are more recently raised."""
-    best: dict | None = None
-    best_key: tuple[int, int] | None = None
-    for index, c in enumerate(clients):
-        if not isinstance(c, dict) or not _on_screen(c):
-            continue
-        at, size = c.get("at", (0, 0)), c.get("size", (0, 0))
-        try:
-            ax, ay = int(at[0]), int(at[1])
-            w, h = int(size[0]), int(size[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        if not (ax <= x < ax + w and ay <= y < ay + h):
-            continue
-        fh = c.get("focusHistoryID")
-        key = (int(fh) if isinstance(fh, int) else -1, index)
-        if best_key is None or key > best_key:
-            best_key, best = key, _identity(c)
-    return best
+    best = _raw_at(clients, x, y)
+    return _identity(best) if best is not None else None
 
 
 def visible_clients() -> list:
@@ -431,3 +450,88 @@ def focused_window_detail() -> str | None:
     inside = _running_in(int(win.get("pid", 0) or 0), children, names)
     title = " ".join(str(win.get("title", "")).split())[:60]
     return f'{win["class"]} "{title}"' + (f", running {' > '.join(inside)}" if inside else "")
+
+
+def _window_row(c: dict) -> dict:
+    """One client as the window-target row the confirmation needs: class,
+    title (untrusted app text), the rectangle in Hyprland GLOBAL layout
+    coordinates (exactly `at`/`size`, logical px, multi-monitor offsets
+    included), pid and address."""
+    at, size = c.get("at", (0, 0)), c.get("size", (0, 0))
+    return {
+        "class": str(c.get("class", "?")),
+        "title": " ".join(str(c.get("title", "")).split())[:80],
+        "at": (int(at[0]), int(at[1])),
+        "size": (int(size[0]), int(size[1])),
+        "pid": int(c.get("pid", 0) or 0),
+        "address": str(c.get("address", "")),
+    }
+
+
+def window_target(point: tuple[int, int] | None = None) -> dict | None:
+    """The window a confirmation would act on, with everything the spoken
+    question and the status highlight need: the row of _window_row plus
+    `peers`, the centers (x, y) of the OTHER visible windows sharing its
+    class — the position words ("la de arriba a la derecha") exist only when
+    2+ windows share the class.
+
+    `point` None: the FOCUSED window (`activewindow -j` — what a key press
+    acts on); else the topmost window covering the point (`clients -j`
+    geometry — what a click acts on). None when the window cannot be known
+    (hyprctl unavailable, nothing focused, no window at the point): callers
+    then ask without naming a window, never on a guess. Titles and classes
+    are untrusted app text."""
+    if point is None:
+        win = _hyprctl_json(["activewindow", "-j"])
+        if not isinstance(win, dict) or not win.get("address"):
+            return None
+        row = _window_row(win)
+    else:
+        raw = _raw_at(_hyprctl_json(["clients", "-j"]), point[0], point[1])
+        if raw is None:
+            return None
+        row = _window_row(raw)
+    peers = []
+    try:
+        for c in _hyprctl_json(["clients", "-j"]):
+            if not isinstance(c, dict) or not _on_screen(c):
+                continue
+            if str(c.get("class", "?")) != row["class"] or str(c.get("address", "")) == row["address"]:
+                continue
+            box = _client_box(c)
+            if box is None:
+                continue
+            ax, ay, w, h = box
+            peers.append((ax + w // 2, ay + h // 2))
+    except Exception:
+        peers = []  # unknown peers: no position words, the name still stands
+    row["peers"] = peers
+    return row
+
+
+def is_own_console(window_pid: int) -> bool:
+    """Whether the window's process is an ANCESTOR of THIS Freefall process:
+    the window is the terminal Freefall itself runs in, and closing it closes
+    Freefall (the live failure: the model pressed the close bind on the foot
+    terminal where `freefall listen` runs). Walks the /proc parent chain from
+    os.getpid() up (reusing the same _process_tree walk as is_agent_console);
+    any read error answers False — the guard never denies on a guess, it just
+    cannot protect what it cannot see."""
+    if window_pid <= 0:
+        return False
+    try:
+        children, _names = _process_tree()
+    except Exception:
+        return False
+    parents: dict[int, int] = {}
+    for parent, kids in children.items():
+        for child in kids:
+            parents[child] = parent
+    pid = os.getpid()
+    for _ in range(64):  # the chain to init is short; the cap stops a loop
+        if pid == window_pid:
+            return True
+        pid = parents.get(pid, 0)
+        if pid <= 0:
+            return False
+    return False

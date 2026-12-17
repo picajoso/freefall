@@ -191,6 +191,12 @@ class Config:
     # user never touches mouse or keyboard, so the screen moves on the
     # agent's own account far more often than the plan goes stale.
     listen_replan_watch: bool = False
+    # Hands-free mode (freefall listen): the desktop confirmation dialog
+    # racing the voice question. False (default): the dialog is OFF — a
+    # hands-free session asks BY VOICE only (the user does not want popups
+    # while the agent works). The listen CLI flag --confirm-dialog turns it
+    # back on per session. `run` is unaffected: it keeps its own dialogs.
+    listen_confirm_dialog: bool = False
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

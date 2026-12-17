@@ -16,6 +16,16 @@ the overlay consume it):
                "action": "última línea ejecutada, p.ej. click 950 57", "say": "última frase dicha",
                "result": "done|failed|stopped|unverified|" }
 
+  Target  OPTIONAL field (schema v stays 1; readers ignore it when absent):
+          the window a confirmation acts on, in Hyprland GLOBAL layout
+          coordinates (exactly `at`/`size` of `hyprctl clients -j`: logical
+          pixels, multi-monitor offsets included), as
+          {"x": .., "y": .., "w": .., "h": .., "label": "short window name"}.
+          Present while phase is "confirming" (and while "acting" on it, if
+          the writer wants a short highlight); key absent or null as soon as
+          the question is answered or the action ends. `label` is <= 60 chars
+          of untrusted app text: render it as plain text.
+
   Freshness a reader treats the file as STALE (Freefall not running) when
             `ts` is older than 30 s while phase is not idle/listening,
             older than 120 s otherwise, or the file is missing or
@@ -44,6 +54,28 @@ STALE_ACTIVE_S = 30.0
 STALE_IDLE_S = 120.0
 # The untrusted free-text fields of the contract.
 TEXT_FIELDS = ("partial", "task", "action", "say", "result")
+# The optional window-target highlight: {"x","y","w","h"} ints + "label"
+# (<= TARGET_LABEL chars of untrusted text), or None (key absent from the
+# document — the contract lets readers ignore it when it is not there).
+TARGET_LABEL = 60
+
+
+def clean_target(value) -> dict | None:
+    """The `target` field as the contract fixes it: ints x/y/w/h and a short
+    label string, or None (absent) when the value is not one. Untrusted label
+    truncated; anything malformed drops to None rather than poison the file."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return None
+    try:
+        x, y = int(value["x"]), int(value["y"])
+        w, h = int(value["w"]), int(value["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    label = value.get("label")
+    label = "" if label is None else str(label)[:TARGET_LABEL]
+    return {"x": x, "y": y, "w": w, "h": h, "label": label}
 # A Brain run status in the status file's result vocabulary. Anything else
 # (max_turns, timeout, ...) reads as "" — the contract lists four words.
 RESULT_WORDS = {"done": "done", "error": "failed", "stopped": "stopped", "unverified": "unverified"}
@@ -80,7 +112,7 @@ class StatusFeed:
         self.lang = (lang or "es").strip().lower()[:2] or "es"
         self.heartbeat_s = heartbeat_s
         self._fields: dict = {"phase": "idle", "lang": self.lang, "partial": "", "task": "",
-                              "action": "", "say": "", "result": ""}
+                              "action": "", "say": "", "result": "", "target": None}
         self._hb: asyncio.Task | None = None
         self._closed = False
 
@@ -107,6 +139,10 @@ class StatusFeed:
     def _merge(self, fields: dict) -> None:
         for key, value in fields.items():
             if key in self._fields:
+                if key == "target":
+                    # The contract fixes the shape: a window rectangle + short
+                    # label, or None (the key then leaves the document).
+                    value = clean_target(value)
                 self._fields[key] = value
         # The contract fixes the types: every text field is a string.
         for key in TEXT_FIELDS:
@@ -121,7 +157,12 @@ class StatusFeed:
         for budget in (MAX_STR, 100, 40, 12):
             doc = {"v": VERSION, "ts": time.time(), "pid": os.getpid()}
             for key, value in self._fields.items():
+                if key == "target":
+                    continue  # added below, only while it is set
                 doc[key] = value[:budget] if isinstance(value, str) else value
+            target = self._fields.get("target")
+            if target is not None:
+                doc["target"] = target
             data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if len(data) <= MAX_BYTES:
                 return data

@@ -36,6 +36,8 @@ desktop_confirm), which for every confirmation:
      through the pending-question slot before any other handling — it is NOT
      an order, NOT a correction, NOT a rule); yes/no words are folded
      (accent- and punctuation-insensitive, a few filler words tolerated),
+     an answer that RE-STATES the pending action (the running order comes
+     back, or a close verb + the target's name) is a YES,
      "sí a todas" / "yes to all" approves this question AND every later
      confirmation of the SAME action kind for the rest of the CURRENT order
      (each then announced briefly by voice with the highlight, no waiting;
@@ -129,6 +131,16 @@ _ALL_PHRASES = {"si a todas", "todas", "si a todo", "yes to all", "all of them"}
 # "don't" folds to "dont").
 _PUNCT = ".,;:!?¡¿\"'`«»()[]{}…·-"
 
+# Evidence item 2 (the 4th real session): answering the confirmation by
+# RE-STATING the pending action ("Cierra la ventana de terminal de abajo a
+# la derecha" to "¿Cierro la ventana …?") is a YES — the user repeating the
+# order is approving it, not an unclear answer. The verb family of a close
+# action: a re-statement carries one of these plus a word of the target.
+_CLOSE_VERBS = {"cierra", "cerrar", "close"}
+# The window classes a user calls "terminal" (the spoken name, item 3): a
+# re-statement may say the family word instead of the app ("Foot").
+_TERMINAL_CLASSES = ("foot", "alacritty", "kitty", "ghostty", "wezterm", "herdr")
+
 
 def _fold(text: str) -> str:
     """Case- and accent-insensitive form (the listen.py fold, reused here)."""
@@ -177,6 +189,47 @@ def parse_answer(text: str) -> tuple[str, list[str]]:
             return "yes", tokens[i + 1:]
         i += 1
     return "?", []
+
+
+def _action_words(cmd: Command | None, info: dict | None) -> set[str]:
+    """The content words that NAME the pending action: the element a command
+    acts on, the app class (terminals also as "terminal"/"consola" — the word
+    a user says) and the (short) title of the window it acts on. Folded,
+    punctuation-free, words longer than 2 letters."""
+    words: set[str] = set()
+    if cmd is not None:
+        words |= {t for t in _fold_tokens(_spoken_target(cmd)) if len(t) > 2}
+    if info is not None:
+        cls = str(info.get("class", "")).lower()
+        words |= {t for t in _fold_tokens(prettify_class(str(info.get("class", "")))) if len(t) > 2}
+        if any(t in cls for t in _TERMINAL_CLASSES):
+            words |= {"terminal", "consola"}
+        words |= {t for t in _fold_tokens(short_title(str(info.get("title", "")), 4)) if len(t) > 2}
+    return words
+
+
+def restates_action(heard: str, cmd: Command | None = None, info: dict | None = None,
+                    order: str = "") -> bool:
+    """Whether a spoken answer RE-STATES the pending action — a YES (evidence
+    item 2). Two ways, both conservative:
+
+      - the RUNNING ORDER comes back: every content word of the order text
+        (brain.task, the order being run) is in the answer;
+      - a close verb family word (cierra/cerrar/close) PLUS a word that names
+        the target (the element, the app class, the short title): "Cierra la
+        ventana de terminal de abajo a la derecha" to a foot window.
+
+    Anything else stays "?" (unclear): a single generic word is never read as
+    a re-statement."""
+    tokens = set(_fold_tokens(heard))
+    if not tokens:
+        return False
+    order_tokens = {t for t in _fold_tokens(order) if len(t) > 2}
+    if order_tokens and order_tokens <= tokens:
+        return True
+    if not (tokens & _CLOSE_VERBS):
+        return False
+    return bool(tokens & _action_words(cmd, info))
 
 
 def _spoken_target(cmd: Command) -> str:
@@ -800,6 +853,13 @@ class VoiceConfirmer:
                 if future in done:
                     heard = future.result()
                     answer, rest = parse_answer(heard)
+                    if answer == "?" and restates_action(
+                            heard, cmd=cmd, info=info,
+                            order=str(getattr(self.brain, "task", "") or "")):
+                        # Evidence item 2: the answer RE-STATES the pending
+                        # action (the user repeated the order or named the
+                        # target with a close verb) — a YES, never unclear.
+                        answer = "yes"
                     if answer in ("yes", "no", "all"):
                         self._close_dialog(dialog_wait, proc, cleanup)
                         self._tele("confirm_answer", heard=heard, result=answer)

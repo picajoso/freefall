@@ -392,6 +392,203 @@ def test_a_final_heard_as_the_order_ends_is_a_correction(tmp_path):
     assert len(session.provider.calls) == 0  # one order ran (the fake one)
 
 
+# ------------------------------------------- busy utterance: new request?
+
+def test_a_new_request_while_busy_interrupts_and_runs_next(tmp_path):
+    # The spec: while busy, the decider's new_request question decides —
+    # p >= 0.6 is a NEW, different request: the task is interrupted (like a
+    # stop word) and the words run as the NEXT order, never a correction.
+    session, started, release = blocking_session(
+        tmp_path, ['click 10 10\ndone "uno"\n', 'done "dos"\n'])
+    session.decider = FakeDecider({"new_request": 0.9})
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "busca gatitos"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append))
+        await started.wait()
+        orders.put_nowait(("final", "ahora en español"))  # a new request while busy
+        await wait_until(lambda: session.killswitch.stopped,
+                         "the new request never interrupted the task")
+        assert session.brain.interrupted.is_set()
+        release.set()
+        await wait_until(lambda: sum(1 for f in feed.updates if f.get("result")) >= 2,
+                         "the new request never ran as the next order")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    code = asyncio.run(main())
+    assert code == 0
+    assert "ahora en español" not in session.brain.transcript  # not a correction
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard order: ahora en español", "order: ahora en español"]
+    assert not session.killswitch.stopped  # re-armed before the next order
+    titles = {t.title: t.status for t in session.tasks.list()}
+    assert titles == {"busca gatitos": "done", "ahora en español": "done"}
+    # The decider was asked about the busy utterance — with the running task.
+    assert session.decider.calls == [
+        {"questions": ["new_request"], "text": "ahora en español", "images": 0}]
+
+
+def test_a_correction_while_busy_stays_a_correction(tmp_path):
+    # p < 0.6: the words correct the running task — added to it (the task is
+    # NOT interrupted) and never a new order.
+    session, started, release = blocking_session(tmp_path)
+    session.decider = FakeDecider({"new_request": 0.2})
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "busca gatitos"))
+    feed = NullFeed()
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lambda m: None))
+        await started.wait()
+        orders.put_nowait(("final", "y toma una captura"))
+        await wait_until(lambda: "y toma una captura" in session.brain.transcript,
+                         "the correction never reached the brain")
+        release.set()
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    code = asyncio.run(main())
+    assert code == 0
+    assert not session.killswitch.stopped  # a correction is not a stop
+    assert len(session.provider.calls) == 1  # the order ran once, not twice
+    assert len(session.decider.calls) == 1  # the decider was asked once
+
+
+def test_a_decider_failure_leaves_the_utterance_a_correction(tmp_path):
+    # The decider unavailable (error): the safe default — the words are a
+    # correction added to the task, the task is not interrupted.
+    class Broken:
+        name = "broken"
+
+        async def decide(self, questions, **kw):
+            raise RuntimeError("offline")
+
+    session, started, release = blocking_session(tmp_path)
+    session.decider = Broken()  # only the listen question sees the failure
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "busca gatitos"))
+    feed = NullFeed()
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lambda m: None))
+        await started.wait()
+        orders.put_nowait(("final", "y una captura"))
+        await wait_until(lambda: "y una captura" in session.brain.transcript,
+                         "the correction never reached the brain")
+        release.set()
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    code = asyncio.run(main())
+    assert code == 0
+    assert not session.killswitch.stopped
+    assert "y una captura" in session.brain.transcript
+
+
+def test_the_final_of_a_partial_started_order_is_never_a_new_request(tmp_path):
+    # The order started from an intent: its final is the SAME utterance
+    # finishing — it upgrades the task and the decider is NOT asked, even
+    # when it would rate the words a new request.
+    session, started, release = blocking_session(tmp_path, ['done "uno"\n'])
+    session.decider = FakeDecider({"new_request": 0.95})
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("intent", "busca gatitos"))
+    feed = NullFeed()
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lambda m: None))
+        await started.wait()
+        orders.put_nowait(("final", "busca gatitos, más largo"))  # the utterance's final
+        await wait_until(lambda: "busca gatitos, más largo" in session.brain.transcript,
+                         "the final never reached the brain")
+        release.set()
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    code = asyncio.run(main())
+    assert code == 0
+    assert not session.killswitch.stopped  # never interrupted
+    assert session.decider.calls == []  # the decider was never asked
+    assert "busca gatitos, más largo" in session.brain.transcript
+
+
+def test_a_task_that_ends_while_the_decider_is_asked_keeps_the_words(tmp_path):
+    # The order ends in the instant the decider is asked about a busy
+    # utterance: the words cannot correct a finished task — they run as the
+    # next order, nothing is lost.
+    from freefall.decide.base import Answer
+
+    class SlowDecider:
+        name = "slow"
+
+        def __init__(self):
+            self.calls: list[list[str]] = []
+            self.go = asyncio.Event()
+
+        async def decide(self, questions, **kw):
+            self.calls.append([q.name for q in questions])
+            await self.go.wait()
+            return [Answer("new_request", "predicate", probability=0.2, backend=self.name)]
+
+    session = make_session(tmp_path, ['done "uno"\n', 'done "dos"\n'])
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    real_run = session.brain.run
+
+    async def gated_run(text):
+        started.set()
+        await release.wait()
+        result = await real_run(text)
+        finished.set()
+        return result
+
+    session.brain.run = gated_run
+    decider = SlowDecider()
+    session.decider = decider
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "busca gatitos"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append))
+        await started.wait()
+        orders.put_nowait(("final", "ahora en español"))  # busy: the decider is asked
+        await wait_until(lambda: decider.calls, "the decider was never asked")
+        # The task ends while the decider is still asked; only then does it
+        # answer (not a new request: 0.2) — but the task is already gone.
+        release.set()
+        await wait_until(lambda: finished.is_set(), "order 1 never finished")
+        await asyncio.sleep(0.05)  # let the run task be done: dispatch checks it
+        decider.go.set()
+        await wait_until(lambda: sum(1 for f in feed.updates if f.get("result")) >= 2,
+                         "the words never ran as the next order")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    code = asyncio.run(main())
+    assert code == 0
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard order: ahora en español", "order: ahora en español"]
+    assert len(session.provider.calls) == 2  # both orders reached the model
+
+
 # ------------------------------------------------------------------- instant
 
 def test_an_instant_phrase_runs_without_the_model(tmp_path):

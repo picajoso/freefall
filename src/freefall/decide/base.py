@@ -27,6 +27,7 @@ __all__ = [
     "effect",
     "risk",
     "needs_replan",
+    "new_request",
 ]
 
 
@@ -159,5 +160,22 @@ def needs_replan() -> Question:
             "Given the latest screenshot and the plan in the text, is the plan stale "
             "(the screen changed in a way that makes the remaining steps wrong, e.g. a "
             "dialog, error, login wall or a different app appeared)?"
+        ),
+    )
+
+
+def new_request(task: str, text: str) -> Question:
+    # Hands-free mode (freefall listen), asked while the agent works and a new
+    # utterance arrives: is this a NEW, different request — the task should be
+    # stopped and this run next — or a correction/clarification of the task
+    # being run (added to it)? The running task and the words go in the
+    # question itself, like `effect` does with its expected effect.
+    return Question(
+        name="new_request",
+        kind="predicate",
+        instructions=(
+            f"The agent is doing {task!r}. The user just said {text!r}. "
+            "Is this a NEW, different request (rather than a correction/"
+            "clarification of the current task)?"
         ),
     )

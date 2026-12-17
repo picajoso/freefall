@@ -820,6 +820,212 @@ def test_a_launch_gets_the_whole_app_response_window_for_needs_replan(monkeypatc
     assert brain.interrupted.is_set()
 
 
+def _run_with_watch(watch_on: bool):
+    """One live run of the watch case for test_replan_watch_false: a click,
+    a wait that keeps the turn alive, and a screen change after the dispatch's
+    tiny app-response window. Returns (result, watch_starts, needs_replan asks)."""
+    decider = FakeDecider({"needs_replan": 0.95, "risk": 0, "step_done": 0.9})
+    brain, provider, backend, _ = make(['click 10 10\nwait 800\ndone "ok"\n'],
+                                       decider=decider, dry_run=False,
+                                       app_response_timeout_s=0.05,
+                                       early_done_threshold=None)
+    brain.cfg.replan_watch = watch_on
+    started: list[float] = []
+    orig = brain._replan_watch
+
+    async def spy(request_t):
+        started.append(request_t)
+        return await orig(request_t)
+
+    brain._replan_watch = spy
+
+    async def the_screen_moves():
+        await asyncio.sleep(0.15)  # after the dispatch's tiny window
+        brain.ring.push(Frame(b"\xff\xd8the screen moves", 1280, 831, brain.clock.now()))
+
+    async def go():
+        mover = asyncio.create_task(the_screen_moves())
+        result = await brain.run("t")
+        await mover
+        return result
+
+    result = asyncio.run(go())
+    asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
+    return result, started, asked
+
+
+def test_a_close_retiles_the_others_inside_the_app_response_window():
+    # The storm at its source: a mutating dispatch (here a `close`) re-tiles
+    # the other windows — animation + repaint outlive a second, and the
+    # status bar and highlights repaint on our account too. The quiet window
+    # after ANY mutating dispatch is the app-response window (0.4 s here),
+    # not a fixed second: the re-tile inside it never asks, a change after
+    # it (which the old 1 s window would still have swallowed) does.
+    from freefall.commands import parse_line
+
+    decider = FakeDecider({"needs_replan": 0.95})
+    brain, *_ = make(["done \"x\"\n"], decider=decider, app_response_timeout_s=0.4)
+    brain.task = "cierra todas las ventanas"
+    cmd = parse_line("click 10 10", width=1280, height=831)
+
+    async def go():
+        t = ActionTiming(turn=1, index=1, command=cmd.raw)
+        await brain._dispatch(cmd, t, brain.ring.newest())  # sets the window
+        watch = asyncio.create_task(brain._replan_watch(request_t=t.dispatched_t))
+        await asyncio.sleep(0.05)
+        brain.ring.push(Frame(b"\xff\xd8the re-tile", 1280, 831, brain.clock.now()))  # inside
+        await asyncio.sleep(0.4)  # past the 0.4 s window: the re-tile stayed
+        assert not brain.interrupted.is_set()
+        assert not [c for c in decider.calls if "needs_replan" in c["questions"]]
+        brain.ring.push(Frame(b"\xff\xd8something unexpected", 1280, 831, brain.clock.now()))  # after
+        await asyncio.sleep(0.3)  # the watch polls every 0.1 s: it asks now
+        watch.cancel()
+
+    asyncio.run(go())
+    asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
+    assert len(asked) == 1  # only the change after the window triggered it
+    assert brain.interrupted.is_set()
+
+
+def test_a_read_only_turn_is_never_interrupted():
+    # The evidence order: "¿Qué ventanas de Firefox tengo abiertas?" — no
+    # mutating line anywhere in the run, and the screen moves under the agent
+    # all the same (compositor, other apps). Nothing we did can make the plan
+    # stale: the watch never asks, the answer is produced once.
+    decider = FakeDecider({"needs_replan": 0.95})
+    brain, provider, backend, _ = make(['say "te lo digo"\nwait 700\ndone "ya"\n'],
+                                       decider=decider, dry_run=False)
+
+    async def screen_moves():
+        for _ in range(6):
+            await asyncio.sleep(0.08)
+            brain.ring.push(Frame(b"\xff\xd8the screen moves", 1280, 831, brain.clock.now()))
+
+    async def go():
+        mover = asyncio.create_task(screen_moves())
+        result = await brain.run("¿Qué ventanas de Firefox tengo abiertas?")
+        await mover
+        return result
+
+    result = asyncio.run(go())
+    assert result.status == "done"
+    assert not [c for c in decider.calls if "needs_replan" in c["questions"]]
+    assert not brain.interrupted.is_set()
+
+
+def test_the_watch_pauses_while_a_question_is_open_and_rebaselines():
+    # Our own question on screen (a confirmation dialog, an `ask`) is OUR
+    # dialog and OUR wait: the watch pauses, and when the question closes it
+    # re-baselines on the newest frame — the pause itself can never
+    # interrupt the turn it belongs to.
+    decider = FakeDecider({"needs_replan": 0.95})
+    brain, *_ = make(["done \"x\"\n"], decider=decider)
+    brain.task = "manda el correo"
+    brain._turn_mutated = True
+    brain._last_dispatch_t = brain.clock.now() - 100  # far past any window
+
+    async def go():
+        watch = asyncio.create_task(brain._replan_watch(request_t=brain.clock.now() - 200))
+        await asyncio.sleep(0.05)
+        brain._question_open = 1  # the dialog opens
+        brain.ring.push(Frame(b"\xff\xd8the dialog", 1280, 831, brain.clock.now()))
+        await asyncio.sleep(0.3)
+        assert not brain.interrupted.is_set()
+        assert not [c for c in decider.calls if "needs_replan" in c["questions"]]
+        brain._question_open = 0  # the user answered; the watch resumes
+        await asyncio.sleep(0.25)
+        # The frames OF the pause were re-baselined away: still silent.
+        assert not brain.interrupted.is_set()
+        assert not [c for c in decider.calls if "needs_replan" in c["questions"]]
+        brain.ring.push(Frame(b"\xff\xd8a real surprise", 1280, 831, brain.clock.now()))
+        await asyncio.sleep(0.3)
+        watch.cancel()
+
+    asyncio.run(go())
+    asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
+    assert len(asked) == 1  # only the change after the resume triggered it
+    assert brain.interrupted.is_set()
+
+
+def test_the_watch_pauses_while_the_agent_speaks_and_rebaselines():
+    # The say lines are ours too: while the voice runs the watch pauses and
+    # re-baselines, so the speech's own repaint (and everything the pause
+    # covers) can never interrupt. After the voice ends, a new change asks.
+    decider = FakeDecider({"needs_replan": 0.95})
+    brain, *_ = make(["done \"x\"\n"], decider=decider)
+    brain.task = "di hola"
+    brain._turn_mutated = True
+    brain._last_dispatch_t = brain.clock.now() - 100
+
+    async def go():
+        watch = asyncio.create_task(brain._replan_watch(request_t=brain.clock.now() - 200))
+        await asyncio.sleep(0.05)
+        brain._speech = asyncio.create_task(asyncio.sleep(30))  # the voice runs
+        assert brain.speaking
+        brain.ring.push(Frame(b"\xff\xd8the speech repaint", 1280, 831, brain.clock.now()))
+        await asyncio.sleep(0.3)
+        assert not brain.interrupted.is_set()
+        brain._speech.cancel()
+        await asyncio.gather(brain._speech, return_exceptions=True)
+        await asyncio.sleep(0.2)
+        # Re-baselined on the newest frame: the pause left nothing to judge.
+        assert not brain.interrupted.is_set()
+        assert not [c for c in decider.calls if "needs_replan" in c["questions"]]
+        brain.ring.push(Frame(b"\xff\xd8a real surprise", 1280, 831, brain.clock.now()))
+        await asyncio.sleep(0.3)
+        watch.cancel()
+
+    asyncio.run(go())
+    asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
+    assert len(asked) == 1
+    assert brain.interrupted.is_set()
+
+
+def test_the_questions_keep_their_open_counter_for_the_watch():
+    # The hooks: `ask` and `clarify` hold the question open (the watch
+    # pauses) exactly while the user answers, and close it after —
+    # however the answer comes back.
+    from freefall.commands import parse_line
+
+    brain, provider, backend, _ = make(["done \"x\"\n"], dry_run=False)
+    seen: list[int] = []
+
+    async def fake_confirm(cmd, verdict):
+        seen.append(brain._question_open)
+        return False
+
+    brain.gate.confirm = fake_confirm
+    asyncio.run(brain._ask(parse_line('ask "¿lo mando?"', width=1280, height=831)))
+    assert seen == [1]  # open while the user answered
+    assert brain._question_open == 0  # and closed after
+
+    seen.clear()
+
+    async def fake_ask_text(question):
+        seen.append(brain._question_open)
+        return "firefox"
+
+    brain.ask_text = fake_ask_text
+    asyncio.run(brain._clarify(parse_line('clarify "furefox"', width=1280, height=831)))
+    assert seen == [1]
+    assert brain._question_open == 0
+
+
+def test_replan_watch_false_never_starts_the_watch():
+    # Hands-free (freefall listen): the user never touches mouse or keyboard,
+    # so the screen moves on the agent's own account far more often than the
+    # plan goes stale. With replan_watch False (the listen default, config
+    # key listen_replan_watch) the watch never starts at all; the default
+    # (run) still starts it and still asks on a genuine surprise.
+    result, started, asked = _run_with_watch(False)
+    assert started == []  # the watch never started
+    assert not asked
+    assert result.status == "done"
+    result, started, asked = _run_with_watch(True)
+    assert started  # the default starts the watch
+    assert asked  # and it still asks on a genuine surprise
+
+
 def test_an_empty_turn_after_needs_replan_does_not_spend_the_repeat_budget(monkeypatch):
     # The storm end to end: the agent presses a launch combo, the app starts
     # appearing, and the replan watch interrupts the turn (needs_replan).

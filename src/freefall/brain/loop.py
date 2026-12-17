@@ -175,6 +175,12 @@ class BrainConfig:
     early_done_threshold: float | None = 0.8
     replan_check: bool | None = None  # default: on in live mode only
     replan_min_area: float = 0.02  # changes smaller than this share of the frame never trigger needs_replan
+    # The mid-stream stale-plan watch at all, on top of replan_check: hands-
+    # free sessions (`freefall listen`) set it False — the user never touches
+    # mouse or keyboard there, so the screen moves on the agent's own account
+    # far more often than the plan goes stale (config key
+    # listen_replan_watch). Default True.
+    replan_watch: bool = True
     # Repeat cap (DeskDive's RepeatGuard): the Nth identical mutating action
     # in a row is held whatever the screen did — the same thing pressed again
     # is not working. A different mutating action restarts the streak.
@@ -418,6 +424,11 @@ class Brain:
         self._loop_seen: bool = False
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        # How many of Freefall's own questions to the USER are open right now
+        # (a confirmation dialog, an `ask`, a `clarify`): the replan watch
+        # pauses while this is positive — the screen during a question is OUR
+        # dialog and OUR wait, never a stale plan (the needs_replan storm).
+        self._question_open = 0
         # The planner's `expect "..."` claim about its mutating actions: the
         # one written in the turn being dispatched (_turn_expect), and the one
         # of the last completed turn (_expect). The latter is checked against
@@ -522,6 +533,7 @@ class Brain:
         self._loop_seen = False
         self._hold = None
         self._turn_mutated = False
+        self._question_open = 0
         self._turn_expect = None
         self._expect = None
         self.last_point = None
@@ -989,7 +1001,13 @@ class Brain:
         focus_before = await _focused_window() if assessed.action == "confirm" and not self.cfg.dry_run else None
         if assessed.action == "confirm":
             self._status("confirming", action=cmd.raw)
-        verdict: Verdict = await self.gate.finalize(cmd, assessed, frame)
+            # The dialog is open: the replan watch pauses while it stays.
+            self._question_open += 1
+        try:
+            verdict: Verdict = await self.gate.finalize(cmd, assessed, frame)
+        finally:
+            if assessed.action == "confirm":
+                self._question_open -= 1
         # The dialog is closed now, but the compositor may still be handing the
         # focus back and the screen behind the dialog may not be repainted
         # yet: the re-check waits for both to settle before comparing.
@@ -1077,6 +1095,10 @@ class Brain:
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
             self._launch_dispatch_t = timing.dispatched_t if _is_launch_action(cmd) else None
+            # This turn has a mutating line now: the replan watch stops
+            # ignoring the screen (a read-only turn has nothing to be stale
+            # about and is never interrupted).
+            self._turn_mutated = True
             # The run has acted: from here on clarify (a misheard word asked
             # BEFORE acting) is refused — the model must look at the screen
             # instead (see _clarify and CLARIFY_AFTER_ACTING). A line held,
@@ -1861,7 +1883,7 @@ class Brain:
         disp_task = asyncio.create_task(dispatcher())
         replan_task = None
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
-        if replan and not self.cfg.guide:
+        if replan and self.cfg.replan_watch and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         # The reasoning body of this turn. The budget retry keeps forcing
         # "none" over whatever the policy chose; a fast turn merges
@@ -2167,9 +2189,15 @@ class Brain:
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
-        right after our own action) triggers a `needs_replan` question. After
-        a launch the quiet window is the whole app-response time, not the
-        usual second: the app appearing is the launch working."""
+        right after our own action) triggers a `needs_replan` question. The
+        quiet window after ANY mutating dispatch is the app-response window:
+        closing a window re-tiles the others (animation + repaint outlive a
+        second), our say lines, our dialogs and the status bar's repaint are
+        all OUR doing, not a stale plan. Three more silences: a turn with no
+        mutating line yet never triggers (nothing to be stale about); while
+        one of our questions is open or we are speaking the watch pauses and
+        re-baselines on the newest frame, so the pause itself can never
+        interrupt on resume."""
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
         while True:
@@ -2177,6 +2205,13 @@ class Brain:
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
+            if not self._turn_mutated:
+                continue  # this turn has not acted yet: a change here cannot
+                          # make the plan stale — read-only turns are never cut
+            if self._question_open or self.speaking:
+                base = f  # paused: OUR question or OUR voice — the newest
+                checked_seq = f.seq  # frame is the new baseline, and the
+                continue  # frames OF the pause are never judged after it
             skip_until = self._replan_skip_until()
             if skip_until is not None and f.t < skip_until:
                 continue
@@ -2193,14 +2228,16 @@ class Brain:
 
     def _replan_skip_until(self) -> float | None:
         """The newest frame time _replan_watch ignores after our own action:
-        1.0 s after any mutating dispatch — and the full app-response window
-        (cfg.app_launch_timeout_s) after a launch press or `open`. An app
-        that is still starting changed the screen on OUR account; calling it
-        a stale plan and interrupting is the storm this window prevents."""
+        the app-response window (cfg.app_response_timeout_s) after ANY
+        mutating dispatch — a closed window re-tiles the others (animation +
+        repaint outlive a second), and our say lines, dialogs and the status
+        bar's repaint are all OUR doing. A launch keeps the full launch
+        window: an app that is still starting changed the screen on OUR
+        account; calling it a stale plan is the storm this prevents."""
         if self._launch_dispatch_t is not None:
             return self._launch_dispatch_t + self.cfg.app_launch_timeout_s
         if self._last_dispatch_t is not None:
-            return self._last_dispatch_t + 1.0
+            return self._last_dispatch_t + self.cfg.app_response_timeout_s
         return None
 
     def _small_change(self, f: Frame, base: Frame | None = None) -> bool:
@@ -2248,10 +2285,13 @@ class Brain:
             return
         self.print(f"ask: {question}")
         self._status("confirming", action=question)
+        self._question_open += 1  # the watch pauses while the question is open
         try:
             yes = await self.gate.confirm(cmd, Verdict("confirm", "the agent asks"))
         except Exception:
             yes = False
+        finally:
+            self._question_open -= 1
         answer = "YES" if yes else "NO"
         if yes:
             # The risk judge sees this in the context of every later line
@@ -2306,10 +2346,13 @@ class Brain:
         # Counted here, before the ask: the question reached the user, so
         # however it comes back the one-per-run budget is spent.
         self._clarify_used = True
+        self._question_open += 1  # the watch pauses while the question is open
         try:
             answer = await self.ask_text(question)
         except Exception:
             answer = None
+        finally:
+            self._question_open -= 1
         if answer:
             self.feedback.append(f"The user clarified {question!r}: {answer!r}. Use this instead of what you heard.")
         else:
@@ -2717,8 +2760,8 @@ def _is_launch_combo(keys: frozenset[str]) -> bool:
 def _is_launch_action(cmd: Command) -> bool:
     """True when a command launches an app: the `open` verb (whatever the
     desktop opens it with), or a press whose keys are a Hyprland launch
-    combo. The replan watch gives a launch the full app-response window
-    instead of the usual second (see _replan_skip_until)."""
+    combo. The replan watch gives a launch the full app-launch window
+    instead of the usual app-response window (see _replan_skip_until)."""
     if cmd.verb == "open":
         return True
     if cmd.verb == "press":

@@ -537,7 +537,7 @@ async def _run_instant(brain, intent, task_text: str, out) -> "RunResult":
     return result
 
 
-async def _open_session(args, cfg: Config):
+async def _open_session(args, cfg: Config, *, replan_watch: bool = True):
     """The setup `run` and `listen` share: clock, telemetry, provider,
     decider, capture, brain, safety gate and the input monitor. Returns a
     namespace with every piece (live, clock, out, tele, provider, decider,
@@ -611,7 +611,8 @@ async def _open_session(args, cfg: Config):
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space, planner_extra_body=cfg.planner_extra_body,
                            early_done_threshold=cfg.early_done or None, say_command=cfg.say_command,
-                           dry_run=not live, show_events=not args.quiet, fast_mode=cfg.fast_mode),
+                           dry_run=not live, show_events=not args.quiet, fast_mode=cfg.fast_mode,
+                           replan_watch=replan_watch),
     )
     brain.ask_text = pick_ask_text() if live else None
 

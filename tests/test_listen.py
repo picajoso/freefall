@@ -961,11 +961,15 @@ def test_cli_listen_early_intent(tmp_path, monkeypatch, flag, wired):
 
 def test_cli_listen_and_run_share_the_session_setup(monkeypatch, tmp_path):
     # The refactor: both commands build the session through the same
-    # _open_session (run's behaviour is unchanged; listen reuses it).
+    # _open_session (run's behaviour is unchanged; listen reuses it). The
+    # replan watch rides along: on in `run`, off in `listen` — there the user
+    # never touches mouse or keyboard, so the screen moves on the agent's own
+    # account far more often than the plan goes stale (config key
+    # listen_replan_watch, default False).
     calls = []
 
-    async def fake_open(args, cfg):
-        calls.append(args)
+    async def fake_open(args, cfg, *, replan_watch=True):
+        calls.append((args, replan_watch))
         return None  # _open_session already printed why and cleaned up
 
     monkeypatch.setattr(cli, "_open_session", fake_open)
@@ -974,3 +978,5 @@ def test_cli_listen_and_run_share_the_session_setup(monkeypatch, tmp_path):
     assert cli.main(["run", "--text", "hola", "--no-tap"]) == 2
     assert cli.main(["listen", "--no-tap"]) == 2
     assert len(calls) == 2  # one session setup per command
+    assert calls[0][1] is True  # run: the watch on
+    assert calls[1][1] is False  # listen: the watch off

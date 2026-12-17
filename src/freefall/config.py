@@ -186,6 +186,11 @@ class Config:
     # wait for the FINAL utterance — the order starts once the request is
     # complete. The listen CLI flag --early-intent turns this on per session.
     listen_early_intent: bool = False
+    # Hands-free mode (freefall listen): the mid-stream stale-plan watch
+    # (BrainConfig.replan_watch). False (default): in a listen session the
+    # user never touches mouse or keyboard, so the screen moves on the
+    # agent's own account far more often than the plan goes stale.
+    listen_replan_watch: bool = False
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-4-live"

@@ -498,7 +498,7 @@ async def run_listen(args, cfg) -> int:
     # it so every say subprocess speaks in the session's language.
     os.environ["FREEFALL_UI_LANG"] = lang
 
-    session = await _open_session(args, cfg)
+    session = await _open_session(args, cfg, replan_watch=cfg.listen_replan_watch)
     if session is None:
         return 2
     out = session.out

@@ -782,6 +782,119 @@ def test_a_slow_launcher_press_is_not_held_on_the_repeat(monkeypatch):
     assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "return") == 2
 
 
+# ------------------------------------------------- needs_replan storm fixes
+
+@pytest.mark.parametrize("line", ["press super+shift+b", 'open "firefox"'])
+def test_a_launch_gets_the_whole_app_response_window_for_needs_replan(monkeypatch, line):
+    # The needs_replan storm at the watch level: the agent launches an app
+    # (a Hyprland launch combo, or `open`) and the app's window appears
+    # while the launch is still inside its app-response window (0.3 s here).
+    # That change is the launch working, not a stale plan: the watch stays
+    # silent — the decider is never asked, the turn is never interrupted. A
+    # change AFTER the window is a genuine surprise and still asks.
+    import freefall.brain.loop as loop
+    from freefall.commands import parse_line
+
+    monkeypatch.setattr(loop, "_is_launch_combo", lambda keys: True)
+    decider = FakeDecider({"needs_replan": 0.95})
+    brain, *_ = make(["done \"x\"\n"], decider=decider, app_launch_timeout_s=0.3)
+    brain.task = "open the browser"  # _run would set it; the watch reads it
+    cmd = parse_line(line, width=1280, height=831)
+
+    async def go():
+        t = ActionTiming(turn=1, index=1, command=cmd.raw)
+        await brain._dispatch(cmd, t, brain.ring.newest())  # sets the launch window
+        watch = asyncio.create_task(brain._replan_watch(request_t=t.dispatched_t))
+        await asyncio.sleep(0.05)
+        brain.ring.push(Frame(b"\xff\xd8the app window", 1280, 831, brain.clock.now()))  # inside
+        await asyncio.sleep(0.4)  # past the window (0.3 s): the watch stayed silent
+        assert not brain.interrupted.is_set()
+        assert not [c for c in decider.calls if "needs_replan" in c["questions"]]
+        brain.ring.push(Frame(b"\xff\xd8something unexpected", 1280, 831, brain.clock.now()))  # after
+        await asyncio.sleep(0.3)  # the watch polls every 0.1 s: it asks now
+        watch.cancel()
+
+    asyncio.run(go())
+    asked = [c for c in decider.calls if "needs_replan" in c["questions"]]
+    assert len(asked) == 1  # only the change after the window triggered it
+    assert brain.interrupted.is_set()
+
+
+def test_an_empty_turn_after_needs_replan_does_not_spend_the_repeat_budget(monkeypatch):
+    # The storm end to end: the agent presses a launch combo, the app starts
+    # appearing, and the replan watch interrupts the turn (needs_replan).
+    # The next turn is EMPTY — zero commands, the agent just re-checks the
+    # screen — and the turn after that re-issues the same launch. The repeat
+    # cap counts dispatched actions, not turns: the re-issue is the second
+    # attempt and goes down (the cap is 4), the empty turn spent nothing.
+    import freefall.brain.loop as loop
+
+    monkeypatch.setattr(loop, "_is_launch_combo", lambda keys: True)
+    scripts = ["press super+shift+b\nwait 600\n", "", 'press super+shift+b\ndone "browser is up"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=3, dry_run=False,
+                                       app_response_timeout_s=0.01, app_launch_timeout_s=0.4,
+                                       early_done_threshold=None)
+
+    async def press_seen():
+        for _ in range(400):
+            await asyncio.sleep(0.01)
+            if any(e.kind == "key_down" for e in backend.posted):
+                return True
+        return False
+
+    async def needs_replan_storm(request_t):
+        # The watch as it fires in the storm: the launch is under way and
+        # the app's own startup changes the screen — the watch calls it a
+        # stale plan and interrupts the turn. (The mechanism under test is
+        # what the interrupt costs the repeat budget, not how it triggers.)
+        await press_seen()
+        await asyncio.sleep(0.05)
+        brain.interrupt("needs_replan")
+
+    async def app_appears():
+        # The launched app's window shows up while the launch watcher still
+        # waits (0.4 s): the reaction is recorded, so the press never
+        # becomes a no-effect memory.
+        await press_seen()
+        await asyncio.sleep(0.15)
+        brain.ring.push(Frame(b"\xff\xd8browser window", 1280, 831, brain.clock.now()))
+
+    async def go():
+        brain._replan_watch = needs_replan_storm
+        pusher = asyncio.create_task(app_appears())
+        result = await brain.run("open the browser")
+        await pusher
+        return result
+
+    result = asyncio.run(go())
+    assert result.status == "done"
+    assert len(provider.calls) == 3  # turn 1: the press; turn 2: empty; turn 3: re-issue + done
+    # Both presses went down: the re-issue after the empty turn was not held.
+    assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "b") == 2
+    assert brain._repeat_streak == 2  # the empty turn spent nothing of the cap
+    assert not any("held" in c for c in brain.confirmed)
+
+
+def test_a_launch_pressed_twice_with_nothing_on_screen_is_held(monkeypatch):
+    # The wait semantics, end to end: super+shift+b is pressed and the
+    # screen shows NOTHING for the whole launch wait (0.3 s) — the app never
+    # appeared. The next turn presses it again: the no-effect guard holds
+    # the repeat (wait for the first press, do not pile a second window).
+    import freefall.brain.loop as loop
+
+    monkeypatch.setattr(loop, "_is_launch_combo", lambda keys: True)
+    scripts = ["press super+shift+b\n", 'press super+shift+b\ndone "x"\n']
+    brain, provider, backend, _ = make(scripts, max_turns=2, dry_run=False,
+                                       app_response_timeout_s=0.01, app_launch_timeout_s=0.3,
+                                       early_done_threshold=None)
+    result = asyncio.run(brain.run("open the browser"))
+    assert result.status == "done"  # the held line feeds back; the done still runs
+    # The first press went down; the repeat never reached the machine.
+    assert sum(1 for e in backend.posted if e.kind == "key_down" and e.key == "b") == 1
+    assert any("no visible effect" in c for c in brain.confirmed)
+    assert any("no visible effect" in f for f in brain.feedback)
+
+
 # --------------------------------------------------------------- expect/effect (TAREA 1)
 #
 # The planner declares what its mutating actions should make visible with an

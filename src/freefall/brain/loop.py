@@ -382,6 +382,11 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
+        # When the LAST mutating dispatch was a launch (a press of a Hyprland
+        # launch combo or `open`): the replan watch keeps quiet for the whole
+        # app-response window after it — an app still starting is our own
+        # doing, not a stale plan (the needs_replan storm this prevents).
+        self._launch_dispatch_t: float | None = None
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
         # Mutating actions still waiting for their app-response watcher:
         # (signature, timing, watcher task, launch flag). Resolved at the
@@ -509,6 +514,7 @@ class Brain:
         self._last_action_point = None
         self._pending_mark = None
         self._last_dispatch_t = None
+        self._launch_dispatch_t = None
         self._repeat_sig = None
         self._repeat_streak = 0
         self._stuck_streak = 0
@@ -1070,6 +1076,7 @@ class Brain:
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
+            self._launch_dispatch_t = timing.dispatched_t if _is_launch_action(cmd) else None
             # The run has acted: from here on clarify (a misheard word asked
             # BEFORE acting) is refused — the model must look at the screen
             # instead (see _clarify and CLARIFY_AFTER_ACTING). A line held,
@@ -2160,7 +2167,9 @@ class Brain:
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
-        right after our own action) triggers a `needs_replan` question."""
+        right after our own action) triggers a `needs_replan` question. After
+        a launch the quiet window is the whole app-response time, not the
+        usual second: the app appearing is the launch working."""
         checked_seq = 0
         base = self.ring.newest()  # what the planner was shown
         while True:
@@ -2168,7 +2177,8 @@ class Brain:
             f = self.ring.newest()
             if f is None or not f.changed or f.t <= request_t or f.seq <= checked_seq:
                 continue
-            if self._last_dispatch_t is not None and f.t - self._last_dispatch_t < 1.0:
+            skip_until = self._replan_skip_until()
+            if skip_until is not None and f.t < skip_until:
                 continue
             checked_seq = f.seq
             if self._small_change(f, base):
@@ -2180,6 +2190,18 @@ class Brain:
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
                 self.interrupt("needs_replan")
                 return
+
+    def _replan_skip_until(self) -> float | None:
+        """The newest frame time _replan_watch ignores after our own action:
+        1.0 s after any mutating dispatch — and the full app-response window
+        (cfg.app_launch_timeout_s) after a launch press or `open`. An app
+        that is still starting changed the screen on OUR account; calling it
+        a stale plan and interrupting is the storm this window prevents."""
+        if self._launch_dispatch_t is not None:
+            return self._launch_dispatch_t + self.cfg.app_launch_timeout_s
+        if self._last_dispatch_t is not None:
+            return self._last_dispatch_t + 1.0
+        return None
 
     def _small_change(self, f: Frame, base: Frame | None = None) -> bool:
         """True when the client says only a small region changed ([] = none).
@@ -2690,6 +2712,19 @@ def _is_launch_combo(keys: frozenset[str]) -> bool:
     from ..hyprbinds import is_launch_combo
 
     return is_launch_combo(keys)
+
+
+def _is_launch_action(cmd: Command) -> bool:
+    """True when a command launches an app: the `open` verb (whatever the
+    desktop opens it with), or a press whose keys are a Hyprland launch
+    combo. The replan watch gives a launch the full app-response window
+    instead of the usual second (see _replan_skip_until)."""
+    if cmd.verb == "open":
+        return True
+    if cmd.verb == "press":
+        keys = cmd.args.get("keys") or ()
+        return bool(keys) and _is_launch_combo(frozenset(keys))
+    return False
 
 
 async def _window_addresses() -> frozenset[str] | None:

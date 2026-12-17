@@ -8,7 +8,10 @@ another until Ctrl+C or SIGTERM ends the session.
              TaskStore task, activated before the run and done after it.
   - busy  -> a stop word ("para", "stop", "detente", "cancela", "basta",
              "cancel") interrupts and stops the running task; anything else
-             is a correction added to it (brain.add_utterance).
+             goes to the decider's `new_request` question: a NEW, different
+             request (p >= 0.6) interrupts like a stop word and the words run
+             as the next order, else it is a correction added to the task
+             (brain.add_utterance). No decider or a slow one: correction.
   - Esc x2 (the killswitch) stops the CURRENT task only: the session
     re-arms the switch and keeps listening.
   - half-duplex: while Freefall speaks (a say_command process is alive) mic
@@ -18,6 +21,11 @@ another until Ctrl+C or SIGTERM ends the session.
 The status file (src/freefall/status.py) is written for the whole session:
 VAD start -> hearing, partial -> partial text, idle -> listening, and the
 Brain.on_status hook covers thinking/acting/speaking/confirming/result.
+
+Every heard event lands on the record: an order that started, a correction,
+a stop word or a fired rule is logged as `heard` (kind + text) in the
+telemetry JSONL AND printed, so a session can be reconstructed after the
+fact (the telemetry alone had no record of what the microphone gave us).
 
 Standing voice rules (src/freefall/rules.py): a FINAL utterance is matched
 against the rule grammar while idle or busy — setting, clearing or listing
@@ -38,11 +46,19 @@ from collections import deque
 from contextlib import aclosing
 from typing import AsyncIterator, Callable
 
+from .decide import base as dq
 from .rules import RuleBook, ack_text, list_text, might_be_rule, parse_utterance
 from .status import result_word
 
 STOP_WORDS = frozenset({"para", "stop", "detente", "cancela", "basta", "cancel"})
 HALF_DUPLEX_TAIL_S = 0.3  # keep dropping this long after speech ends
+# An utterance heard while the agent works and the decider's `new_request`
+# question rates a NEW, different request with p >= NEW_REQUEST_P: the task
+# is interrupted (like a stop word) and the words run as the next order.
+# Below that — or with no decider, an error or a decider slower than
+# NEW_REQUEST_TIMEOUT_S — the words are a correction added to the task.
+NEW_REQUEST_P = 0.6
+NEW_REQUEST_TIMEOUT_S = 2.5
 
 
 def _fold(text: str) -> str:
@@ -145,11 +161,12 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
     awaiting_final = False  # the running order started from a partial: its final is coming
     expect_final = False  # an order started from an intent owes a final; a late
                           # one must not start a second order with the same words
+    running = ""  # the text of the order being run: the new_request question's TASK
     run: asyncio.Task | None = None
     held: tuple[str, str] | None = None  # an order heard in the instant the previous one ended
-    queued: deque = deque()  # rule orders heard while busy: they run after
-                             # the current order, in order (a rule is never
-                             # a correction)
+    queued: deque = deque()  # orders queued while busy (a fired rule's
+                             # action, a new request): they run after the
+                             # current order, in order (older first)
     exit_code = 0
 
     def order_text(text: str) -> str | None:
@@ -165,11 +182,45 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             text = stripped
         return text or None
 
-    def dispatch_busy(kind: str, text: str) -> None:
+    def heard(kind: str, text: str) -> None:
+        """Every heard event on the record and on the terminal: an order that
+        started ("order"), a correction added to the running task
+        ("correction"), a stop word ("stop_word") or a rule that fired
+        ("rule_fired"). The telemetry gets kind + text; `tele` is optional (a
+        bare order_loop in a test may carry none)."""
+        tele = getattr(session, "tele", None)
+        if tele is not None:
+            tele.event("heard", kind=kind, text=text)
+        out(f"heard {kind}: {text}" if text else f"heard {kind}")
+
+    async def _is_new_request(text: str) -> bool:
+        """While the agent works and an utterance arrives: does the decider
+        rate it a NEW, different request rather than a correction of the
+        running task? No decider, a decider error or a slow decider: False —
+        the words are a correction (the safe default: they still reach the
+        task)."""
+        decider = getattr(session, "decider", None)
+        if decider is None or not running:
+            return False
+        question = dq.new_request(running, text)
+        try:
+            answers = await asyncio.wait_for(decider.decide([question], text=text),
+                                             NEW_REQUEST_TIMEOUT_S)
+        except Exception:
+            return False
+        for a in answers:
+            if a.name == question.name and a.probability is not None:
+                return a.probability >= NEW_REQUEST_P
+        return False
+
+    async def dispatch_busy(kind: str, text: str) -> None:
         """An utterance heard while the agent works: a stop word interrupts
-        the task, a correction is added to it, an intent is noise (the final
-        that follows carries the same words)."""
+        the task; anything else goes to the decider's new_request question —
+        a NEW, different request interrupts like a stop word and the words
+        run as the next order, else it is a correction added to the task. An
+        intent is noise (the final that follows carries the same words)."""
         nonlocal awaiting_final, expect_final
+        raw = text
         text = order_text(text)
         if text is None:
             return
@@ -186,13 +237,32 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # Stop the task, not just pause it: interrupt makes the brain
             # release and check the brake, the killswitch ends the run (the
             # session re-arms it before the next order).
+            heard("stop_word", text)
             brain.interrupt("stop word heard")
             killswitch.trigger("stop word heard")
         elif awaiting_final:
-            brain.add_utterance(text)  # the final of the partial-started order
-            awaiting_final = False
-        else:
+            # The final of the partial-started order: the SAME utterance
+            # finishing — it upgrades the task and is never a new request
+            # (the decider is not even asked).
+            heard("correction", text)
             brain.add_utterance(text)
+            awaiting_final = False
+        elif await _is_new_request(text):
+            # A NEW, different request: stop the task like a stop word and
+            # run the words as the next order — never a correction of the
+            # task being replaced. Queued raw: the top of the loop strips
+            # the wake word and runs it like any heard final.
+            brain.interrupt("new request heard")
+            killswitch.trigger("new request heard")
+            queued.append(("final", raw))
+        elif run is not None and not run.done():
+            heard("correction", text)
+            brain.add_utterance(text)
+        else:
+            # The task ended while the decider was asked: the words cannot
+            # correct a finished task — they run as the next order, nothing
+            # is lost.
+            queued.append(("final", raw))
 
     def handle_rule_utterance(text: str) -> bool:
         """A FINAL utterance matched the rule grammar: acknowledge it and
@@ -232,6 +302,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         if kind == "snap":
             sound = rules.sound()
             if sound is not None:
+                heard("rule_fired", "")
                 queued.append(("rule", sound.action))
             return True
         if kind != "final":
@@ -243,6 +314,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             return True
         rule = rules.match(text)
         if rule is not None:
+            heard("rule_fired", text)
             queued.append(("rule", rule.action))
             return True
         return False
@@ -271,6 +343,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             sound = rules.sound()
             if sound is None:
                 continue
+            heard("rule_fired", "")
             kind, text = "rule", sound.action
         if kind != "rule":
             # An ordinary order: wake word stripped; a FINAL is also matched
@@ -295,11 +368,12 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                     continue  # acknowledged: never run as an order
                 rule = rules.match(text)
                 if rule is not None:
+                    heard("rule_fired", text)
                     text = rule.action  # the trigger fired: its action is
                                         # the order, exactly as if the user
                                         # had said it
         if run is not None and not run.done():
-            dispatch_busy(kind, text)
+            await dispatch_busy(kind, text)
             continue
         if kind == "final" and expect_final:
             # The final of the order that just finished, heard after it
@@ -317,7 +391,9 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         # a stop that landed while idle (or ended the previous one) never
         # breaks the next one.
         killswitch.reset()
+        heard("order", text)
         out(f"order: {text}")
+        running = text
         run = asyncio.create_task(_process_order(session, text, from_partial, feed, out))
         # While the order runs, keep hearing: corrections and stop words are
         # dispatched as they arrive; a stop/dead sentinel ends the session.
@@ -341,7 +417,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                 # the current order; only ordinary words reach dispatch_busy
                 # (stop word / correction).
                 if not rule_heard(kind2, text2):
-                    dispatch_busy(kind2, text2)
+                    await dispatch_busy(kind2, text2)
             else:
                 # The order ended first: cancel the pending get (an order
                 # that landed in the same instant is kept, never lost).
@@ -375,6 +451,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             awaiting_final = False
             expect_final = False  # this utterance's final is consumed
             if text is not None:
+                heard("correction", text)
                 brain.add_utterance(text)
         try:
             status = run.result()
@@ -445,9 +522,17 @@ async def run_listen(args, cfg) -> int:
     def on_partial(text: str) -> None:
         feed.update(phase="hearing", partial=text)
 
+    # Early intent (start the order from a partial while the user is still
+    # speaking) is OFF by default: the order starts from the FINAL utterance,
+    # which carries the whole request. --early-intent (or
+    # listen_early_intent = true) wires the partial intent back.
+    early_intent = bool(getattr(cfg, "listen_early_intent", False))
     pipe = VoicePipeline(stt, session.decider, partial_every_s=cfg.partial_every_s,
-                         on_intent=on_intent, on_final=on_final, on_start=on_start,
-                         on_partial=on_partial, on_vad=snap.set_speech, on_chunk=on_chunk)
+                         on_intent=on_intent if early_intent else None, on_final=on_final,
+                         on_start=on_start, on_partial=on_partial,
+                         on_vad=snap.set_speech, on_chunk=on_chunk)
+    if early_intent:
+        out("early intent: orders may start from a partial, before the user finishes")
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()
     gated = half_duplex(source, lambda: session.brain.speaking)
 

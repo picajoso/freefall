@@ -641,6 +641,11 @@ class AnswerSlot:
 
     def __init__(self):
         self.future: asyncio.Future | None = None
+        # (Task O item 5) a new order over an open question: VoiceConfirmer
+        # calls this hook with the heard text when an utterance that is not a
+        # yes/no/all answer has >= 3 words — order_loop wires it to queue the
+        # text as the next order and log `heard` kind "order_over_question".
+        self.new_order_hook: Callable[[str], None] | None = None
 
     @property
     def pending(self) -> bool:
@@ -1130,6 +1135,22 @@ class VoiceConfirmer:
                             self.brain.add_utterance(" ".join(rest[:MAX_FILLER]))
                         # "sí a todas" is a yes to THIS action too.
                         return answer in ("yes", "all")
+                    # (Task O item 5) a new order CANCELS the question: an
+                    # utterance that is NOT a yes/no/all answer and has >= 3
+                    # words is a NEW ORDER, not an unclear answer — it is NO
+                    # for the question AND queued as the next order (the 7th
+                    # session consumed the user's new orders as unclear
+                    # answers — "No te he entendido: ¿sí o no?" — and they
+                    # never ran). Only SHORT unclear utterances (< 3 words)
+                    # get the one re-ask below.
+                    if len(heard.split()) >= 3:
+                        self._tele("confirm_answer", heard=heard,
+                                   result="order_over_question")
+                        hook = getattr(self.slot, "new_order_hook", None)
+                        if hook is not None:
+                            hook(heard)
+                        self._close_dialog(dialog_wait, proc, cleanup)
+                        return False
                     # (d) unclear (asked twice and still unclear counts as
                     # No, the safe default); every heard answer is on record.
                     self._tele("confirm_answer", heard=heard, result="unclear")

@@ -537,6 +537,19 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             tele.event("heard", kind=kind, text=text)
         out(f"heard {kind}: {text}" if text else f"heard {kind}")
 
+    # (Task O item 5) a new order over an open question: VoiceConfirmer calls
+    # this when an utterance that is not a yes/no/all answer has >= 3 words —
+    # it is NO for the question (the question is cancelled) and the words are
+    # queued as the next order, on the record as `heard` kind
+    # "order_over_question" (the 7th session's new orders were consumed as
+    # unclear answers and never ran).
+    if answers is not None:
+        def _order_over_question(text: str) -> None:
+            heard("order_over_question", text)
+            queued.append(("final", text))
+
+        answers.new_order_hook = _order_over_question
+
     def carries_wake(text: str) -> bool:
         """True when the utterance STARTS with the wake word — the same
         tolerance strip_wake applies (case, accents, a trailing comma). With

@@ -581,6 +581,14 @@ async def run_listen(args, cfg) -> int:
     def on_partial(text: str) -> None:
         feed.update(phase="hearing", partial=text)
 
+    def on_ignored(text: str) -> None:
+        # The 4th real session: a bare "Sí." answering a question was judged
+        # NOT addressed and became kind "ignored" — and ignored finals were
+        # logged nowhere, so the session log showed the timeout but never the
+        # answer that timed out. Every ignored final is on the record now.
+        session.tele.event("heard", kind="ignored", text=text)
+        out(f"heard ignored: {text}")
+
     # Early intent (start the order from a partial while the user is still
     # speaking) is OFF by default: the order starts from the FINAL utterance,
     # which carries the whole request. --early-intent (or
@@ -589,7 +597,13 @@ async def run_listen(args, cfg) -> int:
     pipe = VoicePipeline(stt, session.decider, partial_every_s=cfg.partial_every_s,
                          on_intent=on_intent if early_intent else None, on_final=on_final,
                          on_start=on_start, on_partial=on_partial,
-                         on_vad=snap.set_speech, on_chunk=on_chunk)
+                         on_vad=snap.set_speech, on_chunk=on_chunk,
+                         # While a voice confirmation/ask question is open the
+                         # next final IS the answer: it bypasses the addressed
+                         # decision (and needs no wake word — order_loop feeds
+                         # the answer slot BEFORE the wake-word filter).
+                         bypass_addressed=lambda: slot.pending,
+                         on_ignored=on_ignored)
     if early_intent:
         out("early intent: orders may start from a partial, before the user finishes")
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()

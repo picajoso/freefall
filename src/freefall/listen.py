@@ -19,6 +19,11 @@ The status file (src/freefall/status.py) is written for the whole session:
 VAD start -> hearing, partial -> partial text, idle -> listening, and the
 Brain.on_status hook covers thinking/acting/speaking/confirming/result.
 
+Every heard event lands on the record: an order that started, a correction,
+a stop word or a fired rule is logged as `heard` (kind + text) in the
+telemetry JSONL AND printed, so a session can be reconstructed after the
+fact (the telemetry alone had no record of what the microphone gave us).
+
 Standing voice rules (src/freefall/rules.py): a FINAL utterance is matched
 against the rule grammar while idle or busy — setting, clearing or listing
 rules is acknowledged and never run as an order; a trigger that matches a
@@ -165,6 +170,17 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             text = stripped
         return text or None
 
+    def heard(kind: str, text: str) -> None:
+        """Every heard event on the record and on the terminal: an order that
+        started ("order"), a correction added to the running task
+        ("correction"), a stop word ("stop_word") or a rule that fired
+        ("rule_fired"). The telemetry gets kind + text; `tele` is optional (a
+        bare order_loop in a test may carry none)."""
+        tele = getattr(session, "tele", None)
+        if tele is not None:
+            tele.event("heard", kind=kind, text=text)
+        out(f"heard {kind}: {text}" if text else f"heard {kind}")
+
     def dispatch_busy(kind: str, text: str) -> None:
         """An utterance heard while the agent works: a stop word interrupts
         the task, a correction is added to it, an intent is noise (the final
@@ -186,12 +202,15 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # Stop the task, not just pause it: interrupt makes the brain
             # release and check the brake, the killswitch ends the run (the
             # session re-arms it before the next order).
+            heard("stop_word", text)
             brain.interrupt("stop word heard")
             killswitch.trigger("stop word heard")
         elif awaiting_final:
+            heard("correction", text)
             brain.add_utterance(text)  # the final of the partial-started order
             awaiting_final = False
         else:
+            heard("correction", text)
             brain.add_utterance(text)
 
     def handle_rule_utterance(text: str) -> bool:
@@ -232,6 +251,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         if kind == "snap":
             sound = rules.sound()
             if sound is not None:
+                heard("rule_fired", "")
                 queued.append(("rule", sound.action))
             return True
         if kind != "final":
@@ -243,6 +263,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             return True
         rule = rules.match(text)
         if rule is not None:
+            heard("rule_fired", text)
             queued.append(("rule", rule.action))
             return True
         return False
@@ -271,6 +292,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             sound = rules.sound()
             if sound is None:
                 continue
+            heard("rule_fired", "")
             kind, text = "rule", sound.action
         if kind != "rule":
             # An ordinary order: wake word stripped; a FINAL is also matched
@@ -295,6 +317,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                     continue  # acknowledged: never run as an order
                 rule = rules.match(text)
                 if rule is not None:
+                    heard("rule_fired", text)
                     text = rule.action  # the trigger fired: its action is
                                         # the order, exactly as if the user
                                         # had said it
@@ -317,6 +340,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         # a stop that landed while idle (or ended the previous one) never
         # breaks the next one.
         killswitch.reset()
+        heard("order", text)
         out(f"order: {text}")
         run = asyncio.create_task(_process_order(session, text, from_partial, feed, out))
         # While the order runs, keep hearing: corrections and stop words are
@@ -375,6 +399,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             awaiting_final = False
             expect_final = False  # this utterance's final is consumed
             if text is not None:
+                heard("correction", text)
                 brain.add_utterance(text)
         try:
             status = run.result()

@@ -310,7 +310,8 @@ def test_a_trigger_fires_its_action_as_an_order(tmp_path):
         return await loop_task
 
     assert asyncio.run(main()) == 0
-    assert lines == ["order: nueva pestaña", "instant: press control+t"]
+    assert lines == ["heard rule_fired: fuego", "heard order: nueva pestaña",
+                     "order: nueva pestaña", "instant: press control+t"]
     assert session.provider.calls == 0  # instant first: no model call
     assert any(e.kind == "key_down" and e.key == "t" for e in session.backend.posted)
 
@@ -333,7 +334,8 @@ def test_a_trigger_with_fillers_fires(tmp_path):
         return await loop_task
 
     assert asyncio.run(main()) == 0
-    assert lines[0] == "order: nueva pestaña"
+    assert lines[0] == "heard rule_fired: fuego, ya"
+    assert "order: nueva pestaña" in lines
 
 
 def test_a_non_match_is_an_ordinary_order(tmp_path):
@@ -356,7 +358,7 @@ def test_a_non_match_is_an_ordinary_order(tmp_path):
         return await loop_task
 
     assert asyncio.run(main()) == 0
-    assert lines == ["order: envíalo todo"]
+    assert lines == ["heard order: envíalo todo", "order: envíalo todo"]
     assert len(session.provider.calls) == 1  # an ordinary order reached the model
     assert "envíalo todo" in str(session.provider.calls[0]["messages"])
 
@@ -400,7 +402,9 @@ def test_firing_while_busy_queues_after_the_current_order(tmp_path):
 
     assert asyncio.run(main()) == 0
     assert heard == ["busca gatitos", "cuenta un chiste"]  # queued, not a correction
-    assert lines == ["order: busca gatitos", "order: cuenta un chiste"]
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard rule_fired: fuego", "heard order: cuenta un chiste",
+                     "order: cuenta un chiste"]
     assert len(session.provider.calls) == 2
 
 
@@ -479,7 +483,8 @@ def test_a_snap_event_fires_the_sound_rule(tmp_path):
         return await loop_task
 
     assert asyncio.run(main()) == 0
-    assert lines == ["order: nueva pestaña", "instant: press control+t"]
+    assert lines == ["heard rule_fired", "heard order: nueva pestaña",
+                     "order: nueva pestaña", "instant: press control+t"]
     assert session.provider.calls == 0
 
 
@@ -575,7 +580,8 @@ def test_a_trigger_partial_fires_the_rule_once_not_twice(tmp_path):
         return await loop_task
 
     assert asyncio.run(main()) == 0
-    assert lines == ["order: pulsa control enter", "instant: press control+return"]
+    assert lines == ["heard rule_fired: Enviar.", "heard order: pulsa control enter",
+                     "order: pulsa control enter", "instant: press control+return"]
     assert session.provider.calls == 0  # the action is instant: no planner call
 
 

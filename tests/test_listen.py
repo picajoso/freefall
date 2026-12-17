@@ -28,6 +28,7 @@ from freefall.config import Config
 from freefall.decide.fake import FakeDecider
 from freefall.listen import half_duplex, is_stop_word, order_loop, strip_wake
 from freefall.providers.fake import FakeProvider
+from freefall.rules import Rule, RuleBook, SOUND_EVENT
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.status import StatusFeed, default_path, is_stale, read_status, result_word
@@ -178,7 +179,9 @@ def test_a_stop_word_interrupts_and_the_session_rearms(tmp_path):
     code = asyncio.run(main())
     assert code == 0
     # The next order ran anyway: the switch was re-armed before it started.
-    assert lines == ["order: busca gatitos", "order: cuenta un chiste"]
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard stop_word: para",
+                     "heard order: cuenta un chiste", "order: cuenta un chiste"]
     assert not session.killswitch.stopped
     titles = {t.title: t.status for t in session.tasks.list()}
     assert titles == {"busca gatitos": "done", "cuenta un chiste": "done"}
@@ -205,8 +208,188 @@ def test_a_late_final_never_reruns_the_order(tmp_path):
     code = asyncio.run(main())
     assert code == 0
     assert len(session.provider.calls) == 1  # ran once, not twice
-    assert lines == ["order: busca gatitos"]
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos"]
     assert [t.title for t in session.tasks.list()] == ["busca gatitos"]
+
+
+# ---------------------------------------------------------- heard on the record
+
+class RecordingTele:
+    """Stands in for session.tele: order_loop's heard() records every event
+    here (telemetry.event), so a test can check the session's record."""
+
+    def __init__(self):
+        self.events: list[dict] = []
+
+    def event(self, type_, **fields):
+        self.events.append({"type": type_, **fields})
+
+    def heard_events(self):
+        return [e for e in self.events if e["type"] == "heard"]
+
+
+def test_every_heard_event_is_on_the_record_and_the_terminal(tmp_path):
+    # The spec: an order that started, a correction and a stop word are
+    # logged as `heard` (kind + text) in the telemetry AND printed, so the
+    # session can be reconstructed after the fact.
+    session, started, release = blocking_session(tmp_path)
+    tele = RecordingTele()
+    session.tele = tele
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "busca gatitos"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append))
+        await started.wait()
+        orders.put_nowait(("final", "y toma una captura"))  # a correction
+        await wait_until(lambda: "y toma una captura" in session.brain.transcript,
+                         "the correction never reached the brain")
+        orders.put_nowait(("final", "para"))                # a stop word
+        await wait_until(lambda: session.killswitch.stopped,
+                         "the stop word never interrupted")
+        release.set()
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert "heard order: busca gatitos" in lines
+    assert "heard correction: y toma una captura" in lines
+    assert "heard stop_word: para" in lines
+    assert tele.heard_events() == [
+        {"type": "heard", "kind": "order", "text": "busca gatitos"},
+        {"type": "heard", "kind": "correction", "text": "y toma una captura"},
+        {"type": "heard", "kind": "stop_word", "text": "para"},
+    ]
+
+
+def test_a_rule_fired_while_busy_is_on_the_record(tmp_path):
+    # A trigger that fires while the agent works: the rule is heard
+    # (rule_fired + the trigger text) and its action queued after the order.
+    session, started, release = blocking_session(tmp_path, ['done "uno"\n', 'done "dos"\n'])
+    tele = RecordingTele()
+    session.tele = tele
+    book = RuleBook()
+    book.add(Rule(kind="phrase", trigger="fuego", action="cuenta un chiste", label="fuego"))
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "busca gatitos"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append, rules=book))
+        await started.wait()
+        orders.put_nowait(("final", "fuego"))  # the trigger while busy
+        await asyncio.sleep(0.05)              # let the inner loop hear it
+        release.set()
+        await wait_until(lambda: sum(1 for f in feed.updates if f.get("result")) >= 2,
+                         "the queued rule order never ran after the current one")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert "heard rule_fired: fuego" in lines
+    assert "heard order: cuenta un chiste" in lines
+    assert {"type": "heard", "kind": "rule_fired", "text": "fuego"} in tele.heard_events()
+
+
+def test_a_rule_fired_while_idle_is_on_the_record(tmp_path):
+    # The trigger fired while idle: rule_fired (with the trigger text) and
+    # then the action as an order (order).
+    session = make_session(tmp_path, None, provider=NoModel())
+    tele = RecordingTele()
+    session.tele = tele
+    book = RuleBook()
+    book.add(Rule(kind="phrase", trigger="fuego", action="nueva pestaña", label="fuego"))
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("final", "fuego"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append, rules=book))
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the fired order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert lines == ["heard rule_fired: fuego", "heard order: nueva pestaña",
+                     "order: nueva pestaña", "instant: press control+t"]
+    assert tele.heard_events() == [
+        {"type": "heard", "kind": "rule_fired", "text": "fuego"},
+        {"type": "heard", "kind": "order", "text": "nueva pestaña"},
+    ]
+
+
+def test_a_snap_firing_the_sound_rule_is_on_the_record(tmp_path):
+    # A snap has no text: rule_fired is logged with an empty text, then the
+    # sound rule's action runs as an order.
+    session = make_session(tmp_path, None, provider=NoModel())
+    tele = RecordingTele()
+    session.tele = tele
+    book = RuleBook()
+    book.add(Rule(kind="snap", trigger=SOUND_EVENT, action="nueva pestaña",
+                  label="chasquee los dedos", family="snap"))
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("snap", ""))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append, rules=book))
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the snap never fired the sound rule")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert lines == ["heard rule_fired", "heard order: nueva pestaña",
+                     "order: nueva pestaña", "instant: press control+t"]
+    assert tele.heard_events() == [
+        {"type": "heard", "kind": "rule_fired", "text": ""},
+        {"type": "heard", "kind": "order", "text": "nueva pestaña"},
+    ]
+
+
+def test_a_final_heard_as_the_order_ends_is_a_correction(tmp_path):
+    # The order started from an intent and the utterance's final arrives in
+    # the instant the order ends: it is held and added as a correction —
+    # logged as heard, never a second order with the same words.
+    session = make_session(tmp_path, 'done "ok"\n')
+    tele = RecordingTele()
+    session.tele = tele
+
+    async def instant_run(text):
+        return SimpleNamespace(status="done")
+
+    session.brain.run = instant_run  # the order ends in a single loop step
+    orders: asyncio.Queue = asyncio.Queue()
+    orders.put_nowait(("intent", "busca gatitos"))
+    orders.put_nowait(("final", "busca gatitos, con más detalle"))
+    feed = NullFeed()
+    lines: list[str] = []
+
+    async def main():
+        loop_task = asyncio.create_task(
+            order_loop(session, orders, wake="", feed=feed, out=lines.append))
+        await wait_until(lambda: any(f.get("result") for f in feed.updates),
+                         "the order never finished")
+        orders.put_nowait(("stop", ""))
+        return await loop_task
+
+    assert asyncio.run(main()) == 0
+    assert "heard correction: busca gatitos, con más detalle" in lines
+    assert {"type": "heard", "kind": "correction",
+            "text": "busca gatitos, con más detalle"} in tele.heard_events()
+    assert len(session.provider.calls) == 0  # one order ran (the fake one)
 
 
 # ------------------------------------------------------------------- instant
@@ -228,7 +411,8 @@ def test_an_instant_phrase_runs_without_the_model(tmp_path):
 
     code = asyncio.run(main())
     assert code == 0
-    assert lines == ["order: nueva pestaña", "instant: press control+t"]
+    assert lines == ["heard order: nueva pestaña", "order: nueva pestaña",
+                     "instant: press control+t"]
     assert session.provider.calls == 0
     assert any(e.kind == "key_down" and e.key == "t" for e in session.backend.posted)
 
@@ -254,7 +438,8 @@ def test_wake_word_filters_and_strips(tmp_path):
 
     code = asyncio.run(main())
     assert code == 0
-    assert lines == ["order: busca gatitos en internet"]
+    assert lines == ["heard order: busca gatitos en internet",
+                     "order: busca gatitos en internet"]
     assert [t.title for t in session.tasks.list()] == ["busca gatitos en internet"]
     assert len(session.provider.calls) == 1  # the stripped text reached the model once
 
@@ -324,7 +509,8 @@ def test_two_orders_run_one_after_another(tmp_path):
     code = asyncio.run(main())
     assert code == 0
     assert max_active[0] == 1  # never two brain.run at once
-    assert lines == ["order: busca gatitos en internet", "order: cuenta un chiste"]
+    assert lines == ["heard order: busca gatitos en internet", "order: busca gatitos en internet",
+                     "heard order: cuenta un chiste", "order: cuenta un chiste"]
     tasks = session.tasks.list()
     assert [t.title for t in tasks] == ["busca gatitos en internet", "cuenta un chiste"]
     assert all(t.status == "done" for t in tasks)
@@ -407,7 +593,8 @@ def test_escalation_stops_the_current_order_only(tmp_path):
     assert code == 0
     results = [f["result"] for f in feed.updates if f.get("result")]
     assert results == ["stopped", "done"]  # the stopped order, then the next one ran
-    assert lines == ["order: busca gatitos", "order: cuenta un chiste"]
+    assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard order: cuenta un chiste", "order: cuenta un chiste"]
     # Both tasks reach the store's only terminal state (the store has no
     # "stopped" status): the run's outcome lives in the status file's result.
     titles = {t.title: t.status for t in session.tasks.list()}

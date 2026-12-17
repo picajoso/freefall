@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "javipas.freefall",
+  "name": "Freefall",
+  "version": "0.1.0",
+  "author": "javipas",
+  "description": "Shows Freefall's live status in the bar: phase icon plus what it hears, thinks, acts on or says",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Freefall",
+    "description": "Shows Freefall's live status in the bar: phase icon plus what it hears, thinks, acts on or says",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "center"
+  }
+}

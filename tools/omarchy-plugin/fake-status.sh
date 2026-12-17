@@ -2,17 +2,20 @@
 #
 # Escribe archivos de estado de ejemplo para el widget javipas.freefall.
 #
-#   fake-status.sh <fase|markup>   escribe esa muestra en la ruta del contrato
+#   fake-status.sh <fase|markup|confirming-target>
+#                                  escribe esa muestra en la ruta del contrato
 #                                  ($XDG_RUNTIME_DIR/freefall/status.json)
 #   fake-status.sh samples [DIR]   escribe DIR/<fase>.json para todas las fases
-#                                  más markup.json (por defecto
-#                                  $XDG_RUNTIME_DIR/freefall/samples)
+#                                  más markup.json y confirming-target.json
+#                                  (por defecto $XDG_RUNTIME_DIR/freefall/samples)
 #
 # Cada archivo se escribe atómicamente (tmp + mv) con un ts recién generado,
 # igual que Freefall, así la lógica de staleness del widget lo ve vivo. Los
 # textos son reales para una demo: "abrir Firefox y buscar una receta de
 # pasta". La muestra markup lleva "<img src=x onerror=alert(1)> & <b>...</b>"
-# para probar que el widget nunca interpreta el texto como HTML.
+# para probar que el widget nunca interpreta el texto como HTML. La muestra
+# confirming-target escribe la fase "confirming" con un target válido sobre la
+# ventana enfocada actual, para probar el resaltado de ventana del overlay.
 
 set -euo pipefail
 
@@ -21,7 +24,7 @@ RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 CONTRACT_PATH="$RUNTIME_DIR/freefall/status.json"
 
 usage() {
-  sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
 }
 
@@ -44,11 +47,32 @@ say_for() {
 }
 result_for() { [[ "$1" == "stopped" ]] && echo "stopped" || echo ""; }
 
+# Rectángulo de la ventana enfocada actual en coordenadas globales de
+# Hyprland (las at/size de `hyprctl activewindow -j`, la misma espacio que
+# usan los at/size de `hyprctl clients -j`), para el campo target del
+# contrato. Si Hyprland no responde o no hay ventana enfocada, un rectángulo
+# de ejemplo para que la muestra siga siendo utilizable.
+target_json_for() {
+  local win
+  win=$(hyprctl activewindow -j 2>/dev/null) || win=""
+  if [[ -n "$win" ]] && jq -e '((.at | length) >= 2) and ((.size | length) >= 2)' \
+      >/dev/null 2>&1 <<<"$win"; then
+    jq -n --argjson win "$win" \
+      '{x: ($win.at[0] // 0), y: ($win.at[1] // 0),
+        w: ($win.size[0] // 0), h: ($win.size[1] // 0),
+        label: (if ($win.title // "") != "" then $win.title
+                elif ($win.class // "") != "" then $win.class
+                else "ventana" end | .[0:60])}'
+  else
+    echo '{"x": 200, "y": 150, "w": 800, "h": 500, "label": "ventana de ejemplo"}'
+  fi
+}
+
 # emit_sample <ruta> <fase>; "markup" es una fase de oído (la muestra usa
 # phase "hearing", válida) con texto con forma de markup para probar
 # Text.PlainText y el escape del botón.
 emit_sample() {
-  local path="$1" phase="$2" dir tmp
+  local path="$1" phase="$2" dir tmp target="null"
   local partial task action say result written_phase="$phase"
   partial=$(partial_for "$phase")
   task=$(task_for "$phase")
@@ -59,33 +83,46 @@ emit_sample() {
     written_phase="hearing"
     partial="<img src=x onerror=alert(1)> & <b>negrita</b>"
   fi
+  if [[ "$phase" == "confirming-target" ]]; then
+    written_phase="confirming"
+    target=$(target_json_for)
+  fi
   dir=$(dirname "$path")
   tmp="$path.tmp"
   mkdir -p "$dir"
   chmod 700 "$dir"
   jq -n --argjson ts "$(date +%s.%N)" --argjson pid "$$" --arg phase "$written_phase" \
     --arg partial "$partial" --arg task "$task" --arg action "$action" \
-    --arg say "$say" --arg result "$result" \
+    --arg say "$say" --arg result "$result" --argjson target "$target" \
     '{v: 1, ts: $ts, pid: $pid, phase: $phase, lang: "es",
-      partial: $partial, task: $task, action: $action, say: $say, result: $result}' \
+      partial: $partial, task: $task, action: $action, say: $say, result: $result}
+     + (if $target == null then {} else {target: $target} end)' \
     > "$tmp"
   mv "$tmp" "$path"
   echo "escrito: $path"
 }
 
 case "${1:-}" in
-  ""|help|--help|-h) usage "${1:-2}" ;;
+  help|--help|-h) usage 0 ;;
+  "") usage 2 ;;
   samples)
     dir="${2:-$RUNTIME_DIR/freefall/samples}"
-    for phase in $PHASES markup; do
+    for phase in $PHASES markup confirming-target; do
       emit_sample "$dir/$phase.json" "$phase"
     done
     echo
     echo "listo: mira una fase con"
     echo "  omarchy agent look plugin tools/omarchy-plugin/javipas.freefall --set statusPath=$dir/hearing.json"
+    echo
+    echo "el resaltado de ventana no se puede previsualizar con agent look"
+    echo "(solo dibuja el widget de barra); pruébalo en vivo con:"
+    echo "  $0 confirming-target"
     ;;
   markup)
     emit_sample "$CONTRACT_PATH" "markup"
+    ;;
+  confirming-target)
+    emit_sample "$CONTRACT_PATH" "confirming-target"
     ;;
   *)
     found=0
@@ -93,7 +130,7 @@ case "${1:-}" in
       [[ "$1" == "$phase" ]] && found=1
     done
     if [[ $found == 0 ]]; then
-      echo "fase desconocida: $1 (usa: $PHASES, markup, samples)" >&2
+      echo "fase desconocida: $1 (usa: $PHASES, markup, confirming-target, samples)" >&2
       exit 2
     fi
     emit_sample "$CONTRACT_PATH" "$1"

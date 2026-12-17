@@ -95,6 +95,9 @@ _TAIL = {"es": "Di sí o no.", "en": "Say yes or no."}
 _GATE_TAIL = {"es": "Di sí, no, o sí a todas.", "en": "Say yes, no, or yes to all."}
 _NO_SAY = {"es": "Vale, no lo hago.", "en": "OK, I won't."}
 _REASK = {"es": "No te he entendido: ¿sí o no?", "en": "I didn't understand: yes or no?"}
+# The last resort of (Task K item 5): when no geometry can tell two
+# same-named windows apart (a hidden twin), "the other one" does.
+_OTHER = {"es": "la otra", "en": "the other one"}
 _GENERIC_HEAD = {"es": "¿Hago la acción?", "en": "Run the action?"}
 # The denials for a window that must never be a target (item f): the reason
 # replaces the gate's, so the model sees WHY it was denied and does not try
@@ -294,6 +297,64 @@ def _position_for(info: dict, lang: str) -> str:
     return position_phrase(ax + w // 2, ay + h // 2, info.get("peers") or [], lang)
 
 
+# Ordinal counting words for the windows sharing a speakable name (Task K
+# item 5): "la primera de las tres" / "the first of three". A window past
+# ten gets its number spoken (still never a coordinate).
+_ES_ORDINAL = {1: "primera", 2: "segunda", 3: "tercera", 4: "cuarta", 5: "quinta",
+               6: "sexta", 7: "séptima", 8: "octava", 9: "novena", 10: "décima"}
+_ES_COUNT = {2: "dos", 3: "tres", 4: "cuatro", 5: "cinco", 6: "seis",
+             7: "siete", 8: "ocho", 9: "nueve", 10: "diez"}
+_EN_ORDINAL = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth",
+               6: "sixth", 7: "seventh", 8: "eighth", 9: "ninth", 10: "tenth"}
+_EN_COUNT = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+             7: "seven", 8: "eight", 9: "nine", 10: "ten"}
+
+
+def ordinal_phrase(index: int, total: int, lang: str) -> str:
+    """The counting words of the window at `index` (0-based) among `total`
+    windows sharing its speakable name, counted in reading order: "la
+    primera de las tres" / "the first of three". Coordinates never enter
+    the phrase (it is heard, not read)."""
+    lang = "es" if (lang or "es").strip().lower().startswith("es") else "en"
+    n = index + 1
+    if lang == "es":
+        word = _ES_ORDINAL.get(n, f"número {n}")
+        count = _ES_COUNT.get(total, str(total))
+        return f"la {word} de las {count}"
+    word = _EN_ORDINAL.get(n, f"number {n}")
+    count = _EN_COUNT.get(total, str(total))
+    return f"the {word} of {count}"
+
+
+def _ordinal_for(info: dict, lang: str) -> str:
+    """The counting words of a window_target row among the windows sharing
+    its SPEAKABLE name (the grouping window_name does: class plus short
+    title — two raw titles that shorten alike are the same name), from the
+    clients geometry window_target resolved. Reading order (top to bottom,
+    left to right) with the address as the tie-break, so stacked windows
+    still get different ordinals. "" when no sibling shares the name: the
+    name alone tells the windows apart and there is nothing to count."""
+    rows = info.get("class_rows") or []
+    if len(rows) < 2:
+        return ""
+    name = window_name(info)
+    group = [r for r in rows if window_name(r) == name]
+    if len(group) < 2:
+        return ""
+
+    def key(row):
+        ax, ay = row.get("at", (0, 0))
+        w, h = row.get("size", (0, 0))
+        return (ay + h // 2, ax + w // 2, str(row.get("address", "")))
+
+    group.sort(key=key)
+    address = str(info.get("address", ""))
+    index = next((i for i, r in enumerate(group) if str(r.get("address", "")) == address), None)
+    if index is None:
+        return ""
+    return ordinal_phrase(index, len(group), lang)
+
+
 def action_kind(cmd: Command) -> str:
     """The kind of action a "sí a todas" approves in bulk: the same key combo
     (`press super+w` on window after window is ONE kind), the same verb +
@@ -410,6 +471,13 @@ class VoiceConfirmer:
         self.tele = tele
         # The action kinds approved by "sí a todas" in the CURRENT order.
         self._approved: set[str] = set()
+        # (Task K item 5) The last question spoken and the window it named
+        # (address): the same sentence must never be asked twice in a row
+        # for DIFFERENT windows — the ordinal (or the position words) tell
+        # the same-title windows apart. Kept across reset_order: the speech
+        # is continuous even when the orders are not.
+        self._last_question: str = ""
+        self._last_ident: str = ""
 
     def reset_order(self) -> None:
         """A new order starts (order_loop calls it): the "sí a todas"
@@ -641,8 +709,24 @@ class VoiceConfirmer:
             task.add_done_callback(lambda _t: self._clear_target())
             return True
 
-        question = (window_close_question(lang, info, _position_for(info, lang))
+        # (Task K item 5) The question tells the same-title windows apart:
+        # the ordinal counting the windows sharing its speakable name
+        # ("la segunda de las tres") when there are some, the position
+        # words otherwise. Coordinates are never read.
+        dis = (_ordinal_for(info, lang) or _position_for(info, lang)) if info is not None else ""
+        question = (window_close_question(lang, info, dis)
                     if info is not None else confirm_question(cmd, verdict, lang))
+        # The guarantee: the same sentence is never asked twice in a row for
+        # DIFFERENT windows. An ordinal differs for every window of the
+        # group, so a collision means the twin is hidden and no geometry can
+        # tell them apart: "the other one" does.
+        ident = ""
+        if info is not None:
+            ident = (str(info.get("address") or "")
+                     or f"{info.get('class')}|{info.get('title')}|{info.get('at')}")
+            if question == self._last_question and self._last_ident and ident != self._last_ident:
+                question = window_close_question(lang, info, _OTHER[lang])
+        self._last_question, self._last_ident = question, ident
         self._announce(question)
         self._tele("confirm_asked", line=cmd.as_written, question=question,
                    label=window_name(info) if info is not None else "")

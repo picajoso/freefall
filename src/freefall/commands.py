@@ -11,6 +11,9 @@ One command per line; a line is executed as soon as its newline arrives.
                                    visible; asked about next turn and at done)
     find "text"           (OCR the screen; the verified centers of the text
                            come back as next-turn feedback, never injected)
+    snap X1 Y1 X2 Y2      (save a PNG of that region and copy it to the
+                           clipboard; `snap` alone captures the whole display)
+    record N              (record the display for N seconds, 1-30)
     task add "..." | task activate ID | task done ID | note "..."
     point "Click the Apply button"   (hand one mouse step to the pointer lane)
     open "Safari" | open "Downloads"  (open or bring forward an app, or open a
@@ -41,13 +44,14 @@ INK_VERBS = {"circle", "arrow", "highlight", "clear"}
 VERBS = {
     "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release",
     "wait", "inspect", "say", "ask", "clarify", "done", "expect", "task", "note", "point", "focus", "open",
-    "ink", "find",
+    "ink", "find", "snap", "record",
 } | INK_VERBS
 VERB_ALIASES = {
     "doubleclick": "double", "double_click": "double", "dblclick": "double",
     "rightclick": "click", "right_click": "click", "mouse_move": "move", "hover": "move",
     "key": "press", "hotkey": "press", "keypress": "press", "sleep": "wait",
     "finish": "done", "write": "type",
+    "screenshot": "snap", "screengrab": "snap", "screenrecord": "record",
 }
 # Commands that change the outside world (used by safety and timing).
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
@@ -60,8 +64,10 @@ POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 SHOW_VERBS = {"point_at", "el_point"} | INK_VERBS
 # Element-id lines the client resolves in its table (acting or not).
 ELEMENT_REF_VERBS = ELEMENT_VERBS | {"el_point"}
-# Lines with screenshot coordinates (grid conversion, stale checks).
-COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight"}
+# Lines with screenshot coordinates (grid conversion, stale checks). `snap`
+# is here because its region is written in the same space as click's: on the
+# 0-1000 grid the corners are converted to frame pixels exactly like a drag's.
+COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "snap"}
 # Everything Guide mode lets through. Anything else (including `open`) is
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
@@ -75,6 +81,7 @@ MAX_OPEN_CHARS = 200
 MAX_EXPECT_CHARS = 200
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
+MAX_RECORD_SECONDS = 30
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
 
 
@@ -484,6 +491,25 @@ def parse_line(line: str, *, width: int | None = None, height: int | None = None
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
         return Command("wait", {"ms": v[0]}, raw, index)
 
+    if verb == "snap":
+        if not tokens:
+            # Bare snap: the whole display (the capture tools fill the frame).
+            return Command("snap", {"region": None}, raw, index)
+        v = _nums(tokens, 4)
+        if v is None or len(tokens) != 4:
+            return bad("snap needs X1 Y1 X2 Y2 (or bare snap for the whole display)")
+        if not (in_bounds(v[0], v[1]) and in_bounds(v[2], v[3])):
+            return bad("snap region outside screenshot")
+        return Command("snap", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
+
+    if verb == "record":
+        v = _nums(tokens, 1)
+        if v is None or len(tokens) != 1:
+            return bad("record needs one number of seconds: record N")
+        if not 1 <= v[0] <= MAX_RECORD_SECONDS:
+            return bad(f"record must be 1-{MAX_RECORD_SECONDS} seconds")
+        return Command("record", {"seconds": v[0]}, raw, index)
+
     if verb == "task":
         sub, _, tail = rest.partition(" ")
         sub = sub.lower()
@@ -547,6 +573,12 @@ def format_command(cmd: Command) -> str:
         return f"circle {a['x']} {a['y']} {a['r']}"
     if cmd.verb == "arrow":
         return f"arrow {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
+    if cmd.verb == "snap":
+        if "x1" not in a:
+            return "snap"
+        return f"snap {a['x1']} {a['y1']} {a['x2']} {a['y2']}"
+    if cmd.verb == "record":
+        return f"record {a['seconds']}"
     return cmd.raw
 
 

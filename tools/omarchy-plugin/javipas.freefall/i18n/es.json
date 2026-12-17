@@ -1,0 +1,20 @@
+{
+  "phase.listening": "Escuchando",
+  "phase.hearing": "Oyendo",
+  "phase.thinking": "Pensando",
+  "phase.acting": "Actuando",
+  "phase.speaking": "Hablando",
+  "phase.confirming": "Confirmando",
+  "phase.idle": "Inactivo",
+  "phase.stopped": "Detenido",
+  "tooltip.action": "Acción: %1",
+  "popup.task": "Tarea",
+  "popup.action": "Acción",
+  "popup.say": "Dijo",
+  "popup.result": "Resultado",
+  "popup.lang": "Idioma",
+  "result.done": "Hecho",
+  "result.failed": "Falló",
+  "result.stopped": "Detenido",
+  "result.unverified": "Sin verificar"
+}

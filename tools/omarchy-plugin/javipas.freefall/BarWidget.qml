@@ -11,13 +11,10 @@ import qs.Commons as Commons
 // full task, last action, last say, result and language.
 //
 // The status comes from the file Freefall writes at
-// $XDG_RUNTIME_DIR/freefall/status.json (atomic write, at most 2 KB, every
-// string truncated to 200 chars, refreshed at least every 10 s while it runs).
-// A WatchedFile re-reads it on every change — create, delete, or the writer's
-// tmp+rename — and one cheap 2 s timer only re-evaluates staleness, so no
-// external process polls. When the file is missing, unparseable, or its ts has
-// gone stale (older than 30 s outside idle/listening, 120 s inside), the
-// widget hides entirely.
+// $XDG_RUNTIME_DIR/freefall/status.json; reading it, validating it, and
+// deciding when it has gone stale lives in StatusSource.qml, shared with the
+// Highlight.qml service that lights up the window Freefall asks about. When
+// the file is missing, unparseable, or stale, the widget hides entirely.
 //
 // Every string in the file comes from speech and the model, so all of it is
 // untrusted: types are validated, strings are bounded to 200 chars, the
@@ -28,49 +25,25 @@ BarWidget {
   id: root
   moduleName: "javipas.freefall"
 
-  // The phases of the shared contract; anything else in the file is ignored.
-  readonly property var phases: ["idle", "listening", "hearing", "thinking",
-    "acting", "speaking", "confirming", "stopped"]
-
   // A plain property, not derived, so `omarchy agent look plugin --set
   // statusPath=...` can point the widget at a sample file to look at each
   // phase. Defaults to the contract path.
   property string statusPath: (Quickshell.env("XDG_RUNTIME_DIR") || "") + "/freefall/status.json"
 
-  Commons.WatchedFile {
-    id: statusFile
-    path: root.statusPath
+  // The widget's own instance of the shared parser: its file watcher and its
+  // one cheap 2 s staleness tick keep running while the widget is hidden, so
+  // a restarted Freefall reappears on its own.
+  StatusSource {
+    id: source
+    statusPath: root.statusPath
   }
 
-  // The only timer: it re-evaluates staleness as time passes. Everything else
-  // is driven by the file watcher, and this keeps running while the widget is
-  // hidden so a restarted Freefall reappears on its own.
-  property real now: Date.now() / 1000
-
-  Timer {
-    interval: 2000
-    repeat: true
-    running: true
-    onTriggered: root.now = Date.now() / 1000
-  }
-
-  readonly property var status: parseStatus(statusFile.text)
-  readonly property string phase: root.status.ok ? root.status.phase : ""
+  readonly property var status: source.status
+  readonly property string phase: source.phase
 
   // Stale when the writer stopped refreshing (a crash without a clean exit),
   // or the file is missing, unreadable, or not the shape of the contract.
-  readonly property bool stale: root.isStale()
-
-  function isStale() {
-    if (root.statusPath === "") return true
-    var s = root.status
-    if (!s.ok) return true
-    var age = root.now - s.ts
-    // A running Freefall heartbeats at least every 10 s; idle and listening
-    // get the longer leash the contract gives them.
-    var limit = (s.phase === "idle" || s.phase === "listening") ? 120 : 30
-    return age > limit
-  }
+  readonly property bool stale: source.stale
 
   onStaleChanged: if (root.stale) root.popupOpen = false
 
@@ -126,60 +99,15 @@ BarWidget {
     return text
   }
 
+  // The text helpers (elide, neutralize) and the parser itself live in
+  // StatusSource.qml, shared with the highlight service; the widget keeps
+  // thin wrappers so its bindings read the same as before.
   function elide(value, limit) {
-    var text = String(value || "")
-    if (text.length <= limit) return text
-    return text.slice(0, limit - 1) + "…"
+    return source.elide(value, limit)
   }
 
-  // Validate and bound everything the file carries. The writer truncates
-  // strings to 200 chars and the file to 2 KB, but the reader does not trust
-  // the writer: wrong types become empty strings, an over-long file or an
-  // unknown phase, version, or timestamp hides the widget instead of drawing
-  // garbage.
-  function parseStatus(raw) {
-    var bad = { ok: false, phase: "", ts: 0, partial: "", task: "", action: "",
-      say: "", result: "", lang: "" }
-    if (typeof raw !== "string" || raw === "" || raw.length > 4096) return bad
-    var parsed
-    try {
-      parsed = JSON.parse(raw)
-    } catch (e) {
-      return bad
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return bad
-    if (parsed.v !== 1) return bad
-    var phase = typeof parsed.phase === "string" ? parsed.phase : ""
-    if (root.phases.indexOf(phase) < 0) return bad
-    var ts = Number(parsed.ts)
-    if (!isFinite(ts) || ts <= 0) return bad
-    return {
-      ok: true,
-      phase: phase,
-      ts: ts,
-      partial: boundedText(parsed.partial),
-      task: boundedText(parsed.task),
-      action: boundedText(parsed.action),
-      say: boundedText(parsed.say),
-      result: boundedText(parsed.result),
-      lang: boundedText(parsed.lang)
-    }
-  }
-
-  function boundedText(value) {
-    if (typeof value !== "string") return ""
-    return value.length > 200 ? value.slice(0, 200) : value
-  }
-
-  // For the two sinks whose text format the plugin cannot set: WidgetButton's
-  // label and the bar tooltip. Both render PlainText in this shell, but the
-  // shell owns them and may not stay that way, so markup-shaped text from
-  // speech is neutralized before it gets there: '<' and '>' become the
-  // angle-quote glyphs, which can never open a tag under any text format,
-  // while everything else (including '&') reads exactly as written.
   function neutralize(value) {
-    var text = boundedText(value)
-    return text.replace(/</g, "‹").replace(/>/g, "›")
+    return source.neutralize(value)
   }
 
   property bool popupOpen: false

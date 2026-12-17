@@ -1,0 +1,201 @@
+"""The shared status file: what Freefall is doing right now, for other
+local programs on the same machine.
+
+Contract (a shared agreement: `freefall listen` writes it, readers such as
+the overlay consume it):
+
+  Path      $XDG_RUNTIME_DIR/freefall/status.json (the directory is 0700).
+  Write     atomic: write status.json.tmp then os.replace, so a reader
+            never sees half a file.
+  Content   UTF-8 JSON object, at most 2 KB, every string truncated to 200
+            characters:
+
+              {"v": 1, "ts": 1797400000.12, "pid": 12345,
+               "phase": "idle|listening|hearing|thinking|acting|speaking|confirming|stopped",
+               "lang": "es", "partial": "texto que va oyendo", "task": "orden actual o vacía",
+               "action": "última línea ejecutada, p.ej. click 950 57", "say": "última frase dicha",
+               "result": "done|failed|stopped|unverified|" }
+
+  Freshness a reader treats the file as STALE (Freefall not running) when
+            `ts` is older than 30 s while phase is not idle/listening,
+            older than 120 s otherwise, or the file is missing or
+            unparseable. Writers refresh `ts` at least every 10 s while
+            running (a heartbeat) and write phase "stopped" on clean exit.
+
+Every string field carries untrusted text (it comes from speech and from
+the model), so readers must render them as plain text, never as markup.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+
+VERSION = 1
+PHASES = ("idle", "listening", "hearing", "thinking", "acting", "speaking", "confirming", "stopped")
+MAX_STR = 200  # characters per string field
+MAX_BYTES = 2048  # the whole file
+HEARTBEAT_S = 10.0  # ts is refreshed at least this often while running
+# Documented for readers (is_stale): the age limits of the contract.
+STALE_ACTIVE_S = 30.0
+STALE_IDLE_S = 120.0
+# The untrusted free-text fields of the contract.
+TEXT_FIELDS = ("partial", "task", "action", "say", "result")
+# A Brain run status in the status file's result vocabulary. Anything else
+# (max_turns, timeout, ...) reads as "" — the contract lists four words.
+RESULT_WORDS = {"done": "done", "error": "failed", "stopped": "stopped", "unverified": "unverified"}
+
+
+def result_word(run_status: str) -> str:
+    """The status file's `result` field for a Brain run status."""
+    return RESULT_WORDS.get(run_status, "")
+
+
+def default_path() -> Path:
+    """$XDG_RUNTIME_DIR/freefall/status.json, with a temp-dir fallback for
+    environments where the runtime dir is not set (a service, CI)."""
+    base = os.environ.get("XDG_RUNTIME_DIR", "")
+    if base:
+        return Path(base) / "freefall" / "status.json"
+    root = Path(tempfile.gettempdir())
+    if hasattr(os, "getuid"):
+        root = root / f"freefall-{os.getuid()}"
+    else:  # pragma: no cover - Windows has no getuid
+        root = root / "freefall"
+    return root / "status.json"
+
+
+class StatusFeed:
+    """Writes the status file: update(**fields) merges and rewrites it, a
+    heartbeat task keeps `ts` fresh while the session runs, and close()
+    writes phase "stopped" for a clean exit. A broken status file never
+    stops Freefall: every write failure is swallowed."""
+
+    def __init__(self, path: str | Path | None = None, *, heartbeat_s: float = HEARTBEAT_S,
+                 lang: str = "es"):
+        self.path = Path(path) if path is not None else default_path()
+        self.lang = (lang or "es").strip().lower()[:2] or "es"
+        self.heartbeat_s = heartbeat_s
+        self._fields: dict = {"phase": "idle", "lang": self.lang, "partial": "", "task": "",
+                              "action": "", "say": "", "result": ""}
+        self._hb: asyncio.Task | None = None
+        self._closed = False
+
+    # ---------------------------------------------------------------- writing
+    def update(self, **fields) -> None:
+        """Merge `fields` into the status (unknown keys ignored) and write
+        the file. After close() updates are dropped: the session ended."""
+        if self._closed:
+            return
+        self._merge(fields)
+        self._write()
+
+    def apply(self, phase: str, fields: dict) -> None:
+        """The Brain.on_status hook shape: `phase` "" keeps the current
+        phase and `fields` is merged; one write."""
+        if self._closed:
+            return
+        merged = dict(fields)
+        if phase:
+            merged["phase"] = phase
+        self._merge(merged)
+        self._write()
+
+    def _merge(self, fields: dict) -> None:
+        for key, value in fields.items():
+            if key in self._fields:
+                self._fields[key] = value
+        # The contract fixes the types: every text field is a string.
+        for key in TEXT_FIELDS:
+            value = self._fields[key]
+            if not isinstance(value, str):
+                self._fields[key] = "" if value is None else str(value)
+
+    def _encode(self) -> bytes:
+        """The document as UTF-8 JSON within the 2 KB cap. Every string is
+        truncated to MAX_STR; if the whole document still does not fit, the
+        string budgets shrink (the phase and lang stay)."""
+        for budget in (MAX_STR, 100, 40, 12):
+            doc = {"v": VERSION, "ts": time.time(), "pid": os.getpid()}
+            for key, value in self._fields.items():
+                doc[key] = value[:budget] if isinstance(value, str) else value
+            data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(data) <= MAX_BYTES:
+                return data
+        # Pathological inputs (many multi-byte characters): drop the untrusted
+        # free text entirely rather than exceed the cap.
+        doc = {"v": VERSION, "ts": time.time(), "pid": os.getpid(),
+               "phase": self._fields["phase"][:MAX_STR], "lang": self._fields["lang"][:MAX_STR],
+               "partial": "", "task": "", "action": "", "say": "", "result": ""}
+        return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def _write(self) -> None:
+        data = self._encode()
+        parent = self.path.parent
+        tmp = parent / (self.path.name + ".tmp")
+        try:
+            # Owner-only like the brain's control socket: the status holds
+            # untrusted speech text and the current task.
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(parent, 0o700)  # mkdir's mode is masked by the umask
+            tmp.write_bytes(data)
+            os.replace(tmp, self.path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # -------------------------------------------------------------- lifecycle
+    def start(self) -> None:
+        """Write the initial status and start the heartbeat task (needs a
+        running event loop)."""
+        self.update(phase="listening")
+        if self.heartbeat_s > 0 and not self._closed and self._hb is None:
+            self._hb = asyncio.create_task(self._heartbeat())
+
+    async def _heartbeat(self) -> None:
+        while True:
+            await asyncio.sleep(self.heartbeat_s)
+            self._write()  # same fields, fresh ts
+
+    def close(self) -> None:
+        """Clean exit: write phase "stopped" and stop the heartbeat."""
+        if self._closed:
+            return
+        self._closed = True
+        self._fields["phase"] = "stopped"
+        self._write()
+        if self._hb is not None:
+            self._hb.cancel()
+            self._hb = None
+
+
+# ------------------------------------------------------------------- readers
+def read_status(path: str | Path | None = None) -> dict | None:
+    """The status document, or None when missing/unparseable (a reader
+    treats that as "Freefall not running")."""
+    p = Path(path) if path is not None else default_path()
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def is_stale(doc: dict | None, now: float | None = None) -> bool:
+    """The contract's freshness rule: STALE when the file is missing or
+    unparseable, `ts` is older than 30 s while the phase is not
+    idle/listening, or older than 120 s otherwise."""
+    if not doc:
+        return True
+    ts = doc.get("ts")
+    if not isinstance(ts, (int, float)):
+        return True
+    now = time.time() if now is None else now
+    phase = doc.get("phase")
+    limit = STALE_IDLE_S if phase in ("idle", "listening") else STALE_ACTIVE_S
+    return now - ts > limit

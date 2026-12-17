@@ -1,0 +1,40 @@
+#!/bin/sh
+# Freefall sin manos: una sesión con el micrófono siempre abierto que ejecuta
+# cada orden que oye, una detrás de otra, hasta Ctrl+C. Modo LIVE: mueve el
+# ratón y teclea en esta máquina (Esc dos veces detiene la orden actual;
+# Ctrl+C termina la sesión).
+#
+# Igual que freefall-local: clave de ninfer en OPENAI_COMPATIBLE_API_KEY y el
+# modelo que esté sirviendo :8084 (ninfer o Basalt). STT local (tools/local-stt)
+# y voz Piper (tools/local-tts), ambos de la config.
+#
+#   freefall-listen                          # español, sin palabra de invocación
+#   freefall-listen --wake freefall          # solo órdenes que empiezan por "freefall"
+#   freefall-listen --lang en                # STT y TTS en inglés
+#
+# Siempre LIVE (para probar sin mover nada: freefall run --voice o
+# python -m freefall.cli listen --dry-run directamente).
+set -eu
+FREEFALL_DIR="${FREEFALL_DIR:-$HOME/freefall}"
+KEY_FILE="$HOME/.config/qwen4-ninfer/api_key"
+BASE="http://127.0.0.1:8084/v1"
+
+[ -r "$KEY_FILE" ] || { echo "freefall-listen: no encuentro $KEY_FILE" >&2; exit 1; }
+OPENAI_COMPATIBLE_API_KEY="$(cat "$KEY_FILE")"
+export OPENAI_COMPATIBLE_API_KEY
+
+# El modelo cargado en :8084 (ninfer: qwen4-35b-a3b; Basalt: el alias abliterated).
+model="$(curl -s --max-time 3 -H "Authorization: Bearer $OPENAI_COMPATIBLE_API_KEY" "$BASE/models" \
+  | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null || true)"
+if [ -z "$model" ]; then
+  echo "freefall-listen: no hay ningún modelo respondiendo en $BASE (¿está arrancado qwen4-ninfer?)" >&2
+  exit 1
+fi
+
+# El servidor de voz local carga el modelo al arrancar: que vaya cargando
+# mientras arranca Freefall (la primera orden puede tardar en oírse).
+systemctl --user start --no-block freefall-stt 2>/dev/null || true
+
+exec "$FREEFALL_DIR/.venv/bin/python" -m freefall.cli listen \
+  --provider "openai-compatible:$model" --decider "structured:openai-compatible:$model" \
+  --live --yes-live "$@"

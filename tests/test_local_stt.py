@@ -37,6 +37,51 @@ def test_loopback_needs_no_key_and_sends_no_auth(monkeypatch):
     assert seen["auth"] is None
 
 
+def _form_body(monkeypatch):
+    """A MockTransport STT that records the request body the server sees."""
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = request.content.decode("latin-1")
+        return httpx.Response(200, json={"text": "hola"})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr("freefall.audio.stt.client",
+                        lambda base: httpx.AsyncClient(transport=transport))
+    return seen
+
+
+def test_language_form_field_reaches_the_server(monkeypatch):
+    # Hands-free mode sends --lang as the `language` form field (the local
+    # STT server reads it, tools/local-stt): the recognizer speaks Spanish.
+    seen = _form_body(monkeypatch)
+    stt = make_stt("local:cohere-transcribe-2.0-nano", Config(), language="es")
+    assert asyncio.run(stt.transcribe(b"\0\0" * 1600, 16000)) == "hola"
+    body = seen["body"]
+    assert 'name="language"' in body
+    field = body.split('name="language"')[1].split("\r\n\r\n", 1)[1].split("\r\n", 1)[0]
+    assert field == "es"
+
+
+def test_openai_vendor_also_sends_the_language(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")  # the mock never leaves
+    seen = _form_body(monkeypatch)
+    stt = make_stt("openai:gpt-4o-mini-transcribe", Config(), language="en")
+    asyncio.run(stt.transcribe(b"\0\0" * 1600, 16000))
+    body = seen["body"]
+    assert 'name="language"' in body
+    field = body.split('name="language"')[1].split("\r\n\r\n", 1)[1].split("\r\n", 1)[0]
+    assert field == "en"
+
+
+def test_no_language_field_without_a_language(monkeypatch):
+    # No --lang: the request carries no language and the server decides.
+    seen = _form_body(monkeypatch)
+    stt = make_stt("local:cohere-transcribe-2.0-nano", Config())
+    asyncio.run(stt.transcribe(b"\0\0" * 1600, 16000))
+    assert 'name="language"' not in seen["body"]
+
+
 def test_remote_still_needs_key():
     stt = OpenAITranscription("m", None, "https://api.example.com/v1", "groq")
     with pytest.raises(RuntimeError, match="no API key"):

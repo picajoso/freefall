@@ -29,6 +29,7 @@ from ..decide.base import Decider
 from ..providers.base import Message, Provider
 from ..safety.gate import CONFIRMED_SUFFIX, SafetyGate, Verdict, action_point
 from ..safety.killswitch import KillSwitch
+from ..status import result_word
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
@@ -426,11 +427,33 @@ class Brain:
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        # Optional progress hook for clients that show what the agent is doing
+        # (the hands-free status file, src/freefall/status.py): called with
+        # (phase, fields) at run start, each dispatched line, each say line,
+        # each confirmation dialog and at run end. Never allowed to break a
+        # run: exceptions from the hook are swallowed.
+        self.on_status: Callable[[str, dict], None] | None = None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
         if self.telemetry:
             self.telemetry.event(type_, **fields)
+
+    def _status(self, phase: str, **fields) -> None:
+        """Report progress through the on_status hook, if the client set one."""
+        if self.on_status is None:
+            return
+        try:
+            self.on_status(phase, fields)
+        except Exception:
+            pass
+
+    @property
+    def speaking(self) -> bool:
+        """True while a say_command process is still running: callers that
+        own a microphone (hands-free mode) drop audio while this is true, so
+        the agent never hears its own voice."""
+        return self._speech is not None and not self._speech.done()
 
     def interrupt(self, reason: str = "user input") -> None:
         """Called from the input monitor (any thread) when the user takes over."""
@@ -445,6 +468,60 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self.task = text
+
+    def reset(self) -> None:
+        """Start the next order with this brain (hands-free mode reuses one
+        brain for the whole session): every per-order field is cleared so a
+        previous order never leaks into the next one — the grounding
+        transcript, the confirmations shown, the guards' memory of repeated
+        actions, the toggles pressed, the ask approvals. The shared parts
+        (provider, decider, gate, executor, task store) stay."""
+        for w in self._watchers:
+            w.cancel()
+        self._watchers = []
+        for _sig, _timing, watcher, _launch in self._pending_effects:
+            watcher.cancel()
+        self._pending_effects = []
+        self.confirmed.clear()
+        self.feedback.clear()
+        self.transcript.clear()
+        self.hints.clear()
+        self.said.clear()
+        self.timings.clear()
+        self.extra_images.clear()
+        self._ask_approvals.clear()
+        self._seen_clicks.clear()
+        self._toggles_pressed.clear()
+        self._no_effect.clear()
+        self._cycle_sigs.clear()
+        self.interrupted.clear()
+        self.task_from_partial = False
+        self._done_summary = None
+        self._after_reject = False
+        self._think_off_next = False
+        self._trouble = False
+        self._clarify_used = False
+        self._acted = False
+        self._prev_windows = None
+        self._turn_windows = None
+        self._turn_focus = None
+        self._os_before = None
+        self._last_action_point = None
+        self._pending_mark = None
+        self._last_dispatch_t = None
+        self._repeat_sig = None
+        self._repeat_streak = 0
+        self._stuck_streak = 0
+        self._last_stuck_turn = None
+        self._loop_seen = False
+        self._hold = None
+        self._turn_mutated = False
+        self._turn_expect = None
+        self._expect = None
+        self.last_point = None
+        self._find_result = None
+        self._inspected = False
+        self._showed = False
 
     def _note_stuck(self, turn: int) -> None:
         """One stuck turn for the plan-B hint (icode-dive's
@@ -877,6 +954,7 @@ class Brain:
         elif cmd.verb == "say":
             self.print(f'say: "{cmd.args["text"]}"')
             self.said.append(cmd.args["text"])
+            self._status("speaking", say=cmd.args["text"])
             if self.cfg.say_command and not self.cfg.dry_run:
                 prev = self._speech
                 self._speech = asyncio.create_task(self._speak(cmd.args["text"], prev))
@@ -903,6 +981,8 @@ class Brain:
         # was focused when the question was asked (keys and typed text land
         # wherever the focus is).
         focus_before = await _focused_window() if assessed.action == "confirm" and not self.cfg.dry_run else None
+        if assessed.action == "confirm":
+            self._status("confirming", action=cmd.raw)
         verdict: Verdict = await self.gate.finalize(cmd, assessed, frame)
         # The dialog is closed now, but the compositor may still be handing the
         # focus back and the screen behind the dialog may not be repainted
@@ -978,6 +1058,7 @@ class Brain:
             # there is nothing the click "landed" on to mark.
             if not self.cfg.dry_run and cmd.verb in ("click", "double", "drag"):
                 self._pending_mark = pt
+        self._status("acting", action=cmd.raw)
         res = await self.executor.execute(cmd, frame)
         if res.error == STOPPED_BEFORE_SEND:
             # The sink's own last check caught a stop that landed after the
@@ -2142,6 +2223,7 @@ class Brain:
             self.print(f"ask (not asked, dry run): {question}")
             return
         self.print(f"ask: {question}")
+        self._status("confirming", action=question)
         try:
             yes = await self.gate.confirm(cmd, Verdict("confirm", "the agent asks"))
         except Exception:
@@ -2332,8 +2414,9 @@ class Brain:
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
         including a cancel (user stop, session closed) or an unexpected error."""
+        self._status("thinking", task=task)
         try:
-            return await self._run(task)
+            result = await self._run(task)
         except BaseException:
             for w in self._watchers:
                 w.cancel()
@@ -2342,6 +2425,10 @@ class Brain:
             if released:
                 self.print(f"released held input: {' '.join(e.describe() for e in released)}")
             raise
+        # The run ended: report the outcome to the status hook ("done" stays
+        # "done", a failure reads "failed" — the status file's vocabulary).
+        self._status("idle", result=result_word(result.status))
+        return result
 
     async def raw(self, lines: list[str], task: str | None = None) -> RunResult:
         """Run already-written command lines with no model call (instant

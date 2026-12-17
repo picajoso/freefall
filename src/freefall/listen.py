@@ -18,6 +18,14 @@ another until Ctrl+C or SIGTERM ends the session.
 The status file (src/freefall/status.py) is written for the whole session:
 VAD start -> hearing, partial -> partial text, idle -> listening, and the
 Brain.on_status hook covers thinking/acting/speaking/confirming/result.
+
+Standing voice rules (src/freefall/rules.py): a FINAL utterance is matched
+against the rule grammar while idle or busy — setting, clearing or listing
+rules is acknowledged and never run as an order; a trigger that matches a
+rule becomes the rule's action as an order (idle -> run, busy -> queued
+after the current order, never a correction). A finger-snap/clap detection
+(kind "snap" in the orders queue) fires the sound rule the same way. Rules
+live for the session only.
 """
 from __future__ import annotations
 
@@ -26,9 +34,11 @@ import os
 import signal
 import time
 import unicodedata
+from collections import deque
 from contextlib import aclosing
 from typing import AsyncIterator, Callable
 
+from .rules import RuleBook, ack_text, list_text, parse_utterance
 from .status import result_word
 
 STOP_WORDS = frozenset({"para", "stop", "detente", "cancela", "basta", "cancel"})
@@ -112,13 +122,22 @@ async def _process_order(session, text: str, from_partial: bool, feed, out) -> s
     return result.status
 
 
-async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out) -> int:
+async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
+                     rules: RuleBook | None = None, lang: str = "es") -> int:
     """Consume orders one at a time, serially: never two brain.run at once.
 
     `orders` carries (kind, text) pairs — "intent" (a partial judged
     addressed, may start a task only when idle), "final" (a full
-    utterance), plus the control pairs "stop" (Ctrl+C/SIGTERM) and "dead"
-    (the microphone stopped). Returns the exit code."""
+    utterance), "snap" (a finger-snap/clap detection), plus the control
+    pairs "stop" (Ctrl+C/SIGTERM) and "dead" (the microphone stopped).
+
+    With `rules` (the session's voice rules) every FINAL utterance is also
+    matched against the rule grammar, idle or busy: setting, clearing or
+    listing rules is acknowledged and NEVER run as an order; a trigger that
+    matches a rule becomes the rule's action as an order — idle -> run,
+    busy -> queued after the current order (never a correction). A "snap"
+    detection fires the sound rule's action the same way. Returns the exit
+    code."""
     brain = session.brain
     killswitch = session.killswitch
     awaiting_final = False  # the running order started from a partial: its final is coming
@@ -126,6 +145,9 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out) ->
                           # one must not start a second order with the same words
     run: asyncio.Task | None = None
     held: tuple[str, str] | None = None  # an order heard in the instant the previous one ended
+    queued: deque = deque()  # rule orders heard while busy: they run after
+                             # the current order, in order (a rule is never
+                             # a correction)
     exit_code = 0
 
     def order_text(text: str) -> str | None:
@@ -170,8 +192,65 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out) ->
         else:
             brain.add_utterance(text)
 
+    def handle_rule_utterance(text: str) -> bool:
+        """A FINAL utterance matched the rule grammar: acknowledge it and
+        report True — a rule utterance is NEVER run as an order. Setting
+        prints `rule: when "X" -> Y` and writes the status `say` (ES or EN
+        by lang); clearing and listing print (listing also writes `say`).
+        Rules are acknowledged through the status file, not the brain's say
+        path: the brain speaks only inside a planner run, and acknowledging
+        a rule must not spend a model call."""
+        parsed = parse_utterance(text)
+        if parsed is None:
+            return False
+        if parsed.kind == "clear":
+            n = rules.clear()
+            out(f"rules: cleared {n}" if n else "rules: nothing to clear")
+            return True
+        if parsed.kind == "list":
+            txt = list_text(rules.rules, lang)
+            out(f"rules: {txt}")
+            feed.update(say=txt)
+            return True
+        rule = rules.add(parsed.rule)
+        out(f'rule: when "{rule.label}" -> {rule.action}')
+        feed.update(say=ack_text(rule, lang))
+        return True
+
+    def rule_heard(kind: str, raw: str) -> bool:
+        """An utterance heard WHILE THE AGENT WORKS (the inner wait loop):
+        match it against the rule grammar first — rules match on FINAL
+        utterances while idle OR busy. Returns True when the rules consumed
+        it (acknowledged set/clear/list, or a fired trigger / snap queued
+        after the current order — never a correction); False for ordinary
+        utterances, which dispatch_busy handles. `raw` is the utterance as
+        heard (wake word included if any)."""
+        if rules is None:
+            return False
+        if kind == "snap":
+            sound = rules.sound()
+            if sound is not None:
+                queued.append(("rule", sound.action))
+            return True
+        if kind != "final":
+            return False
+        text = order_text(raw)
+        if text is None:
+            return False
+        if handle_rule_utterance(text):
+            return True
+        rule = rules.match(text)
+        if rule is not None:
+            queued.append(("rule", rule.action))
+            return True
+        return False
+
     while True:
-        if held is not None:
+        if queued:
+            # A rule order heard while the agent was busy: it runs after the
+            # current order, in order (older first; `held` is newer).
+            kind, text = queued.popleft()
+        elif held is not None:
             kind, text = held
             held = None
         else:
@@ -180,9 +259,33 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out) ->
             if kind == "dead":
                 exit_code = 2
             break
-        text = order_text(text)
-        if text is None:
-            continue
+        if kind == "snap":
+            # A finger-snap/clap detection: fire the sound rule's action (no
+            # model call recognized it). At the top of the loop the agent is
+            # idle, so the action starts a new order. No sound rule (cleared
+            # in between): the event is dropped.
+            if rules is None:
+                continue
+            sound = rules.sound()
+            if sound is None:
+                continue
+            kind, text = "rule", sound.action
+        if kind != "rule":
+            # An ordinary order: wake word stripped; a FINAL is also matched
+            # against the rule grammar (idle or busy — while a run is active
+            # the inner wait loop does the same matching through rule_heard,
+            # so a fired trigger there is queued after the current order).
+            text = order_text(text)
+            if text is None:
+                continue
+            if kind == "final" and rules is not None:
+                if handle_rule_utterance(text):
+                    continue  # acknowledged: never run as an order
+                rule = rules.match(text)
+                if rule is not None:
+                    text = rule.action  # the trigger fired: its action is
+                                        # the order, exactly as if the user
+                                        # had said it
         if run is not None and not run.done():
             dispatch_busy(kind, text)
             continue
@@ -221,7 +324,12 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out) ->
                     # Heard in the instant the order ended: a new order.
                     held = (kind2, text2)
                     break
-                dispatch_busy(kind2, text2)
+                # Rules match while busy too: a rule utterance is
+                # acknowledged, a fired trigger or a snap is queued after
+                # the current order; only ordinary words reach dispatch_busy
+                # (stop word / correction).
+                if not rule_heard(kind2, text2):
+                    dispatch_busy(kind2, text2)
             else:
                 # The order ended first: cancel the pending get (an order
                 # that landed in the same instant is kept, never lost).
@@ -270,7 +378,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out) ->
 async def run_listen(args, cfg) -> int:
     """The `freefall listen` session: capture + brain + microphone alive for
     the whole session, every order heard run in sequence."""
-    from .audio import VoicePipeline, make_stt, mic_chunks, wav_chunks
+    from .audio import TransientSnapDetector, VoicePipeline, make_stt, mic_chunks, wav_chunks
     from .cli import _close_session, _open_session
     from .status import StatusFeed
 
@@ -292,8 +400,26 @@ async def run_listen(args, cfg) -> int:
     stt = make_stt(cfg.stt, cfg, language=lang)
     out(f"listen: mic open, lang={lang}" + (f", wake={wake!r}" if wake else "") + f" | status: {feed.path}")
     out("Esc x2 stops the current order; Ctrl+C ends the session")
+    out('Voice rules (session-only): "a partir de ahora, cuando diga X, Y" / '
+        '"from now on, when I say X, Y"; "qué reglas hay" lists, "olvida las reglas" clears')
 
     orders: asyncio.Queue = asyncio.Queue()
+    # Standing voice rules: session-only (nothing is persisted). The snap
+    # detector is fed the SAME gated chunks as the VAD and is only active
+    # while a sound rule exists (no rule: zero cost, zero false triggers).
+    book = RuleBook()
+    snap = TransientSnapDetector(sound_rules=book.has_sound)
+
+    def on_chunk(pcm: bytes, rate: int) -> None:
+        for ev in snap.feed(pcm, rate):
+            # Every detection is logged with its measured jump / decay / ZCR
+            # (telemetry + print) so the user can tune the detector live.
+            msg = (f"snap: jump {ev.jump_db:.1f} dB, decay {ev.decay_db:.1f} dB, "
+                   f"zcr {ev.zcr:.2f}")
+            out(msg)
+            session.tele.event("snap", t=round(ev.t, 3), jump_db=round(ev.jump_db, 1),
+                               decay_db=round(ev.decay_db, 1), zcr=round(ev.zcr, 3))
+            orders.put_nowait(("snap", ""))
 
     def on_intent(text: str) -> None:
         orders.put_nowait(("intent", text))
@@ -308,7 +434,8 @@ async def run_listen(args, cfg) -> int:
         feed.update(phase="hearing", partial=text)
 
     pipe = VoicePipeline(stt, session.decider, partial_every_s=cfg.partial_every_s,
-                         on_intent=on_intent, on_final=on_final, on_start=on_start, on_partial=on_partial)
+                         on_intent=on_intent, on_final=on_final, on_start=on_start,
+                         on_partial=on_partial, on_vad=snap.set_speech, on_chunk=on_chunk)
     source = wav_chunks(args.voice_file, realtime=True) if getattr(args, "voice_file", None) else mic_chunks()
     gated = half_duplex(source, lambda: session.brain.speaking)
 
@@ -349,7 +476,8 @@ async def run_listen(args, cfg) -> int:
 
     exit_code = 0
     try:
-        exit_code = await order_loop(session, orders, wake=wake, feed=feed, out=out)
+        exit_code = await order_loop(session, orders, wake=wake, feed=feed, out=out,
+                                     rules=book, lang=lang)
     finally:
         pipe_task.cancel()
         await asyncio.gather(pipe_task, return_exceptions=True)

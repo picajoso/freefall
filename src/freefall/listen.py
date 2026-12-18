@@ -33,6 +33,12 @@ another until Ctrl+C or SIGTERM ends the session.
     action NAMES the window it acts on, highlights it in the status file,
     and "sí a todas" approves the later confirmations of the same kind.
 
+A dead order is announced: a run that ends in a failure status (max_turns,
+timeout, error) speaks a short localized announcement (FAILURE_WORDS), shows
+it on the bar (`say`) and the terminal, and records it as `order_failed` —
+the user hears WHY the order died instead of silence. A deliberate stop
+(Esc x2, "stopped") is never announced: it is not a failure.
+
 The status file (src/freefall/status.py) is written for the whole session:
 VAD start -> hearing, partial -> partial text, idle -> listening, and the
 Brain.on_status hook covers thinking/acting/speaking/confirming/result.
@@ -475,6 +481,65 @@ async def _process_order(session, text: str, from_partial: bool, feed, out) -> s
     return result.status
 
 
+# A run that ends in a failure status used to end in TOTAL silence: a real
+# session died at max_turns on "¿Puedes cambiar la cita de Crit al día
+# siguiente?" and the user could not tell a finished order from a dead one
+# without looking at a screen. The status file's result contract lists four
+# words only (status.py RESULT_WORDS); the announcement is a `say`, never a
+# fifth result word.
+FAILURE_WORDS = {
+    "max_turns": ("No he conseguido terminarlo: se agotaron los intentos.",
+                  "I couldn't finish it: I ran out of attempts."),
+    "timeout": ("No he conseguido terminarlo: he esperado demasiado.",
+                "I waited too long."),
+    "error": ("Ha fallado algo al ejecutar la orden.",
+              "Something went wrong running the order."),
+}
+
+
+def failure_announcement(status: str, lang: str) -> str | None:
+    """The localized announcement for a FAILED run status, None otherwise.
+
+    WHY it exists: a hands-free session that dies at max_turns or timeout
+    used to end without a word — the user cannot tell a finished order from
+    a dead one without looking at a screen. `stopped` is NEVER a failure
+    (the user pressed Esc x2 on purpose — announcing it as a failure is
+    noise); neither are done/unverified/anything unknown."""
+    pair = FAILURE_WORDS.get(status)
+    if pair is None:
+        return None
+    return pair[0] if lang == "es" else pair[1]
+
+
+async def announce_failure(status: str, lang: str, brain, feed, out, tele=None) -> None:
+    """Show and speak that an order died: the bar (`say`), the terminal and
+    the telemetry record all carry the announcement.
+
+    Speech is queued EXACTLY like the brain's say verb (brain/loop.py): a
+    real say_command and a real run only, chained after the previous line —
+    and never awaited here: a stuck say_command must never hold the next
+    order hostage (the lesson listen_confirm.py's answer window learned).
+    Half-duplex covers the echo: while _speak runs, brain.speaking is True
+    and the mic gate drops the mic, so the announcement is never
+    transcribed as a new order."""
+    txt = failure_announcement(status, lang)
+    if txt is None:
+        return
+    feed.update(say=txt)  # the bar overlay shows it (StatusFeed.update merges)
+    out(txt)
+    try:
+        # The guard is for the attribute access and the synchronous call:
+        # the brain's own _speak already logs say_failed, but a broken
+        # say_command must never raise into order_loop.
+        if getattr(brain.cfg, "say_command", "") and not getattr(brain.cfg, "dry_run", False):
+            prev = brain._speech
+            brain._speech = asyncio.create_task(brain._speak(txt, prev))
+    except Exception:
+        pass
+    if tele is not None:
+        tele.event("order_failed", status=status, say=txt)
+
+
 async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                      rules: RuleBook | None = None, lang: str = "es",
                      answers=None) -> int:
@@ -913,6 +978,11 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             status = "error"
         killswitch.reset()
         feed.update(phase="listening", partial="", task="", result=result_word(status))
+        # A dead order speaks its failure. StatusFeed.update merges fields,
+        # so the announcement's `say` survives the update above; placing it
+        # after keeps it the bar's last word whatever update() does.
+        await announce_failure(status, lang, session.brain, feed, out,
+                               tele=getattr(session, "tele", None))
         run = None
     return exit_code
 

@@ -58,7 +58,8 @@ def test_failure_announcement_is_localized_and_failure_only():
 def test_a_failed_order_is_announced_everywhere(lang, idx):
     txt = FAILURE_WORDS["max_turns"][idx]
     feed, lines, tele, brain = _announce(RecordingBrain(), lang=lang)
-    assert feed.updates == [{"say": txt}] and lines == [txt]
+    # phase "speaking" rides along: the bar shows `say` only while speaking.
+    assert feed.updates == [{"phase": "speaking", "say": txt}] and lines == [txt]
     assert brain.spoken == [txt]
     assert tele.events == [{"type": "order_failed", "status": "max_turns", "say": txt}]
 
@@ -75,7 +76,7 @@ def test_done_stopped_unverified_orders_are_never_announced():
 def test_no_speech_without_say_command_but_bar_and_record_stand(cfg_kwargs):
     txt = FAILURE_WORDS["error"][0]
     feed, lines, tele, brain = _announce(RecordingBrain(**cfg_kwargs), status="error")
-    assert feed.updates == [{"say": txt}] and lines == [txt]
+    assert feed.updates == [{"phase": "speaking", "say": txt}] and lines == [txt]
     assert tele.events == [{"type": "order_failed", "status": "error", "say": txt}]
     assert brain.spoken == [] and brain._speech is None  # the guard held
 
@@ -92,7 +93,7 @@ def test_a_broken_say_command_never_raises_into_the_session():
 
     feed, lines, tele, _ = _announce(BrokenSpeak())
     txt = FAILURE_WORDS["max_turns"][0]
-    assert feed.updates == [{"say": txt}] and lines == [txt]
+    assert feed.updates == [{"phase": "speaking", "say": txt}] and lines == [txt]
     assert tele.events == [{"type": "order_failed", "status": "max_turns", "say": txt}]
 
 
@@ -130,7 +131,8 @@ def test_order_loop_announces_a_max_turns_order(tmp_path):
     feed, lines, tele = _drive_order(tmp_path, "max_turns")
     txt = FAILURE_WORDS["max_turns"][0]
     assert txt in lines
-    assert {"say": txt} in feed.updates
+    # The bar write carries the phase: the bar shows `say` only while speaking.
+    assert {"phase": "speaking", "say": txt} in feed.updates
     assert {"type": "order_failed", "status": "max_turns", "say": txt} in tele.events
 
 

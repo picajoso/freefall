@@ -424,6 +424,7 @@ def test_a_new_request_while_busy_interrupts_and_runs_next(tmp_path):
     assert code == 0
     assert "ahora en español" not in session.brain.transcript  # not a correction
     assert lines == ["heard order: busca gatitos", "order: busca gatitos",
+                     "heard new_request: ahora en español",
                      "heard order: ahora en español", "order: ahora en español"]
     assert not session.killswitch.stopped  # re-armed before the next order
     titles = {t.title: t.status for t in session.tasks.list()}

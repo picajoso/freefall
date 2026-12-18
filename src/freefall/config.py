@@ -132,6 +132,11 @@ class Config:
     # brain
     max_turns: int = 6
     max_seconds: float = 120.0
+    # A whole planner turn gets at most this long (BrainConfig.turn_timeout_s):
+    # a legitimate slow turn measured ~30-40 s on the local model, so 90 s
+    # caps a hung provider call without killing slow-but-alive turns; the
+    # bench and dry_run use instant fakes and are unaffected.
+    turn_timeout_s: float = 90.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5

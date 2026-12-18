@@ -610,6 +610,7 @@ async def _open_session(args, cfg: Config, *, replan_watch: bool = True):
         telemetry=tele, tasks=tasks, killswitch=killswitch, printer=out, cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
+                           turn_timeout_s=cfg.turn_timeout_s,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space, planner_extra_body=cfg.planner_extra_body,
                            early_done_threshold=cfg.early_done or None, say_command=cfg.say_command,

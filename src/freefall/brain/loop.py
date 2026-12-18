@@ -14,7 +14,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Callable, Sequence, TextIO, Protocol
+from typing import AsyncIterator, Callable, Sequence, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
@@ -186,6 +186,13 @@ class BrainConfig:
     say_command: str = ""  # speaks say lines (text on stdin); "" = print only
     max_turns: int = 6
     max_seconds: float = 120.0
+    # A whole planner turn gets at most this long: a hung provider call must
+    # never freeze the session (2026-12-18: one turn's stream never returned,
+    # not a single byte, and the stop flag — checked only between lines —
+    # could not cancel the read). A legitimate slow turn measured ~30-40 s on
+    # the local model, so 90 s caps a hang without killing slow-but-alive
+    # turns; the bench and dry_run use instant fakes and are unaffected.
+    turn_timeout_s: float = 90.0
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -309,6 +316,73 @@ class Printer:
 
 def _mono_to_session(clock: SessionClock, mono: float | None) -> float | None:
     return None if mono is None else clock.from_mono(mono)
+
+
+# How often the bounded stream read checks the stop flag and the turn
+# deadline (_next_chunk): ~100 ms is fast enough that a hung stream dies
+# almost as soon as the user hits the brake, and the poll costs nothing next
+# to the model's own latency.
+CHUNK_POLL_S = 0.1
+
+
+class ProviderTimeoutError(Exception):
+    """The planner stream produced no chunk for the whole turn timeout.
+
+    The pending read is already cancelled when this is raised: the HTTP read
+    underneath aborts with it. _run retries the turn once without reasoning
+    (the budget-retry mechanism); a second timeout ends the run."""
+
+    def __init__(self, elapsed_s: float | None = None) -> None:
+        self.elapsed_s = elapsed_s
+        suffix = f" after {elapsed_s:.1f} s" if elapsed_s is not None else ""
+        super().__init__(f"planner stream went silent{suffix} (turn timeout)")
+
+
+class _StreamStopped(Exception):
+    """Internal to _next_chunk: the stop flag fired while a chunk was
+    pending. The read was cancelled; the turn ends through the existing
+    stopped path."""
+
+
+async def _next_chunk(
+    stream: AsyncIterator[str],
+    deadline: float,
+    watch: Callable[[], bool],
+    now: Callable[[], float],
+    poll_s: float = CHUNK_POLL_S,
+) -> str:
+    """One chunk of the planner stream, bounded two ways for the whole turn.
+
+    A hung provider call must never freeze the session: the 2026-12-18
+    failure had one turn's stream never return (not one byte), and the turn
+    loop checks the stop flag only BETWEEN lines, so a hung first byte was
+    never checked again. Here the read runs as a task raced against (a) the
+    turn deadline and (b) the stop flag. The flag is POLLED, not awaited:
+    interrupt() may run on the input-monitor thread and asyncio.Event.wait()
+    does not reliably wake across threads, so a ~100 ms poll is the watch.
+    On either win the pending read task is CANCELLED, which aborts the HTTP
+    read underneath.
+
+    Raises StopAsyncIteration when the stream ends (the caller finishes the
+    reply), ProviderTimeoutError on the deadline, _StreamStopped when the
+    stop flag wins.
+    """
+    read: asyncio.Task | None = None
+    try:
+        while True:
+            if watch():
+                raise _StreamStopped()
+            remaining = deadline - now()
+            if remaining <= 0:
+                raise ProviderTimeoutError()
+            if read is None:
+                read = asyncio.ensure_future(stream.__anext__())
+            done, _ = await asyncio.wait({read}, timeout=min(remaining, poll_s))
+            if read in done:
+                return read.result()
+    finally:
+        if read is not None and not read.done():
+            read.cancel()
 
 
 class FrameSource(Protocol):
@@ -2155,8 +2229,44 @@ class Brain:
                     done_queued = True
 
         guard = StreamGuard()
+        # The whole-turn deadline: a hung stream must never freeze the session
+        # (see _next_chunk). Absolute on purpose — a reply that dribbles in
+        # tiny chunks cannot reset it.
+        deadline = request_t + self.cfg.turn_timeout_s
         try:
-            async for raw_chunk in stream:
+            while True:
+                try:
+                    raw_chunk = await _next_chunk(stream, deadline, self._stopping, self.clock.now)
+                except StopAsyncIteration:
+                    # The stream ended: exactly the clean-end handling.
+                    if guard.missing:
+                        # A gap that was never filled: the lines after it never run.
+                        self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                        self._log("stream_gap", turn=turn, waiting=guard.missing)
+                        self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                    else:
+                        pt = getattr(self.provider, "timing", None)
+                        if getattr(pt, "finish_reason", None) == "length" and parser.buffer.strip():
+                            # The reply was cut by max_tokens: the text after the last
+                            # newline is half a command (a coordinate cut mid-number
+                            # clicks the wrong place); never run it.
+                            self.print(f"reply truncated: not running the partial last line {parser.buffer.strip()!r}")
+                            self._log("truncated", turn=turn, partial=parser.buffer.strip()[:200])
+                        else:
+                            handle(parser.flush(), self.clock.now(), line_start)
+                    break
+                except _StreamStopped:
+                    # The user hit the brake while a chunk was pending: the
+                    # read was cancelled. End the turn through the existing
+                    # stopped path.
+                    stopped = True
+                    break
+                except ProviderTimeoutError:
+                    # The deadline won: the read was cancelled. Log the hang
+                    # with the turn's context; _run decides the retry.
+                    elapsed = self.clock.now() - request_t
+                    self._log("provider_timeout", turn=turn, elapsed_ms=round(elapsed * 1000))
+                    raise ProviderTimeoutError(elapsed) from None
                 now = self.clock.now()
                 if self._stopping():
                     stopped = True
@@ -2184,26 +2294,12 @@ class Brain:
                     line_start = now if parser.buffer.strip() else None
                 else:
                     parser.feed(chunk)
-            else:
-                if guard.missing:
-                    # A gap that was never filled: the lines after it never run.
-                    self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
-                    self._log("stream_gap", turn=turn, waiting=guard.missing)
-                    self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
-                else:
-                    pt = getattr(self.provider, "timing", None)
-                    if getattr(pt, "finish_reason", None) == "length" and parser.buffer.strip():
-                        # The reply was cut by max_tokens: the text after the last
-                        # newline is half a command (a coordinate cut mid-number
-                        # clicks the wrong place); never run it.
-                        self.print(f"reply truncated: not running the partial last line {parser.buffer.strip()!r}")
-                        self._log("truncated", turn=turn, partial=parser.buffer.strip()[:200])
-                    else:
-                        handle(parser.flush(), self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
-            if isinstance(exc, Exception):
+            if isinstance(exc, Exception) and not isinstance(exc, ProviderTimeoutError):
+                # A timeout is not a provider error: _turn logged it and _run
+                # reports the retry (or the end), so nothing prints here.
                 self.print(f"provider error: {type(exc).__name__}: {str(exc)[:300]}")
                 self._log("provider_error", error=str(exc)[:500])
             children = [disp_task, *assessments, *watchers]
@@ -2875,6 +2971,25 @@ class Brain:
                 # done written in this same turn is verified against it.
                 self._expect, self._turn_expect = self._turn_expect, None
             except Exception as exc:
+                if isinstance(exc, ProviderTimeoutError):
+                    # The planner stream went silent for the whole turn
+                    # timeout — the 2026-12-18 failure: a hung first byte
+                    # froze the session and the orders queued behind it never
+                    # ran. The read is already cancelled; retry once without
+                    # reasoning (the budget-retry mechanism), and a second
+                    # timeout ends the run.
+                    elapsed = 0.0 if exc.elapsed_s is None else exc.elapsed_s
+                    if not self._think_off_next and turn < self.cfg.max_turns:
+                        self.print("planner stream timed out: retrying this turn without reasoning")
+                        self._log("timeout_retry", turn=turn, elapsed_ms=round(elapsed * 1000))
+                        self.feedback.append("Your last reply never arrived: the planner stream timed out. "
+                                             "Reply now with the next few commands only.")
+                        self._think_off_next = True
+                        continue
+                    result.status = "error"
+                    result.summary = f"planner stream timed out (turn timeout): {exc}"
+                    result.error = str(exc)
+                    break
                 if "max_tokens budget" in str(exc) and not self._think_off_next and turn < self.cfg.max_turns:
                     # The model reasoned until the budget ran out and wrote no
                     # command. One retry without reasoning instead of failing.

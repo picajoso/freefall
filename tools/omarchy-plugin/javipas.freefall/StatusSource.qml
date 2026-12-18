@@ -48,7 +48,33 @@ QtObject {
     onTriggered: root.now = Date.now() / 1000
   }
 
-  readonly property var status: root.parseStatus(statusFile.text)
+  // The boot shell runs quickshell with QS_DISABLE_FILE_WATCHER=1
+  // (omarchy-launch-shell), which silences FileView's change notifications:
+  // Commons.WatchedFile then never re-reads, and a status file CREATED AFTER
+  // STARTUP (every boot: XDG_RUNTIME_DIR is wiped) would leave the widget
+  // hidden forever — the 2026-12-18 session and the post-reboot bar both
+  // showed nothing while Freefall wrote every second. A cheap timer re-reads
+  // on its own: the file is under 2 KB and WatchedFile's read is synchronous,
+  // so the bar works with or without the watcher. pollRev exists so the
+  // status binding below re-evaluates (a bare method call never does).
+  property int pollRev: 0
+
+  readonly property Timer pollTick: Timer {
+    interval: 500
+    repeat: true
+    running: true
+    onTriggered: {
+      root.statusFile.reread()
+      root.pollRev += 1
+    }
+  }
+
+  function currentText() {
+    root.pollRev  // the timer bumps it: the binding re-evaluates
+    return root.statusFile.text
+  }
+
+  readonly property var status: root.parseStatus(root.currentText())
   readonly property string phase: root.status.ok ? root.status.phase : ""
 
   // Stale when the writer stopped refreshing (a crash without a clean exit),

@@ -917,7 +917,7 @@ class VoiceConfirmer:
             pass
 
     def _brief(self, lang: str, info: dict | None, want: str | None = None) -> str:
-        """The brief announcement of an auto-approved action ("sí a toutes",
+        """The brief announcement of an auto-approved action ("sí a todas",
         Task O item 2): "Cierro la pestaña «DuckDuckGo»" — the window is
         still named (and the RIGHT thing named, item 3: a tab close says
         pestaña, a window close ventana), without asking."""
@@ -971,8 +971,12 @@ class VoiceConfirmer:
         # matching the press's kind — the user ordered closing the TAB and
         # the line is ctrl+w), the confirmation is SKIPPED and the action is
         # only ANNOUNCED in the status bar — no spoken question. A
-        # destructive action the order did NOT ask for still confirms.
-        if closing and want is not None and order_requests(order, want):
+        # destructive action the order did NOT ask for still confirms. ONLY
+        # on an IDENTIFIED window (info is not None): the console denial
+        # above runs exactly then, and a close on a window that could not
+        # be resolved (its own console or the agent's may be the target) is
+        # never auto-approved — it falls through to the spoken question.
+        if closing and info is not None and want is not None and order_requests(order, want):
             brief = self._brief(lang, info, want)
             self._set_target(info, say=brief)
             self.out(f"confirm (order approval): {cmd.raw} — {brief}")

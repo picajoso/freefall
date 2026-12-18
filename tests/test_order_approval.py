@@ -83,6 +83,30 @@ def test_a_tab_order_skips_the_confirmation_and_announces_only():
     assert len(autos) == 1 and autos[0][1]["reason"] == "order approval"
 
 
+def test_an_unidentified_window_is_never_auto_approved_by_the_order(monkeypatch):
+    # The target window could NOT be resolved (info None): the own-console /
+    # agent-console denial is skipped, so the order-is-its-own-approval
+    # shortcut must NOT fire — a close on a window Freefall could not
+    # identify is asked by voice, never auto-approved.
+    monkeypatch.setattr(displays_linux, "window_target", lambda point=None: None)
+    brain, feed, slot = StubBrain(), NullFeed(), AnswerSlot()
+    events = []
+    tele = SimpleNamespace(event=lambda type_, **f: events.append((type_, f)))
+    confirmer = VoiceConfirmer(brain=brain, feed=feed, out=lambda m: None, lang="es",
+                               slot=slot, timeout_s=0.3, tele=tele)
+    brain.task = "Quiero que cierres la pestaña de YouTube"  # the order asks for a close
+
+    async def main():
+        return await asyncio.wait_for(
+            confirmer(TAB_CMD, Verdict("confirm", "quits or closes: ctrl+w")), 5)
+
+    # The confirmation still comes (voice): no confirm_auto, just the
+    # question. (No answer in time -> the safe default No.)
+    assert asyncio.run(main()) is False
+    assert any("?" in s for s in brain.spoken)
+    assert not [e for e in events if e[0] == "confirm_auto"]
+
+
 def test_a_typed_kill_is_never_auto_approved_by_the_order():
     brain, slot = StubBrain(), AnswerSlot()
     confirmer = VoiceConfirmer(brain=brain, feed=NullFeed(), out=lambda m: None,

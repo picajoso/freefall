@@ -118,7 +118,9 @@ FREEFALL_DIALOG_CLICK = (
 # `freefall listen` and pressed ctrl+c in it). Held for every type, press and
 # pointer action that lands in it — while it has the focus or the point.
 OWN_CONSOLE = (
-    "that window is Freefall's own console: never type or press keys there"
+    "that window is Freefall's own console: never type or press keys there; "
+    "to read the system (hyprctl, files, processes), open a NEW terminal with "
+    "the machine's shortcut and work there instead"
 )
 
 # The burst cap of a think turn in fast mode: the "at most 6" the planner

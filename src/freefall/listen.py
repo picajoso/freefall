@@ -547,9 +547,62 @@ async def announce_failure(status: str, lang: str, brain, feed, out, tele=None) 
         tele.event("order_failed", status=status, say=txt)
 
 
+# Watchdog (2026-12-18 session 19:57): a turn hung on an await that never
+# returned — the server answered in 744 ms, the client logged nothing more,
+# and EVERY await on the dispatch path is bounded, so no per-await fix was
+# reachable. The hang froze the session for good: twelve orders were heard
+# and queued but none ran, because the queue only drains when the current
+# run ENDS. Two thresholds free a session on its own:
+#   - the interrupt grace: a stop word, a new request or Esc x2 already
+#     asked the task to stop; a cooperative brain does so in ~100 ms
+#     (ff/provider-timeout), so a run still alive this long after the stop
+#     is hung and is CANCELLED (CancelledError unwinds any await).
+#   - the hard backstop: a run past its own budget (brain.run caps itself at
+#     max_seconds between turns and turn_timeout_s inside a stream read, so
+#     a healthy run cannot exceed the sum) with no interrupt at all — a
+#     silent hang still heals without the user saying anything.
+WATCHDOG_POLL_S = 0.5
+EVICT_GRACE_S = 15.0
+EVICT_HARD_MARGIN_S = 60.0
+
+EVICT_WORDS = {
+    "es": "He cancelado la orden anterior porque se había colgado.",
+    "en": "I cancelled the previous order because it had hung.",
+}
+
+
+def eviction_announcement(lang: str) -> str:
+    """The localized announcement for a watchdog-evicted run."""
+    return EVICT_WORDS.get(lang, EVICT_WORDS["en"])
+
+
+async def announce_eviction(order: str, lang: str, brain, feed, out,
+                            tele=None, reason: str = "hang", waited_s: float = 0.0) -> None:
+    """Show and speak that the watchdog cancelled a hung run, and put the
+    eviction on the record. Mirrors announce_failure: the bar write carries
+    phase "speaking" (the bar shows `say` only then), speech is queued like
+    the brain's say verb and never awaited here (a stuck say_command must
+    never hold the session hostage), and half-duplex covers the echo."""
+    txt = eviction_announcement(lang)
+    feed.update(phase="speaking", say=txt, task="")
+    out(txt)
+    try:
+        if getattr(brain.cfg, "say_command", "") and not getattr(brain.cfg, "dry_run", False):
+            prev = brain._speech
+            brain._speech = asyncio.create_task(brain._speak(txt, prev))
+    except Exception:
+        pass
+    if tele is not None:
+        tele.event("order_evicted", order=order, reason=reason,
+                   waited_s=round(waited_s, 1), say=txt)
+
+
 async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                      rules: RuleBook | None = None, lang: str = "es",
-                     answers=None) -> int:
+                     answers=None,
+                     evict_grace_s: float = EVICT_GRACE_S,
+                     evict_poll_s: float = WATCHDOG_POLL_S,
+                     evict_hard_s: float | None = None) -> int:
     """Consume orders one at a time, serially: never two brain.run at once.
 
     `orders` carries (kind, text) pairs — "intent" (a partial judged
@@ -570,9 +623,25 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
     detection fires the sound rule's action the same way. An INTENT a rule
     may claim (rules.might_be_rule: it parses as a rule utterance, fires a
     trigger, or merely starts like one) never starts an order — it is held
-    back and the FINAL decides. Returns the exit code."""
+    back and the FINAL decides. Returns the exit code.
+
+     The watchdog (evict_grace_s / evict_poll_s / evict_hard_s) times each
+     run from OUTSIDE the brain: a run that ignores the stop for the whole
+     grace, or that outlives its own budget, is cancelled and announced, so
+     one hung order can never freeze the session or stack the queue behind
+     it (the 2026-12-18 failure: the session heard twelve orders and ran
+     none of them)."""
     brain = session.brain
     killswitch = session.killswitch
+    clock = session.clock
+    # The hard backstop defaults to the run's OWN budget: brain.run caps a
+    # healthy run at max_seconds between turns and turn_timeout_s inside a
+    # stream read, plus a generous margin for confirmations and the last
+    # turn. A run past it is hung by definition, interrupt or no interrupt.
+    if evict_hard_s is None:
+        evict_hard_s = (getattr(brain.cfg, "max_seconds", 300.0)
+                        + getattr(brain.cfg, "turn_timeout_s", 90.0)
+                        + EVICT_HARD_MARGIN_S)
     awaiting_final = False  # the running order started from a partial: its final is coming
     expect_final = False  # an order started from an intent owes a final; a late
                           # one must not start a second order with the same words
@@ -905,13 +974,39 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         heard("order", text)
         out(f"order: {text}")
         running = text
+        run_started = clock.now()
         run = asyncio.create_task(_process_order(session, text, from_partial, feed, out))
         # While the order runs, keep hearing: corrections and stop words are
         # dispatched as they arrive; a stop/dead sentinel ends the session.
         end = False
+        evicted = False  # the watchdog cancelled a hung run
+        trig_t: float | None = None  # when the killswitch first fired during this order
         while run is not None and not run.done():
             getter = asyncio.ensure_future(orders.get())
-            done, _ = await asyncio.wait({run, getter}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({run, getter}, return_when=asyncio.FIRST_COMPLETED,
+                                         timeout=evict_poll_s)
+            if not done:
+                # A watchdog tick: neither the order nor an utterance arrived
+                # this interval. A hang is invisible to every await inside the
+                # run (they are all bounded, yet the turn never ended — the
+                # 2026-12-18 session froze for over 100 s), so the SESSION
+                # times the run from outside and cancels it: CancelledError
+                # unwinds any await, the one that hung included.
+                now = clock.now()
+                if trig_t is None and killswitch.stopped:
+                    # The stop arrived DURING the order (stop word, new
+                    # request or Esc x2): start the grace from now. The run's
+                    # own stop machinery gets the grace first; only a run it
+                    # cannot stop is evicted.
+                    trig_t = now
+                hung = (trig_t is not None and now - trig_t >= evict_grace_s) \
+                    or now - run_started >= evict_hard_s
+                getter.cancel()
+                await asyncio.gather(getter, return_exceptions=True)
+                if hung:
+                    evicted = True
+                    break
+                continue
             if getter in done and not getter.cancelled():
                 kind2, text2 = getter.result()
                 if kind2 in ("stop", "dead"):
@@ -959,6 +1054,31 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
                     else:
                         held = (kind2, text2)
                 break
+        if evicted:
+            # The watchdog cancelled a hung run. CancelledError unwinds every
+            # await inside it (the hanging one included), but a cancelled
+            # brain cannot run its OWN interrupted cleanup (the release of
+            # held keys waits for a check it will never reach), so the input
+            # is released here. A triggered killswitch is re-armed by the
+            # idle path before the next order (the top of the loop pops the
+            # queue), so the next run is never born stopped.
+            if run is not None and not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+            try:
+                released = brain.executor.release_all()
+            except Exception:
+                released = []
+            if released:
+                out(f"released held input: {' '.join(e.describe() for e in released)}")
+            waited = clock.now() - run_started
+            reason = "interrupt_grace" if trig_t is not None else "hard_timeout"
+            feed.update(phase="listening", partial="", task="", result="")
+            await announce_eviction(text, lang, brain, feed, out,
+                                    tele=getattr(session, "tele", None),
+                                    reason=reason, waited_s=waited)
+            run = None
+            continue
         if end:
             # Ctrl+C/SIGTERM (or the microphone died) while an order ran:
             # end now. request_stop already triggered the killswitch, so the

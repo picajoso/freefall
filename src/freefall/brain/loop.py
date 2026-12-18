@@ -1518,7 +1518,16 @@ class Brain:
         centre itself; nothing is injected here, so dry-run and Guide
         mode work unchanged. The verified centres are also stored for the
         find-snap (_find_snap): a click the model aimed near one runs at
-        its exact centre instead of its own few-pixels-off guess."""
+        its exact centre instead of its own few-pixels-off guess.
+
+        Live on Linux the focused window is tried FIRST (ocr_region): the
+        whole frame downscaled from the display misses small text inside
+        apps. A hit there is reported with its window's label; a crop with
+        no hits, an error or a crop too small falls back to today's
+        full-frame pass unchanged, so find is never worse than before.
+        dry_run and Guide skip the query entirely: the speed bench
+        hard-wires dry_run and must stay deterministic, and Guide is
+        read-only browsing."""
         from ..capture import ocr
 
         query = cmd.args["text"]
@@ -1526,12 +1535,35 @@ class Brain:
         timing.extra["verdict"] = "allow"
         why = ""
         hits = None
-        try:
-            hits = ocr.find_text(await asyncio.to_thread(ocr.ocr_frame, frame.jpeg), query)
-        except FileNotFoundError as exc:
-            why = str(exc)
-        except Exception as exc:
-            why = f"{type(exc).__name__}: {str(exc)[:160]}"
+        scope = ""  # the "within window ..." note, only for region hits
+        fallback = True  # whether the full-frame pass still runs
+        if not self.cfg.dry_run and not self.cfg.guide:
+            focused = await _focused_window_box(frame.width, frame.height)
+            if focused is not None:
+                box, label = focused
+                crop = (box[2] - box[0]) * (box[3] - box[1])
+                if crop >= ocr.REGION_MIN_AREA_FRAC * max(1, frame.width * frame.height):
+                    region: list = []
+                    try:
+                        region = ocr.find_text(
+                            await asyncio.to_thread(ocr.ocr_region, frame.jpeg, box), query)
+                    except FileNotFoundError as exc:
+                        # tesseract is missing: the full frame would fail
+                        # the same way, so no fallback — today's path.
+                        hits, why, fallback = None, str(exc), False
+                    except Exception:
+                        region = []  # a failed crop: the full frame decides
+                    if region:
+                        hits, scope, fallback = region, f" (within window {label})", False
+                    # No hits in the crop: the text may live outside the
+                    # window; the full frame decides, as today.
+        if hits is None and fallback:
+            try:
+                hits = ocr.find_text(await asyncio.to_thread(ocr.ocr_frame, frame.jpeg), query)
+            except FileNotFoundError as exc:
+                why = str(exc)
+            except Exception as exc:
+                why = f"{type(exc).__name__}: {str(exc)[:160]}"
         # Remember what this find verified for the find-snap: pixel centres
         # of the OCR'd frame, with the frame's seq, this turn and the
         # capture time the screen-change check compares against. An
@@ -1558,7 +1590,7 @@ class Brain:
             for i, (text, box) in enumerate(hits, 1):
                 cx, cy = self._find_centre(box, frame)
                 parts.append(f"{i}) {quote(text)} center {cx} {cy}")
-            line = f'find "{query}": ' + "; ".join(parts)
+            line = f'find "{query}": ' + "; ".join(parts) + scope
             summary = f"{len(parts)} candidates"
         self.feedback.append(line)
         self.confirmed.append(f"{cmd.as_written} ({summary})")
@@ -3119,6 +3151,22 @@ async def _visible_clients() -> list | None:
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(visible_clients), 1.0)
+    except Exception:
+        return None
+
+
+async def _focused_window_box(frame_w: int, frame_h: int):
+    """Linux/Hyprland only: the focused window's box in frame pixels and its
+    label (displays_linux.focused_window_box), for the window-scoped find.
+    None where it cannot be known (not Linux, hyprctl unavailable, timeout):
+    the find then runs the full-frame OCR exactly as before. This is the
+    seam the find-region tests monkeypatch."""
+    if not sys.platform.startswith("linux"):
+        return None
+    from ..capture.displays_linux import focused_window_box
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(focused_window_box, frame_w, frame_h), 1.5)
     except Exception:
         return None
 

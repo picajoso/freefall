@@ -14,6 +14,7 @@ functions that reach the system.
 """
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import tempfile
@@ -226,4 +227,66 @@ def ocr_frame(jpeg: bytes) -> list[Word]:
     """
     words = parse_tsv(run_tesseract(_upscale(jpeg)))
     return [replace(w, left=w.left // 2, top=w.top // 2, width=w.width // 2, height=w.height // 2)
+            for w in words]
+
+
+# --- window-scoped find -----------------------------------------------------
+# The planner's `find "text"` used to OCR the whole frame; small text inside
+# apps was missed (HEY Calendar month-view titles read at 91 % on the native
+# screen but not in the downscaled frame). ocr_region crops to the focused
+# window first and magnifies harder, which is affordable only within these
+# bounds:
+#   - never below the full-frame x2 magnification: a window-scoped crop must
+#     not be WORSE at small text than today's full frame;
+#   - capped at x4: tesseract time grows with pixels, and the full-frame x2
+#     pass already measures ~4.3 s of the 8 s bound (TSV_TIMEOUT_S);
+#   - a crop under 2 % of the frame area is not worth scoping: the focused
+#     window may be a small dialog, and the caller skips to the full frame.
+REGION_MIN_FACTOR = 2.0
+REGION_MAX_FACTOR = 4.0
+REGION_MIN_AREA_FRAC = 0.02
+
+
+def region_factor(crop_w: int, crop_h: int, frame_w: int, frame_h: int) -> float:
+    """The magnification for a crop of the frame: the pixel-budget rule.
+
+    The upscale target is the same pixel count as today's full-frame x2 pass,
+    (2*frame_w)*(2*frame_h); the factor is the square root of target / crop
+    area, clamped to [REGION_MIN_FACTOR, REGION_MAX_FACTOR]. A whole-screen
+    crop gets ~2 (same as today); a small crop gets up to 4."""
+    target = (2 * frame_w) * (2 * frame_h)
+    area = max(1, crop_w * crop_h)
+    return min(REGION_MAX_FACTOR, max(REGION_MIN_FACTOR, math.sqrt(target / area)))
+
+
+def ocr_region(jpeg: bytes, box: tuple[int, int, int, int]) -> list[Word]:
+    """The words of one region of a frame, mapped back to frame pixels.
+
+    This is the function the brain loop runs in a thread for a window-scoped
+    find; tests monkeypatch it the same way they monkeypatch ocr_frame. The
+    crop is magnified by region_factor (never below today's full-frame x2)
+    and every word's box is divided back by that factor and offset by the
+    crop's top-left, so the centres stay frame pixels like ocr_frame's.
+    Raises whatever run_tesseract raises (FileNotFoundError when tesseract
+    is missing) — the caller decides the fallback.
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    left, top, right, bottom = box
+    with Image.open(BytesIO(jpeg)) as im:
+        # Clip to the frame: a box partly off it OCRs only what is there.
+        l, t = max(0, int(left)), max(0, int(top))
+        r, b = min(im.width, int(right)), min(im.height, int(bottom))
+        if r <= l or b <= t:
+            return []  # nothing of the region is on the frame
+        factor = region_factor(r - l, b - t, im.width, im.height)
+        big = im.crop((l, t, r, b)).resize(
+            (int((r - l) * factor), int((b - t) * factor)), Image.LANCZOS)
+    buf = BytesIO()
+    big.save(buf, "JPEG", quality=92)
+    words = parse_tsv(run_tesseract(buf.getvalue()))
+    return [replace(w, left=l + int(w.left / factor), top=t + int(w.top / factor),
+                    width=int(w.width / factor), height=int(w.height / factor))
             for w in words]

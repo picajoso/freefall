@@ -216,6 +216,39 @@ def focused_identity() -> dict | None:
     return _identity(win)
 
 
+def focused_window_box(frame_w: int, frame_h: int) -> tuple[tuple[int, int, int, int], str] | None:
+    """The focused window's box in screenshot pixels, and its label
+    ('class "title"', window_list's style for titles).
+
+    Mapping is exactly window_list's: the capture is of the FIRST monitor
+    (display 1), so the first monitor's logical space maps onto the frame
+    (frame_w / (width/scale) per axis) and the focused client's at/size
+    (logical px) become a frame box. None when the box is empty after
+    clipping to the frame, when nothing is focused (activewindow answers {}
+    or has no address) or when no monitor is listed. Raises OSError outside
+    Hyprland; callers guard (brain/loop.py's _focused_window_box does).
+    Titles are app text: untrusted."""
+    monitors = _hyprctl_json(["monitors", "-j"])
+    win = _hyprctl_json(["activewindow", "-j"])
+    if not monitors or not isinstance(win, dict) or not win.get("address"):
+        return None
+    box = _client_box(win)
+    if box is None:
+        return None
+    mon = monitors[0]
+    sx = frame_w / max(1, mon.get("width", 1) / mon.get("scale", 1))
+    sy = frame_h / max(1, mon.get("height", 1) / mon.get("scale", 1))
+    x, y, w, h = box
+    left = max(0, int((x - mon.get("x", 0)) * sx))
+    top = max(0, int((y - mon.get("y", 0)) * sy))
+    right = min(frame_w, int((x + w - mon.get("x", 0)) * sx))
+    bottom = min(frame_h, int((y + h - mon.get("y", 0)) * sy))
+    if right <= left or bottom <= top:
+        return None  # the window is not on the captured monitor
+    title = " ".join(str(win.get("title", "")).split())[:60]
+    return (left, top, right, bottom), f'{win.get("class", "?")} "{title}"'
+
+
 def _process_tree() -> tuple[dict[int, list[int]], dict[int, str]]:
     children: dict[int, list[int]] = {}
     names: dict[int, str] = {}

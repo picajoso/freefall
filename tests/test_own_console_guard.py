@@ -104,6 +104,7 @@ def test_keys_in_the_own_console_are_held(monkeypatch):
     assert len([c for c in brain.confirmed
                 if "(held: Freefall's own console has the focus)" in c]) == 2
     assert any("NOT run" in f and "never type or press keys there" in f
+               and "open a NEW terminal" in f
                for f in brain.feedback)
     assert events.count("own_console") == 2
 
@@ -122,6 +123,7 @@ def test_a_click_on_the_own_console_is_held(monkeypatch):
     assert any("(held: Freefall's own console under the point)" in c
                for c in brain.confirmed)
     assert any("NOT run" in f and "never type or press keys there" in f
+               and "open a NEW terminal" in f
                for f in brain.feedback)
     assert "own_console_click" in events
 

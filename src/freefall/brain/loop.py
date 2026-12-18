@@ -1527,7 +1527,14 @@ class Brain:
         full-frame pass unchanged, so find is never worse than before.
         dry_run and Guide skip the query entirely: the speed bench
         hard-wires dry_run and must stay deterministic, and Guide is
-        read-only browsing."""
+        read-only browsing.
+
+        A console is never OCR'd: when the focused window is Freefall's
+        own console or the user's agent console the region path is
+        skipped ENTIRELY and today's full-frame pass runs unchanged —
+        the conversation displayed there is not screen content the
+        planner asked about (2026-12-18 session: region find read the
+        agent's own transcript and returned its words as candidates)."""
         from ..capture import ocr
 
         query = cmd.args["text"]
@@ -1537,7 +1544,7 @@ class Brain:
         hits = None
         scope = ""  # the "within window ..." note, only for region hits
         fallback = True  # whether the full-frame pass still runs
-        if not self.cfg.dry_run and not self.cfg.guide:
+        if not self.cfg.dry_run and not self.cfg.guide and not await _console_focused():
             focused = await _focused_window_box(frame.width, frame.height)
             if focused is not None:
                 box, label = focused
@@ -3255,6 +3262,18 @@ async def _own_console_focused() -> bool:
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(check), 1.0)
+    except Exception:
+        return False
+
+
+async def _console_focused() -> bool:
+    """True when the focused window is Freefall's own console or the
+    user's agent console. find must never OCR them: the conversation
+    displayed there is not screen content the planner asked about
+    (2026-12-18 session: region find read the agent's own transcript
+    and returned its words as candidates)."""
+    try:
+        return await _own_console_focused() or await _agent_console_focused()
     except Exception:
         return False
 

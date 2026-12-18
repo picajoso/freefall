@@ -120,6 +120,77 @@ def strip_wake(text: str, wake: str | None) -> str | None:
     return rest or None
 
 
+# (Task O item 1) sentence continuation: a final is NOT dispatched the
+# instant it arrives. The 7th real session split one order at a short pause
+# ("Quiero que cierres la pestaña." + "De YouTube, que no tiene Sam Alt.")
+# and the second half was consumed as the ANSWER to a confirmation. A final
+# therefore waits `merge_s` for another final; consecutive finals separated
+# by less than that are ONE utterance (joined with a space) before any
+# handling (order, answer, rule).
+DEFAULT_MERGE_S = 1.2
+
+
+class FinalMerger:
+    """Merge consecutive finals separated by less than `merge_s` into ONE
+    utterance before any handling (Task O item 1).
+
+    `emit(text)` receives each merged utterance (one per "burst" of finals;
+    it may be sync or async). `log(parts)` is called with the original finals
+    when MORE than one merged, so the session record carries `heard` kind
+    "merged" with the parts. Each final (re)starts the merge window: a burst
+    is emitted `merge_s` after its LAST final. `flush()` emits a burst being
+    held right now (the source ended — a WAV file running out — so the last
+    utterance is not lost waiting for a continuation that will never come).
+    Fed by the pipeline's on_final (a sync callback); `close()` when the
+    session ends."""
+
+    def __init__(self, merge_s: float, emit, log=None):
+        self.merge_s = float(merge_s or 0.0)
+        self.emit = emit
+        self.log = log
+        self._parts: list[str] = []  # the burst being collected
+        self._timer: asyncio.Task | None = None  # the merge window
+
+    def feed(self, text: str) -> None:
+        """A final from the pipeline (a sync callback): add it to the burst
+        and (re)start the merge window."""
+        self._parts.append(text)
+        if self._timer is not None:
+            self._timer.cancel()
+        self._timer = asyncio.ensure_future(self._window())
+
+    async def _window(self) -> None:
+        # The merge window: emit the burst merge_s after its last final.
+        await asyncio.sleep(self.merge_s)
+        await self._emit()
+
+    async def _emit(self) -> None:
+        self._timer = None
+        parts, self._parts = self._parts, []
+        if not parts:
+            return
+        merged = " ".join(parts)
+        if len(parts) > 1 and self.log is not None:
+            self.log(parts)
+        result = self.emit(merged)
+        if asyncio.iscoroutine(result):
+            await result
+
+    async def flush(self) -> None:
+        """The source ended: emit a burst being held now instead of waiting
+        the full merge window for a continuation that will never come."""
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        await self._emit()
+
+    def close(self) -> None:
+        """Stop the merge window (the session ended)."""
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+
 def half_duplex(chunks: AsyncIterator[tuple[bytes, int]], speaking: Callable[[], bool],
                 tail_s: float = HALF_DUPLEX_TAIL_S, clock: Callable[[], float] = time.monotonic,
                 tele=None) -> AsyncIterator[tuple[bytes, int]]:
@@ -466,6 +537,19 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             tele.event("heard", kind=kind, text=text)
         out(f"heard {kind}: {text}" if text else f"heard {kind}")
 
+    # (Task O item 5) a new order over an open question: VoiceConfirmer calls
+    # this when an utterance that is not a yes/no/all answer has >= 3 words —
+    # it is NO for the question (the question is cancelled) and the words are
+    # queued as the next order, on the record as `heard` kind
+    # "order_over_question" (the 7th session's new orders were consumed as
+    # unclear answers and never ran).
+    if answers is not None:
+        def _order_over_question(text: str) -> None:
+            heard("order_over_question", text)
+            queued.append(("final", text))
+
+        answers.new_order_hook = _order_over_question
+
     def carries_wake(text: str) -> bool:
         """True when the utterance STARTS with the wake word — the same
         tolerance strip_wake applies (case, accents, a trailing comma). With
@@ -753,10 +837,21 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             done, _ = await asyncio.wait({run, getter}, return_when=asyncio.FIRST_COMPLETED)
             if getter in done and not getter.cancelled():
                 kind2, text2 = getter.result()
-                if kind2 in ("stop", "dead", "eof"):
+                if kind2 in ("stop", "dead"):
                     end = True
                     if kind2 == "dead":
                         exit_code = 2
+                    break
+                if kind2 == "eof":
+                    # (Task O) the source ran out (a WAV file) WHILE the last
+                    # order was still running: let IT finish — the heard order
+                    # reaches the model and the task is recorded done — then
+                    # end the session cleanly (a stop/dead still cancels).
+                    try:
+                        await run
+                    except Exception:
+                        pass
+                    end = True
                     break
                 if run.done():
                     # Heard in the instant the order ended: a new order.
@@ -945,8 +1040,28 @@ async def run_listen(args, cfg) -> int:
     def on_intent(text: str) -> None:
         orders.put_nowait(("intent", text))
 
-    def on_final(text: str) -> None:
+    # (Task O item 1) sentence continuation: a final waits listen_merge_s for
+    # another final; consecutive finals closer than that are ONE utterance
+    # before any handling (order, answer, rule). 0 disables the merge.
+    merge_s = float(getattr(cfg, "listen_merge_s", DEFAULT_MERGE_S) or 0.0)
+
+    def emit_merged(text: str) -> None:
         orders.put_nowait(("final", text))
+
+    def log_merged(parts: list[str]) -> None:
+        merged = " ".join(parts)
+        session.tele.event("heard", kind="merged", text=merged, parts=parts)
+        out(f"heard merged: {merged}")
+
+    merger: FinalMerger | None = None
+    if merge_s > 0:
+        merger = FinalMerger(merge_s, emit_merged, log=log_merged)
+
+    def on_final(text: str) -> None:
+        if merger is not None:
+            merger.feed(text)
+        else:
+            orders.put_nowait(("final", text))
 
     def on_start() -> None:
         feed.update(phase="hearing", partial="")
@@ -971,6 +1086,10 @@ async def run_listen(args, cfg) -> int:
                          on_intent=on_intent if early_intent else None, on_final=on_final,
                          on_start=on_start, on_partial=on_partial,
                          on_vad=snap.set_speech, on_chunk=on_chunk,
+                         # (Task O item 1) a short pause mid-sentence does not
+                         # end the utterance: the VAD hangover is 800 ms in
+                         # listen (`run` keeps its default 500).
+                         hangover_ms=800,
                          # While a voice confirmation/ask question is open the
                          # next final IS the answer: it bypasses the addressed
                          # decision (and needs no wake word — order_loop feeds
@@ -994,7 +1113,12 @@ async def run_listen(args, cfg) -> int:
             orders.put_nowait(("dead", ""))
         else:
             # The source ran out (a WAV file): no more audio can arrive, the
-            # session ends cleanly.
+            # session ends cleanly. (Task O item 1) flush the merger first: a
+            # final it is still holding (waiting for a continuation that will
+            # never come) is emitted BEFORE the EOF, so the last utterance is
+            # not lost.
+            if merger is not None:
+                await merger.flush()
             orders.put_nowait(("eof", ""))
 
     pipe_task = asyncio.create_task(run_pipe())
@@ -1025,6 +1149,8 @@ async def run_listen(args, cfg) -> int:
     finally:
         pipe_task.cancel()
         await asyncio.gather(pipe_task, return_exceptions=True)
+        if merger is not None:
+            merger.close()  # (Task O item 1) the merge loop is done with the session
         feed.close()  # phase "stopped": readers know the session ended
         await _close_session(session)
         session.tele.close()

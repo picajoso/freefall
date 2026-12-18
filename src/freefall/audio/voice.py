@@ -70,6 +70,11 @@ class VoicePipeline:
     # NOT addressed, so listen can log them (they used to vanish).
     bypass_addressed: Callable[[], bool] | None = None
     on_ignored: Callable[[str], None] | None = None
+    # The VAD hangover (silence needed to close an utterance). The default
+    # is EnergyVAD's (500 ms): `run` is unchanged. A listen session raises
+    # it to 800 ms (Task O item 1): a short pause mid-sentence does not end
+    # the utterance, so one order is not split in two at a breath.
+    hangover_ms: int = 500
 
     def _hook(self, cb, *args) -> None:
         if cb is None:
@@ -150,7 +155,7 @@ class VoicePipeline:
         try:
             async for pcm, rate in chunks:
                 if vad is None:
-                    vad = EnergyVAD(rate=rate)
+                    vad = EnergyVAD(rate=rate, hangover_ms=self.hangover_ms)
                 self._hook(self.on_chunk, pcm, rate)
                 for ev in vad.feed(pcm):
                     if ev.kind == "start":

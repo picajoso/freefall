@@ -70,20 +70,23 @@ def test_the_confirmer_takes_a_restated_order_as_yes(monkeypatch):
 
 
 def test_the_confirmer_takes_the_running_order_back_as_yes(monkeypatch):
-    # The answer repeats the ORDER TEXT (brain.task), not the question.
+    # The answer repeats the ORDER TEXT (brain.task), not the question. The
+    # order asks for closing a TAB while the gate confirms super+w (a
+    # WINDOW): the order is NOT the approval of THIS action (Task O item 2),
+    # so the question comes back and the re-stated order is a YES.
     monkeypatch.setattr(displays_linux, "window_target", lambda point=None: FOOT)
     monkeypatch.setattr(displays_linux, "is_own_console", lambda pid: False)
     monkeypatch.setattr(displays_linux, "is_agent_console", lambda pid: False)
     slot = AnswerSlot()
     brain = StubBrain()
-    brain.task = "Cierra la ventana de abajo a la derecha"
+    brain.task = "Cierra la pestaña de abajo a la derecha"
     confirmer = VoiceConfirmer(brain=brain, feed=NullFeed(), out=lambda m: None,
                                lang="es", slot=slot, timeout_s=5.0)
 
     async def main():
         task = asyncio.create_task(confirmer(CLOSE_CMD, CLOSE_V))
         await wait_until(lambda: brain.spoken, "the question was never spoken")
-        await feed_answer(slot, "Cierra la ventana de abajo a la derecha")
+        await feed_answer(slot, "Cierra la pestaña de abajo a la derecha")
         return await asyncio.wait_for(task, 5)
 
     assert asyncio.run(main()) is True

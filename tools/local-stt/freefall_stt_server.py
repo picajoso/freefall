@@ -207,13 +207,23 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quieter than the default
         pass
 
+    def _write(self, code: int, ctype: str, body: bytes) -> None:
+        """Write one response. A vanished client is normal here, not an
+        error: `listen` cancels an in-flight partial transcription the
+        moment the phrase closes, and every cancellation used to end as a
+        BrokenPipeError traceback in the journal (session 2026-12-18)."""
+        try:
+            self.send_response(code)
+            self.send_header("content-type", ctype)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionError):
+            pass
+
     def _json(self, code: int, obj) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("content-type", "application/json; charset=utf-8")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._write(code, "application/json; charset=utf-8",
+                    json.dumps(obj, ensure_ascii=False).encode())
 
     def do_GET(self):
         touch()
@@ -253,15 +263,12 @@ class Handler(BaseHTTPRequestHandler):
             text = FIX.apply(raw_text)
             log(f"transcribed in {time.perf_counter() - t0:.2f}s: {text!r}")
             if fields.get("response_format") == "text":
-                body = text.encode()
-                self.send_response(200)
-                self.send_header("content-type", "text/plain; charset=utf-8")
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._write(200, "text/plain; charset=utf-8", text.encode())
             else:
                 self._json(200, {"text": text})
         except Exception as exc:
+            if isinstance(exc, (BrokenPipeError, ConnectionError)):
+                return  # the client vanished mid-response: nothing to report
             log(f"transcription failed: {type(exc).__name__}: {exc}")
             self._json(500, {"error": {"message": f"{type(exc).__name__}: {exc}"}})
         finally:

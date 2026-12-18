@@ -515,6 +515,13 @@ async def announce_failure(status: str, lang: str, brain, feed, out, tele=None) 
     """Show and speak that an order died: the bar (`say`), the terminal and
     the telemetry record all carry the announcement.
 
+    The bar write carries phase "speaking" TOO: BarWidget.qml shows `say`
+    only while the phase is speaking, so a bare `say` here was spoken and
+    printed but never seen on the bar. The announcement stays the bar's
+    last word until the next phase change — the pipeline's on_start
+    overwrites it on the next utterance, a new order overwrites it with
+    thinking — exactly like the brain's say verb (brain/loop.py).
+
     Speech is queued EXACTLY like the brain's say verb (brain/loop.py): a
     real say_command and a real run only, chained after the previous line —
     and never awaited here: a stuck say_command must never hold the next
@@ -525,7 +532,7 @@ async def announce_failure(status: str, lang: str, brain, feed, out, tele=None) 
     txt = failure_announcement(status, lang)
     if txt is None:
         return
-    feed.update(say=txt)  # the bar overlay shows it (StatusFeed.update merges)
+    feed.update(phase="speaking", say=txt)  # the bar shows it (StatusFeed.update merges)
     out(txt)
     try:
         # The guard is for the attribute access and the synchronous call:
@@ -593,7 +600,8 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
     def heard(kind: str, text: str) -> None:
         """Every heard event on the record and on the terminal: an order that
         started ("order"), a correction added to the running task
-        ("correction"), a stop word ("stop_word"), a rule that fired
+        ("correction"), a stop word ("stop_word"), a new order that
+        interrupted a running one ("new_request"), a rule that fired
         ("rule_fired") or a wake-word miss ("no_wake"). The telemetry gets
         kind + text; `tele` is optional (a bare order_loop in a test may
         carry none)."""
@@ -718,7 +726,11 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
             # A NEW, different request: stop the task like a stop word and
             # run the words as the next order — never a correction of the
             # task being replaced. Queued raw: the top of the loop strips
-            # the wake word and runs it like any heard final.
+            # the wake word and runs it like any heard final. Heard first
+            # (kind "new_request"): the 2026-12-18 session log carried 5
+            # interrupts and ZERO heard events — the session looked deaf
+            # precisely when it was not.
+            heard("new_request", text)
             brain.interrupt("new request heard")
             killswitch.trigger("new request heard")
             queued.append(("final", raw))

@@ -16,6 +16,7 @@ _LINUX_SHORTCUTS = """- Prefer keyboard shortcuts: ctrl+l for the browser addres
 - When the task says to open a terminal, open a NEW one with super+return; never type into a terminal that is already running another program (an AI agent, an editor).
 - Keys and text go to the focused window only. Before any shortcut or typing, check in the screenshot which window is focused (Hyprland draws a colored border around it). If the app you need is not focused, focus it first (click its window, or open it from the launcher) and wait for the next screenshot. Typing into the wrong window can send a chat message.
 - To search the web or open a site, with the browser focused press ctrl+t (new tab, the address bar already has the focus), then type and press return: no click needed. After clicking a field, wait for the next screenshot before typing.
+- Keys and typed text ALWAYS land in the window that holds the keyboard focus right now, not in the app the task names. If the task names an app (Firefox) and the focused window is something else, first click a center from the window list (or press its launch shortcut) and check the next screenshot before pressing anything.
 - Use ctrl+c and ctrl+v for the clipboard (in a terminal that is ctrl+shift+c and ctrl+shift+v). Delete removes the next character, backspace the previous one.
 - alt+tab is NOT reliable on Hyprland: to switch apps prefer the launcher (super+space). Apps have no global menu bar: press the item's shortcut (ctrl+o, ctrl+s, ctrl+,)."""
 

@@ -7,13 +7,21 @@
                       http://127.0.0.1:8085/v1); no API key needed on loopback
   gemini:<model>      Google Gemini generateContent with inline WAV audio
   fake:<text>         returns fixed text (tests)
+
+Every real backend (not fake) applies ~/.config/freefall/stt-corrections.toml
+to its transcripts — whole-word replacements like "omarchi" = "Omarchy",
+the same file the local server uses for its streaming partials.
 """
 from __future__ import annotations
 
 import base64
 import io
+import os
+import re
 import time
+import tomllib
 import wave
+from pathlib import Path
 from typing import Protocol
 
 import httpx
@@ -23,6 +31,8 @@ from ..providers._http import _safe_error_text, client
 
 
 LOCAL_STT_URL = "http://127.0.0.1:8085/v1"
+CORRECTIONS_PATH = os.environ.get("FREEFALL_STT_CORRECTIONS") or str(
+    Path.home() / ".config/freefall/stt-corrections.toml")
 
 
 class STT(Protocol):
@@ -149,19 +159,78 @@ class FakeSTT:
         return " ".join(words[:n])
 
 
+class Corrections:
+    """Whole-word, case-insensitive replacements: "omarchi" = "Omarchy".
+    The same file and semantics as tools/local-stt's server (longest pattern
+    first, re-read when the file changes), so one corrections file serves
+    every STT: the server fixes its own streaming partials, the brain fixes
+    whatever a cloud backend (Gemini) or the HTTP final returns."""
+
+    def __init__(self, path: str | os.PathLike[str] | None = None):
+        self.path = Path(path) if path is not None else Path(CORRECTIONS_PATH)
+        self._mtime: float | None = None
+        self._rules: list[tuple[re.Pattern[str], str]] = []
+
+    def _load(self) -> None:
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            self._mtime, self._rules = None, []
+            return
+        if mtime == self._mtime:
+            return
+        try:
+            data = tomllib.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            return  # keep the previous rules, like the local server does
+        rules = []
+        for heard, written in sorted(data.items(), key=lambda kv: -len(kv[0])):
+            if isinstance(written, str) and heard.strip():
+                words = r"\s+".join(re.escape(w) for w in heard.split())
+                rules.append((re.compile(rf"(?<!\w){words}(?!\w)", re.IGNORECASE), written))
+        self._mtime, self._rules = mtime, rules
+
+    def apply(self, text: str) -> str:
+        self._load()
+        for pattern, written in self._rules:
+            text = pattern.sub(lambda _m, w=written: w, text)
+        return text
+
+
+class CorrectedSTT:
+    """An STT backend whose transcripts go through Corrections. The 2026-12-20
+    Gemini session heard "Umachí" for Omarchy and fought "javipaz.com" for
+    five orders: the corrections file existed but only the LOCAL server read
+    it, so a cloud STT returned raw. Wrapped in make_stt for every real
+    backend; FakeSTT stays bare (tests assert exact text)."""
+
+    def __init__(self, inner: STT, corrections: Corrections | None = None):
+        self.inner = inner
+        self.corrections = corrections or Corrections()
+        self.name = f"corrected:{inner.name}"
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        return self.corrections.apply(await self.inner.transcribe(pcm, rate))
+
+
 def make_stt(spec: str, config: Config, language: str | None = None) -> STT:
     """Build the recognizer for `spec`. `language` (e.g. "es") is sent to the
     OpenAI-compatible servers that accept a language hint; Gemini and the
-    fake STT ignore it (the Gemini prompt already says "transcribe verbatim")."""
+    fake STT ignore it (the Gemini prompt already says "transcribe verbatim").
+    Real backends come wrapped in CorrectedSTT (the shared corrections file);
+    the fake stays bare so tests keep asserting exact text."""
     vendor, model = split_spec(spec)
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == "local":
-        return OpenAITranscription(model, config.api_key(vendor),
-                                   config.base_url(vendor) or LOCAL_STT_URL, vendor, language=language)
+        return CorrectedSTT(OpenAITranscription(model, config.api_key(vendor),
+                                                config.base_url(vendor) or LOCAL_STT_URL, vendor,
+                                                language=language))
     if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor,
-                                   language=language)
+        return CorrectedSTT(OpenAITranscription(model, config.api_key(vendor),
+                                                config.base_url(vendor), vendor,
+                                                language=language))
     if vendor == "gemini":
-        return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"))
+        return CorrectedSTT(GeminiTranscription(model, config.api_key("gemini"),
+                                                config.base_url("gemini")))
     raise ValueError(f"unknown STT {spec!r}")

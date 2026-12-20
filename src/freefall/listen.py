@@ -467,7 +467,8 @@ def mic_gate(source, speaking: Callable[[], bool], mic_open: bool, tele=None):
     return half_duplex(source, speaking, tele=tele)
 
 
-async def _process_order(session, text: str, from_partial: bool, feed, out) -> str:
+async def _process_order(session, text: str, from_partial: bool, feed, out,
+                         lang: str = "es") -> str:
     """Run one order to the end: instant commands first (no model call),
     else the planner. Returns the run status ("done", "stopped", ...)."""
     from . import instant
@@ -475,6 +476,7 @@ async def _process_order(session, text: str, from_partial: bool, feed, out) -> s
 
     brain, tasks, clock = session.brain, session.tasks, session.clock
     brain.reset()  # one brain for the whole session: no order leaks into the next
+    _watch_console_holds(brain, session, feed, out, lang)
     if from_partial:
         # The order started from a partial transcript: the final that is
         # coming upgrades the task (Brain.add_utterance).
@@ -488,6 +490,9 @@ async def _process_order(session, text: str, from_partial: bool, feed, out) -> s
         else:
             result = await brain.run(text)
     finally:
+        # Undo this order's hold watcher (a shared brain must not stack
+        # wrappers order over order), even when the watchdog cancelled us.
+        brain._log = getattr(brain._log, "__wrapped__", brain._log)
         # Like `run`: the order is done, never left queued, or the next
         # order's context would carry the whole backlog.
         tasks.done(store_task.id)
@@ -508,6 +513,58 @@ FAILURE_WORDS = {
     "error": ("Ha fallado algo al ejecutar la orden.",
               "Something went wrong running the order."),
 }
+
+# The 2026-12-20 16:00 session was silent paralysis: the listen terminal
+# kept the focus, the guards HELD every keypress (rightly — they must never
+# land on Freefall's own shell), and the user watched "nada" happen without
+# ever being told why. After this many guard-held lines in ONE order, say
+# it out loud, once per order.
+CONSOLE_HOLD_WARN_AFTER = 3
+
+CONSOLE_HOLD_WARN = ("No puedo actuar: mi propia terminal tiene el foco y retiene todas "
+                     "las teclas. Pásame el foco a otra ventana.",
+                     "I can't act: my own terminal has the focus and holds every keypress. "
+                     "Move the focus to another window.")
+
+
+def _watch_console_holds(brain, session, feed, out, lang: str = "es") -> dict:
+    """Count the guard-held lines of one order and warn the USER (voice +
+    bar + terminal + record) when the session is paralyzed by its own
+    console holding the focus. Returns the per-order state the wrapper
+    reads; the wrapping itself is undone by _process_order's finally."""
+    lang = "es" if str(lang).startswith("es") else "en"
+    txt = CONSOLE_HOLD_WARN[0 if lang == "es" else 1]
+    tele = getattr(session, "tele", None)
+    state = {"n": 0, "warned": False}
+    real_log = brain._log
+
+    def log_and_watch(type_: str, **fields) -> None:
+        real_log(type_, **fields)
+        if state["warned"] or type_ not in ("own_console", "own_console_click"):
+            return
+        state["n"] += 1
+        if state["n"] < CONSOLE_HOLD_WARN_AFTER:
+            return
+        state["warned"] = True
+        # Exactly the announcement machinery of announce_failure: the bar
+        # write carries phase "speaking" (BarWidget shows `say` only then),
+        # the terminal gets it, the record gets it, and the speech is the
+        # brain's own say queue — never awaited (a stuck say_command must
+        # never hold the order), half-duplex covers the echo.
+        feed.update(phase="speaking", say=txt)
+        out(txt)
+        try:
+            if getattr(brain.cfg, "say_command", "") and not getattr(brain.cfg, "dry_run", False):
+                prev = getattr(brain, "_speech", None)
+                brain._speech = asyncio.create_task(brain._speak(txt, prev))
+        except Exception:
+            pass
+        if tele is not None:
+            tele.event("own_console_warn", held_lines=state["n"], say=txt)
+
+    brain._log = log_and_watch
+    log_and_watch.__wrapped__ = real_log  # _process_order unwraps in its finally
+    return state
 
 
 def failure_announcement(status: str, lang: str) -> str | None:
@@ -993,7 +1050,7 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
         out(f"order: {text}")
         running = text
         run_started = clock.now()
-        run = asyncio.create_task(_process_order(session, text, from_partial, feed, out))
+        run = asyncio.create_task(_process_order(session, text, from_partial, feed, out, lang))
         # While the order runs, keep hearing: corrections and stop words are
         # dispatched as they arrive; a stop/dead sentinel ends the session.
         end = False

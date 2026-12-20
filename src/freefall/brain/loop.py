@@ -22,7 +22,7 @@ from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from ..commands import (
     GUIDE_VERBS, MAX_LABEL_CHARS, MUTATING, NORM1000, Command, LineParser, Rejected, coordinate_space, element_name,
-    format_command, parse_line, quote,
+    format_command, looks_like_command, parse_line, quote,
 )
 from ..decide import base as dq
 from ..decide.base import Decider
@@ -563,6 +563,14 @@ class Brain:
         # in that same turn (step_done alone judges the whole task).
         self._turn_expect: str | None = None
         self._expect: str | None = None
+        # The expect line of the last effect check that came back NOT
+        # observed (the 2026-12-20 18:56 session: ctrl+t went unrecognized,
+        # the expect failed p=0.05, and a done with NO expect of its own ten
+        # turns later passed step_done at 0.95 claiming success). A done
+        # written while this stands and without a fresh expect is rejected
+        # once; the honest "could not ..." retry passes the escape.
+        self._effect_fail: str | None = None
+        self._effect_fail_rejected = False
         self.last_point = None  # PointResult of the last `point` line
         # The last `find`'s verified centres (stored by _find, used by
         # _find_snap to correct a click aimed near a candidate).
@@ -672,6 +680,8 @@ class Brain:
         self._question_open = 0
         self._turn_expect = None
         self._expect = None
+        self._effect_fail = None
+        self._effect_fail_rejected = False
         self.last_point = None
         self._find_result = None
         self._inspected = False
@@ -1966,6 +1976,7 @@ class Brain:
             # model (the log records the source as "os"). A standing veto is
             # settled: the window is there now.
             self._vetoed_effect = None
+            self._effect_fail = None
             self.feedback.append(f'Expected effect "{self._expect}": observed ({positive})')
             self._log("effect_check", expected=self._expect, observed=True, source="os", reason=positive)
             return
@@ -1974,6 +1985,7 @@ class Brain:
             # there — no model guess may call it observed. The veto STANDS:
             # a later done that claims success is rejected over it (once).
             self._vetoed_effect = self._expect
+            self._effect_fail = self._expect
             self.feedback.append(
                 f'Expected effect "{self._expect}": NOT observed ({absent}); '
                 "what you pressed did not run or did not open it — look again")
@@ -1992,8 +2004,10 @@ class Brain:
             return
         if p >= 0.5:
             self._vetoed_effect = None
+            self._effect_fail = None
             self.feedback.append(f'Expected effect "{self._expect}": observed (p={p:.2f})')
         else:
+            self._effect_fail = self._expect
             self.feedback.append(
                 f'Expected effect "{self._expect}": NOT observed (p={p:.2f}): look again before going on'
             )
@@ -2409,6 +2423,19 @@ class Brain:
             self._trouble = True
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
+        # Malformed command lines went to prose and were invisible until now
+        # (the log only printed the last one): the 2026-12-20 18:56 session —
+        # the model wrote bare "ctrl+t", the parser dropped it, the keystroke
+        # never ran, and ten turns later it claimed success over an effect it
+        # never saw. Command-looking prose now comes back as feedback so the
+        # next turn knows exactly which lines did NOT run.
+        bad_lines = [p for p in parser.prose[-5:] if looks_like_command(p)]
+        if bad_lines:
+            shown = "; ".join(repr(b) for b in bad_lines[-3:])
+            self.feedback.append(
+                f"Not recognized as commands, NOT run: {shown}. Keystrokes need "
+                "the verb (press ctrl+t); fix the line and repeat it.")
+            self._trouble = True
         # Live: register the cheap OS "before" (focus, window list, last
         # action's point) the next turn's effect check compares against. Only
         # a turn that acted has an expect worth checking; a failed query here
@@ -3135,12 +3162,22 @@ class Brain:
                             and not self._veto_rejected_done)
                 if veto_bad:
                     self._veto_rejected_done = True
+                # The last effect check came back NOT observed and this done
+                # claims no fresh expect of its own: without this gate the
+                # 2026-12-20 18:56 done ("Gmail is already open in a tab on
+                # the right side") passed step_done at 0.95 over an effect
+                # checked false ten turns earlier. Rejected ONCE: an honest
+                # "could not ..." done passes on the retry instead of looping.
+                stale_bad = (expected is None and self._effect_fail is not None
+                             and not self._effect_fail_rejected)
+                if stale_bad:
+                    self._effect_fail_rejected = True
                 if self.cfg.verify_done and not self.cfg.dry_run and stop_p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but step_done returned no verdict"
                     break
-                if stop_bad or effect_bad or veto_bad:
+                if stop_bad or effect_bad or veto_bad or stale_bad:
                     # Name the check that failed, so the model knows what to fix.
                     reasons = []
                     if stop_bad:
@@ -3150,6 +3187,11 @@ class Brain:
                     if veto_bad:
                         reasons.append(f'the OS does not see the claimed effect ({veto}) — do not claim '
                                        "success without seeing it; try again, or finish with done "
+                                       '"could not ...: reason"')
+                    if stale_bad:
+                        reasons.append(f'the last effect check said "{self._effect_fail}" was NOT observed — '
+                                       "do not claim success over an effect you never saw; fix the action, "
+                                       "check again, or finish with done "
                                        '"could not ...: reason"')
                     joined = "; ".join(reasons)
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:

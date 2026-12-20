@@ -58,6 +58,26 @@ VERB_ALIASES = {
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open"} | ELEMENT_VERBS
+
+# A prose line that reads as a malformed command rather than the model
+# talking: a bare key combo ("ctrl+t") or a line starting with a known verb.
+# The 2026-12-20 18:56 session (English): the model wrote "ctrl+t" without
+# the press verb, the parser sent it to prose, the keystroke never ran, and
+# the model finished over an effect it never saw — it was never told.
+_COMBO_LINE = re.compile(r"^[A-Za-z0-9]+(?:\s*\+\s*[A-Za-z0-9]+)+$")
+
+
+def looks_like_command(line: str) -> bool:
+    """True when a prose line was probably meant as a command line but did
+    not parse (bare combo, unknown verb arguments, ...). Genuine talk about
+    the plan ("the user wants to ...") does not match."""
+    s = line.strip()
+    if not s:
+        return False
+    if _COMBO_LINE.fullmatch(s):
+        return True
+    first = re.split(r"[\s,;:!?]+", s, maxsplit=1)[0].lower()
+    return first in VERBS or first in VERB_ALIASES
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
 # (el_point) and ink only draw on the client's overlay.

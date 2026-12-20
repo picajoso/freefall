@@ -497,7 +497,7 @@ def test_os_evidence_masks_the_bar_change_but_not_a_real_one(monkeypatch):
         return [(0, 0, 640, 80)]
 
     monkeypatch.setattr(loop, "_pixel_mask", bar_mask)
-    evidence, positive = asyncio.run(brain._os_evidence(bar_change, "something happened"))
+    evidence, positive, _absent = asyncio.run(brain._os_evidence(bar_change, "something happened"))
     assert positive is None
     assert ": unchanged (" in evidence  # the bar's clock tick is masked out
 
@@ -505,9 +505,9 @@ def test_os_evidence_masks_the_bar_change_but_not_a_real_one(monkeypatch):
         return []
 
     monkeypatch.setattr(loop, "_pixel_mask", no_mask)
-    evidence, _ = asyncio.run(brain._os_evidence(out_change, "something happened"))
+    evidence, _, _absent = asyncio.run(brain._os_evidence(out_change, "something happened"))
     assert ": changed (" in evidence  # a real change outside the bar still counts
-    evidence, _ = asyncio.run(brain._os_evidence(bar_change, "something happened"))
+    evidence, _, _absent = asyncio.run(brain._os_evidence(bar_change, "something happened"))
     assert ": changed (" in evidence  # without the mask, the bar change reads as one too
 
 

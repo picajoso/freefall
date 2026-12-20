@@ -547,6 +547,10 @@ class Brain:
         self._loop_seen: bool = False
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
+        # A click dispatched this turn (same-turn sequencing: click Firefox,
+        # then ctrl+t — the focus check right after may still see the stale
+        # focus, so the wrong-focus brake stands down for the rest of it).
+        self._turn_clicked = False
         # How many of Freefall's own questions to the USER are open right now
         # (a confirmation dialog, an `ask`, a `clarify`): the replan watch
         # pauses while this is positive — the screen during a question is OUR
@@ -664,6 +668,7 @@ class Brain:
         self._loop_seen = False
         self._hold = None
         self._turn_mutated = False
+        self._turn_clicked = False
         self._question_open = 0
         self._turn_expect = None
         self._expect = None
@@ -1045,7 +1050,7 @@ class Brain:
             self._note_stuck(timing.turn)
             self._finish_timing(timing)
             return
-        if not self.cfg.dry_run and _types_or_submits(cmd):
+        if not self.cfg.dry_run and _keys_into_focused_app(cmd):
             focus = await _focused_window()
             if focus is not None and not focus:
                 # Hyprland is up and no window has the keyboard focus (an
@@ -1108,7 +1113,17 @@ class Brain:
                 self._finish_timing(timing)
                 return
             wrong = self._wrong_focus(focus)
-            if wrong:
+            if wrong and self._turn_clicked:
+                # A click dispatched earlier THIS turn may have already
+                # moved the focus (click Firefox's center, then ctrl+t):
+                # hyprctl can still answer the stale focus here, so holding
+                # would punish the focus flow the model just ran. The next
+                # turn's effect check verifies the landing anyway. The
+                # safety holds above (own console, dialogs, agent console,
+                # no focus) never get this pass: their windows are not
+                # moved away by a model click that fast.
+                pass
+            elif wrong:
                 if assessment is not None:
                     assessment.cancel()
                 timing.dispatched_t = self.clock.now()
@@ -1322,6 +1337,8 @@ class Brain:
         if cmd.verb in MUTATING:
             self._last_dispatch_t = timing.dispatched_t
             self._launch_dispatch_t = timing.dispatched_t if _is_launch_action(cmd) else None
+            if cmd.verb in ("click", "double"):
+                self._turn_clicked = True
             # This turn has a mutating line now: the replan watch stops
             # ignoring the screen (a read-only turn has nothing to be stale
             # about and is never interrupted).
@@ -2155,6 +2172,8 @@ class Brain:
                 await self._dispatch(cmd, timing, frame, assessment)
                 if cmd.verb in MUTATING and timing.extra.get("verdict") != "deny":
                     self._turn_mutated = True
+                    if cmd.verb in ("click", "double"):
+                        self._turn_clicked = True
                 if not self.cfg.dry_run and cmd.verb in MUTATING:
                     # A launch combo's app may take seconds to appear: its
                     # watcher waits the launch timeout and counts a new
@@ -3040,6 +3059,7 @@ class Brain:
                 # next turn's start checks it against the live capture, and a
                 # done written in this same turn is verified against it.
                 self._expect, self._turn_expect = self._turn_expect, None
+                self._turn_clicked = False  # same-turn sequencing does not cross turns
             except Exception as exc:
                 if isinstance(exc, ProviderTimeoutError):
                     # The planner stream went silent for the whole turn
@@ -3614,6 +3634,25 @@ def _types_or_submits(cmd) -> bool:
     if cmd.verb == "type":
         return True
     return cmd.verb == "press" and set(cmd.args.get("keys", [])) == {"return"}
+
+
+def _keys_into_focused_app(cmd) -> bool:
+    """Typed text, a bare Enter, or an in-app keystroke: all of them land
+    in whatever window holds the keyboard focus, so all of them need the
+    RIGHT window focused. The 2026-12-20 18:29 session was the hole: the
+    task named Firefox, Chromium held the focus (the HEY PWA window), and
+    `press ctrl+t` was not typed text nor a bare Enter, so it slipped past
+    the wrong-focus brake and opened the tab in Chromium. Super combos
+    (workspace switch, launcher, close window) and the machine's launch
+    binds act ON windows, not inside them: pressing one is how the model
+    reaches the named app, never a wrong-app action."""
+    if _types_or_submits(cmd):
+        return True
+    if cmd.verb != "press" or _is_launch_action(cmd):
+        return False
+    keys = set(cmd.args.get("keys") or ())
+    # The parser normalizes super to cmd: both name the compositor layer.
+    return bool(keys) and not any(k.startswith(("super", "cmd", "meta")) for k in keys)
 
 
 def _effect_signature(cmd: Command) -> str | None:

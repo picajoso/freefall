@@ -178,18 +178,21 @@ def test_a_turn_with_no_visible_effect_makes_the_next_turn_think():
 
 def test_an_unobserved_expect_makes_the_next_turn_think():
     # Live: turn 1 claims an effect; at the start of turn 2 the decider says
-    # it is NOT on the screen, and turn 2 thinks.
-    scripts = ['click 10 10\nexpect "the button is highlighted"\n', 'done "x"\n']
+    # it is NOT on the screen, and turn 2 thinks. Turn 2's done (no expect of
+    # its own) is then rejected ONCE over the failed check — a done may not
+    # claim success over an effect the verifier never saw (the 2026-12-20
+    # 18:56 hole). Turn 3 retries and the one-rejection escape lets it pass.
+    scripts = ['click 10 10\nexpect "the button is highlighted"\n', 'done "x"\n', 'done "y"\n']
     decider = FakeDecider({"risk": 0, "step_done": 0.9, "effect": 0.1})
-    brain, provider, backend, _ = make(scripts, decider=decider, max_turns=2, fast_mode=True,
+    brain, provider, backend, _ = make(scripts, decider=decider, max_turns=3, fast_mode=True,
                                        dry_run=False, early_done_threshold=None)
     result = asyncio.run(brain.run("t"))
     ctx2 = provider.calls[1]["messages"][1].content
     assert 'Expected effect "the button is highlighted": NOT observed (p=0.10)' in ctx2
-    assert bodies(provider) == [FAST, PLANNER]
-    # Turn 2's done is verified against step_done alone (it wrote no expect of
-    # its own), so the run still completes.
-    assert result.status == "done" and result.summary == "x"
+    assert bodies(provider) == [FAST, PLANNER, PLANNER]
+    ctx3 = provider.calls[2]["messages"][1].content
+    assert "was NOT observed" in ctx3 and "the button is highlighted" in ctx3
+    assert result.status == "done" and result.summary == "y"
 
 
 def test_a_cursor_landing_error_makes_the_next_turn_think():

@@ -110,6 +110,19 @@ def is_stop_word(text: str) -> bool:
     return len(words) == 1 and words[0] in STOP_WORDS
 
 
+_NOISE_TEXT = re.compile(r"^[\d\s:.,;+\-\"']+$")
+
+
+def transcription_noise(text: str) -> bool:
+    """True for a "transcription" that carries no word at all: digits,
+    punctuation and whitespace only ("00:00", "0:00", "12.30"). The
+    2026-12-20 session heard Gemini tag room noise / silence with stray
+    timestamps and RUN them as orders — wasted runs, watchdog evictions.
+    An order needs at least one letter; anything else with a digit in it
+    is microphone noise, never a task."""
+    return bool(_NOISE_TEXT.match(text)) and re.search(r"\d", text) is not None
+
+
 def strip_wake(text: str, wake: str | None) -> str | None:
     """The order text after the wake word, or None when the utterance does
     not start with it. Case- and accent-insensitive; a trailing comma after
@@ -655,9 +668,14 @@ async def order_loop(session, orders: asyncio.Queue, *, wake: str, feed, out,
 
     def order_text(text: str) -> str | None:
         """The order text (stripped, wake word removed), or None when it is
-        empty or does not carry the wake word."""
+        empty, wordless noise, or does not carry the wake word."""
         text = text.strip()
         if not text:
+            return None
+        if transcription_noise(text):
+            # Wordless noise that used to run as an order: on the record,
+            # never a task (heard kind "ignored", like the other non-orders).
+            heard("ignored", text)
             return None
         if wake:
             stripped = strip_wake(text, wake)

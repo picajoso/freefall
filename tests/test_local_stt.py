@@ -5,21 +5,25 @@ import httpx
 import pytest
 
 from freefall.audio import sources
-from freefall.audio.stt import LOCAL_STT_URL, OpenAITranscription, make_stt
+from freefall.audio.stt import LOCAL_STT_URL, CorrectedSTT, OpenAITranscription, make_stt
 from freefall.config import Config
 
 
 def test_local_vendor_defaults_to_loopback_server():
     stt = make_stt("local:cohere-transcribe-2.0-nano", Config())
-    assert isinstance(stt, OpenAITranscription)
-    assert stt.base_url == LOCAL_STT_URL
-    assert stt.name == "local:cohere-transcribe-2.0-nano"
+    assert isinstance(stt, CorrectedSTT)  # corrections apply to local too
+    inner = stt.inner
+    assert isinstance(inner, OpenAITranscription)
+    assert inner.base_url == LOCAL_STT_URL
+    assert inner.name == "local:cohere-transcribe-2.0-nano"
 
 
 def test_local_vendor_honours_base_urls():
     cfg = Config()
     cfg.base_urls["local"] = "http://127.0.0.1:9999/v1"
-    assert make_stt("local:x", cfg).base_url == "http://127.0.0.1:9999/v1"
+    wrapped = make_stt("local:x", cfg)
+    assert isinstance(wrapped, CorrectedSTT)
+    assert wrapped.inner.base_url == "http://127.0.0.1:9999/v1"
 
 
 def test_loopback_needs_no_key_and_sends_no_auth(monkeypatch):

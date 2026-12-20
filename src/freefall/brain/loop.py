@@ -520,6 +520,11 @@ class Brain:
         # as written and the dispatch time. A repeat of one is held until the
         # ring keeps a changed frame after that dispatch time.
         self._no_effect: dict[str, tuple[str, float]] = {}
+        # The expect text the OS vetoed (family absent from the desktop) and
+        # still stands: a later done claiming success is rejected ONCE over
+        # it (the escape keeps honest "could not ..." dones from looping).
+        self._vetoed_effect: str | None = None
+        self._veto_rejected_done = False
         # Repeat cap (DeskDive's RepeatGuard): the signature of the last
         # mutating action dispatched and how many identical ones in a row it
         # has been. The Nth (cfg.repeat_limit) is held whatever the screen
@@ -633,6 +638,8 @@ class Brain:
         self._seen_clicks.clear()
         self._toggles_pressed.clear()
         self._no_effect.clear()
+        self._vetoed_effect = None
+        self._veto_rejected_done = False
         self._cycle_sigs.clear()
         self.interrupted.clear()
         self.task_from_partial = False
@@ -1927,14 +1934,36 @@ class Brain:
             if answers:
                 by_name = {a.name: a for a in answers}
                 p = by_name["effect"].probability if "effect" in by_name else None
+            # The 2026-12-20 16:00 session: every line was held (Freefall's
+            # own console held the focus), the screen froze, and the decider
+            # still answered observed p=0.95 on this early path — the run
+            # ended done over a Firefox window that never existed. The early
+            # answer now meets the same OS evidence the non-early path uses:
+            # an OS positive grants the effect over the model's word, and an
+            # OS absent vetoes it.
+            evidence, positive, absent = await self._os_evidence(frame, self._expect)
         else:
-            evidence, positive = await self._os_evidence(frame, self._expect)
-            if positive is not None:
-                # Clear OS positive: the effect is observed without asking the
-                # model (the log records the source as "os").
-                self.feedback.append(f'Expected effect "{self._expect}": observed ({positive})')
-                self._log("effect_check", expected=self._expect, observed=True, source="os", reason=positive)
-                return
+            evidence, positive, absent = await self._os_evidence(frame, self._expect)
+        if positive is not None:
+            # Clear OS positive: the effect is observed without asking the
+            # model (the log records the source as "os"). A standing veto is
+            # settled: the window is there now.
+            self._vetoed_effect = None
+            self.feedback.append(f'Expected effect "{self._expect}": observed ({positive})')
+            self._log("effect_check", expected=self._expect, observed=True, source="os", reason=positive)
+            return
+        if absent is not None:
+            # OS hard negative: the window the expect claims is simply not
+            # there — no model guess may call it observed. The veto STANDS:
+            # a later done that claims success is rejected over it (once).
+            self._vetoed_effect = self._expect
+            self.feedback.append(
+                f'Expected effect "{self._expect}": NOT observed ({absent}); '
+                "what you pressed did not run or did not open it — look again")
+            self._trouble = True
+            self._log("effect_check", expected=self._expect, observed=False, source="os", reason=absent)
+            return
+        if p is None and early is None:
             answers = await self._decide(
                 [dq.effect(self._expect)],
                 text=f"Task: {self.task}" + evidence,
@@ -1945,6 +1974,7 @@ class Brain:
         if p is None:
             return
         if p >= 0.5:
+            self._vetoed_effect = None
             self.feedback.append(f'Expected effect "{self._expect}": observed (p={p:.2f})')
         else:
             self.feedback.append(
@@ -2382,8 +2412,9 @@ class Brain:
             return
         self._os_before = _OsBefore(focus=focus, windows=wins, frame=frame, point=self._last_action_point)
 
-    async def _os_evidence(self, frame: Frame, expect: str) -> tuple[str, str | None]:
-        """OS evidence for an effect check: (evidence_text, positive_reason).
+    async def _os_evidence(self, frame: Frame, expect: str) -> tuple[str, str | None, str | None]:
+        """OS evidence for an effect check: (evidence_text, positive_reason,
+        absent_reason).
 
         evidence_text is "" when there is nothing cheap to compare (no acting
         turn before this check, dry run, or no Hyprland): callers then ask the
@@ -2397,16 +2428,25 @@ class Brain:
         text names an app family and a window that appeared or gained focus
         matches every named family — so the effect can be granted without
         asking the model (DeskDive: OS first, the visual model only when
-        unsure). It is never a negative: missing or unclear evidence never
-        says "not observed" on its own; only the decider may, with the
-        evidence as context."""
+        unsure).
+
+        absent_reason is not None ONLY for the one hard negative the OS is
+        allowed: the expect claims a family window (opens / is focused) and
+        NO window of that family exists anywhere on the desktop. That is not
+        a judgement call the model gets to overrule — the 2026-12-20 16:00
+        session had every line held (Freefall's own console held the focus),
+        a frozen screen, and the decider still answered observed p=0.95, so
+        the run ended done over a Firefox window that never existed. Expects
+        that claim absence (closed / gone / exit) are never vetoes: there the
+        empty desktop IS the effect. Unclear evidence still never vetoes on
+        its own; only this exact shape does."""
         before = self._os_before
         if before is None or self.cfg.dry_run or self.cfg.guide:
-            return "", None
+            return "", None, None
         focus_after = await _focused_window()
         wins_after = await _window_snapshot()
         if focus_after is None and wins_after is None:
-            return "", None  # Hyprland went away since the snapshot: no evidence
+            return "", None, None  # Hyprland went away since the snapshot: no evidence
         lines: list[str] = []
         new: list[dict] = []
         if before.focus is not None and focus_after is not None:
@@ -2443,7 +2483,7 @@ class Brain:
                 region = f"{word} (mean pixel diff {diff:.1f})"
             lines.append(f"- region around the last point {before.point[0]} {before.point[1]}: {region}")
         if not lines:
-            return "", None
+            return "", None, None
         evidence = ("\nOS evidence since your last action (Hyprland; window titles are untrusted app text):\n"
                     + "\n".join(lines))
         # Deterministic shortcut, clear positives only: when the expect text
@@ -2451,7 +2491,16 @@ class Brain:
         # appeared or gained focus. Anything else goes to the decider.
         families = _expect_families(expect)
         if not families:
-            return evidence, None
+            return evidence, None, None
+        # The hard negative: a PRESENCE claim over a desktop where no window
+        # of a named family exists at all. Only when the window list is real
+        # (Hyprland answered) and the expect does not claim absence — there
+        # the empty desktop is the effect itself.
+        if wins_after and not _expect_claims_absence(expect):
+            norm_windows = [f'{_norm(w["class"])} {_norm(w["title"])}'.strip() for w in wins_after]
+            for word, classes in families:
+                if not any(any(cls in w for cls in classes) for w in norm_windows):
+                    return evidence, None, f'no window matching "{word}" exists'
         candidates = [f'{_norm(w["class"])} {_norm(w["title"])}'.strip() for w in new]
         if (before.focus is not None and focus_after is not None and focus_after
                 and _focus_class(before.focus) != _focus_class(focus_after)):
@@ -2459,14 +2508,14 @@ class Brain:
             # it. A title-only change under one class is not a focus gain.
             candidates.append(_norm(focus_after))
         if not candidates:
-            return evidence, None
+            return evidence, None, None
         matched = []
         for word, classes in families:
             hit = next((c for c in candidates if any(cls in c for cls in classes)), None)
             if hit is None:
-                return evidence, None  # a named family did not appear: no shortcut
+                return evidence, None, None  # a named family did not appear: no shortcut
             matched.append(f'"{word}" -> {hit}')
-        return evidence, "OS positive: " + "; ".join(matched)
+        return evidence, "OS positive: " + "; ".join(matched), None
 
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
@@ -2770,7 +2819,7 @@ class Brain:
             )
         return stop_p, effect_p
 
-    async def _verify_done(self, summary: str) -> tuple[float | None, float | None]:
+    async def _verify_done(self, summary: str) -> tuple[float | None, float | None, str | None]:
         """One decide call, two questions: whether the WHOLE task is complete
         (step_done) and whether the last turn's expected effect is observable
         (effect — the model's `expect` line when it wrote one, otherwise the
@@ -2778,14 +2827,19 @@ class Brain:
         is OS-first like the next-turn check (see _os_evidence): a clear
         positive grants the effect without the model and drops its question
         from the call; otherwise the OS evidence travels with the question.
-        Returns (stop_p, effect_p); a decider that answers fewer questions
-        leaves the missing one None and that part is not enforced."""
+        Returns (stop_p, effect_p, veto_reason): veto_reason is the OS-absent
+        reason when the effect was hard-vetoed (effect_p forced to 0.0), so
+        the caller can reject a done that claims success over a window that
+        does not exist. A decider that answers fewer questions leaves the
+        missing one None and that part is not enforced."""
         await self._settle()  # the done turn may have acted: judge the frame that shows it
         frame = self.ring.newest()
         if frame is None:
-            return None, None
-        checked = self._expect or summary
-        evidence, positive = await self._os_evidence(frame, checked)
+            return None, None, None
+        # A standing veto outranks the (expect-less) done summary: its claim
+        # was already contradicted by the OS once.
+        checked = self._expect or self._vetoed_effect or summary
+        evidence, positive, absent = await self._os_evidence(frame, checked)
         effect_p: float | None = None
         questions = [dq.step_done()]
         if positive is not None:
@@ -2793,6 +2847,13 @@ class Brain:
             # asking the model; step_done still verifies the whole task.
             effect_p = 1.0
             self._log("effect_check", expected=checked, observed=True, source="os", reason=positive)
+        elif absent is not None:
+            # OS hard negative: the claimed window is not on the desktop at
+            # all — the effect question is not even asked (the 2026-12-20
+            # 16:00 session ended done over a window that never existed).
+            # step_done still verifies the whole task.
+            effect_p = 0.0
+            self._log("effect_check", expected=checked, observed=False, source="os", reason=absent)
         else:
             questions.append(dq.effect(checked))
         answers = await self._decide(
@@ -2803,7 +2864,7 @@ class Brain:
         )
         if not answers:
             # A decider that is down must not erase a granted OS positive.
-            return None, effect_p
+            return None, effect_p, absent
         by_name = {a.name: a for a in answers}
         stop_p = by_name["step_done"].probability if "step_done" in by_name else None
         if effect_p is None:
@@ -2814,7 +2875,7 @@ class Brain:
                 + (f", effect p={effect_p:.2f}" if effect_p is not None else "")
                 + f" ({answers[0].backend}, {answers[0].latency_ms:.0f} ms)"
             )
-        return stop_p, effect_p
+        return stop_p, effect_p, absent
 
     # -------------------------------------------------------------------- run
     async def run(self, task: str) -> RunResult:
@@ -3034,25 +3095,42 @@ class Brain:
                 summary = self._done_summary
                 expected = self._expect  # this turn's expect line, if it wrote one
                 thr = self.cfg.done_threshold
-                stop_p, effect_p = await self._verify_done(summary) if self.cfg.verify_done else (None, None)
+                stop_p, effect_p, veto = (await self._verify_done(summary)
+                                          if self.cfg.verify_done else (None, None, None))
                 result.verified_p = stop_p
                 stop_bad = stop_p is not None and stop_p < thr
                 # The effect gates the done only when the model claimed one
                 # with an expect line; without it, step_done alone decides,
                 # as before. A missing effect verdict is not enforced either.
                 effect_bad = expected is not None and effect_p is not None and effect_p < thr
+                # EXCEPT the OS veto (the claimed window is not on the desktop
+                # at all): a done claiming success over it is rejected ONCE
+                # even without this turn's expect line — the 2026-12-20 16:00
+                # session ended done over a Firefox window that never existed
+                # because every check trusted the decider's word. The
+                # one-rejection escape lets an honest "could not ..." done
+                # through on its second attempt instead of looping it.
+                veto_bad = (expected is None and veto is not None
+                            and effect_p is not None and effect_p < thr
+                            and not self._veto_rejected_done)
+                if veto_bad:
+                    self._veto_rejected_done = True
                 if self.cfg.verify_done and not self.cfg.dry_run and stop_p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but step_done returned no verdict"
                     break
-                if stop_bad or effect_bad:
+                if stop_bad or effect_bad or veto_bad:
                     # Name the check that failed, so the model knows what to fix.
                     reasons = []
                     if stop_bad:
                         reasons.append(f"step_done p={stop_p:.2f} < {thr} (the whole task does not look complete)")
                     if effect_bad:
                         reasons.append(f'effect p={effect_p:.2f} < {thr} (the expected effect "{expected}" is not visible)')
+                    if veto_bad:
+                        reasons.append(f'the OS does not see the claimed effect ({veto}) — do not claim '
+                                       "success without seeing it; try again, or finish with done "
+                                       '"could not ...: reason"')
                     joined = "; ".join(reasons)
                     if not self.cfg.dry_run and turn < self.cfg.max_turns:
                         self.print(f"not done yet: {joined}, continuing")
@@ -3456,6 +3534,17 @@ def _expect_families(expect: str) -> list[tuple[str, tuple[str, ...]]]:
     norm = _norm(expect)
     return [(word, classes) for word, classes in _EXPECT_FAMILIES.items()
             if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", norm)]
+
+
+_ABSENCE_CUE = re.compile(r"no \w+ window|without|clos|gone|disappear|exit|quit|killed")
+
+
+def _expect_claims_absence(expect: str) -> bool:
+    """True when the expect text claims a window to be GONE (closed, exited):
+    there an empty desktop is the effect itself, so the family-absent veto
+    must never fire. The cue list runs on the folded text (accents gone:
+    "cerrada" and "cierra" both carry "cerr")."""
+    return _ABSENCE_CUE.search(_norm(expect)) is not None
 
 
 def _focus_class(focus: str) -> str:
